@@ -75,7 +75,11 @@ LiDAR/IMU 回调先写入 pending 队列，mapping worker 完成同步、预处�
 | `/Laser_map` | `camera_init` | 累积地图 |
 | `/path` | `camera_init` | 里程计路径 |
 
-启用 TF 发布后，模块只发布 `camera_init → body`（雷达 IMU，与云台 yaw 同轴）。底盘 `base_link` 由 `body` 与关节逆合成，不再由 Point-LIO 直接发布。雷达外参挂在 `body → livox_frame`；2D 航向直接用 `body` 的 yaw。
+启用 `chassis.enabled` 与 `chassis.publish_tf` 后，本节点按同期大 Yaw 反馈发布
+`camera_init → base_link → lidar_yaw_mount → body`，以及导航参考帧
+`base_link → base_link_fake`。固定安装仍走静态 TF；雷达外参沿用
+`body → livox_frame`。仅运行原始 LIO 时，`publish.tf_send_en` 控制
+`camera_init → body` 直连广播。底盘 TF 启用时自动抑制该直连广播。
 
 ## ⚙️ 关键配置
 
@@ -224,3 +228,44 @@ ros2 run tf2_ros tf2_echo camera_init body
 ## 📚 延伸阅读
 
 驱动网络、双雷达融合与组件部署见 [Livox Driver 文档](../livox_ros_driver2/README.md)；点云如何进入占据地图和 ESDF 见 [ROGMap 文档](../rog_map/README.md)。
+
+## Physical chassis output
+
+The existing `publish_odometry()` path now also recovers the physical chassis
+from the same IMU state and measurement-aligned `/sentry/yaw_joint_state`.
+The implementation lives in `src/laserMapping.cpp` and reuses its TF broadcaster.
+`/aft_mapped_to_init` remains the unmodified IMU odometry; `/chassis/odom` has
+pose in `camera_init`, child `base_link`, and twist expressed in `base_link`.
+
+`chassis.enabled` defaults to false in the node and generic launch. This
+workspace's single/dual radar launch explicitly enables it. Geometry is under
+`chassis` in the existing `config/mid360.yaml`; it retains the CAD initial values
+and requires the existing real-hardware calibration. The simulator supplies
+its own equivalent-IMU geometry.
+
+With `chassis.publish_tf=true`, the existing broadcaster publishes
+`camera_init -> base_link -> lidar_yaw_mount -> body` and
+`base_link -> base_link_fake`; static installation also attaches the optional
+`vision_gimbal` to `lidar_yaw_mount`. `body -> livox_frame` remains owned by the
+sensor launch. The original direct `camera_init -> body` branch is suppressed
+while chassis TF is enabled. Other mechanisms must stay locked in this stage.
+
+Joint samples bracket each IMU measurement; angles interpolate across the
+shortest wrap and rates interpolate from the same samples. The queue retains
+at most 2000 states and five seconds of joint history. Waiting for a joint
+sample never blocks the LIO worker. Pose differences remain validation-only.
+
+Build using the repository wrapper. Tests reuse the migrated files:
+
+```bash
+BUILD_PROFILE=ci COLCON_PACKAGES=point_lio ./build.bash
+source install-link/setup.bash
+colcon test --build-base build-link --packages-select point_lio --event-handlers console_cohesion+
+python3 src/perception/Point-LIO/test/test_ros_replay.py
+```
+
+The `chassis_output_probe` test executable is compiled from the same existing
+source with a test-only main. Production executables do not subscribe to the
+injection topic. The public replay also requires `minco_controller` and
+`ros2_libxr` built with testing enabled; it exercises actual planner/MPC plugins
+and the actual communication encoder with injected transport.

@@ -1,7 +1,7 @@
 # 大 Yaw 实机验收记录（#11）
 
 当前状态：**待操作人员实测**。CAD 初值、离线回放、程序构建均不构成实机通过。
-软件验收见 [chassis_state](../../src/navigation/chassis_state/README.md)。
+软件验收见 [Point-LIO 底盘输出](../../src/perception/Point-LIO/README.md)。
 
 ## 开始前记录
 
@@ -12,14 +12,14 @@
 这不是相机 optical frame 标定。当前实机几何文件中的 IMU 位置和旋转来自 CAD，必须
 与实际安装复核。
 
-先启动传感器、反馈和 chassis_state 进行静止记录，由操作员按现场流程控制真实机构。
+先启动传感器、反馈和 Point-LIO 底盘输出进行静止记录，由操作员按现场流程控制真实机构。
 下面的记录器只订阅，不发布运动指令：
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 source install-link/setup.bash
 python3 scripts/record_chassis_bench.py --case stationary_baseline \
-  --operator NAME --duration 60 --geometry src/navigation/chassis_state/config/cad_initial.yaml \
+  --operator NAME --duration 60 --geometry src/perception/Point-LIO/config/mid360.yaml \
   --output /tmp/chassis-baseline
 python3 scripts/analyze_chassis_bench.py /tmp/chassis-baseline
 ```

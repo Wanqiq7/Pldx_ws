@@ -119,7 +119,7 @@ controller_server:
       alpha_min: -5.0
       alpha_max: 5.0
 
-      # 实体底盘状态，三维安装几何由 chassis_state 处理。
+      # 实体底盘状态，三维安装几何由 Point-LIO 底盘输出模块 处理。
       odom_topic: /chassis/odom
 
       # 坐标系设置：里程计和地图参考坐标系。
@@ -363,7 +363,7 @@ planner_server:
       allow_unknown: false
       # 里程计话题，用于获取当前状态。
       odom_topic: /chassis/odom
-      # 安装几何由 chassis_state 集中恢复，消费者不再补偿杆臂。
+      # 安装几何由 Point-LIO 底盘输出模块 集中恢复，消费者不再补偿杆臂。
       performance:
         # 是否开启规划性能统计。
         enable: false

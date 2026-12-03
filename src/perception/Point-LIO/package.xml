@@ -26,6 +26,7 @@
   <depend>geometry_msgs</depend>
   <depend>visualization_msgs</depend>
   <depend>nav_msgs</depend>
+  <depend>ros_interfaces</depend>
   <depend>tf2_ros</depend>
   <depend>pcl_ros</depend>
   <depend>pcl_conversions</depend>
@@ -35,6 +36,12 @@
   <depend>eigen3_cmake_module</depend>
   <depend>libomp-dev</depend>
   <depend>python3-dev</depend>
+
+  <test_depend>python3-numpy</test_depend>
+  <test_depend>python3-scipy</test_depend>
+  <test_depend>python3-yaml</test_depend>
+  <test_depend>tf2_msgs</test_depend>
+  <test_depend>rosgraph_msgs</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

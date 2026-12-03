@@ -56,6 +56,7 @@ find_package(builtin_interfaces REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(ros_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(pcl_ros REQUIRED)
@@ -106,6 +107,7 @@ ament_target_dependencies(point_lio_component
   std_srvs
   geometry_msgs
   nav_msgs
+  ros_interfaces
   sensor_msgs
   visualization_msgs
   pcl_ros
@@ -131,6 +133,7 @@ ament_target_dependencies(pointlio_mapping
   std_srvs
   geometry_msgs
   nav_msgs
+  ros_interfaces
   sensor_msgs
   visualization_msgs
   pcl_ros
@@ -164,6 +167,7 @@ ament_export_dependencies(
   builtin_interfaces
   geometry_msgs
   nav_msgs
+  ros_interfaces
   sensor_msgs
   pcl_ros
   pcl_conversions
@@ -172,5 +176,22 @@ ament_export_dependencies(
   Eigen3
   PCL
 )
+
+if(BUILD_TESTING)
+  add_executable(chassis_output_probe ${POINT_LIO_MAPPING_SOURCES})
+  target_compile_definitions(chassis_output_probe PRIVATE POINT_LIO_BUILD_CHASSIS_PROBE)
+  ament_target_dependencies(chassis_output_probe
+    rclcpp rclcpp_components rclpy std_srvs geometry_msgs nav_msgs ros_interfaces
+    sensor_msgs visualization_msgs pcl_ros pcl_conversions tf2_ros livox_ros_driver2)
+  target_link_libraries(chassis_output_probe ${PCL_LIBRARIES} Python3::Python)
+  target_include_directories(chassis_output_probe PRIVATE ${Python3_INCLUDE_DIRS})
+  install(TARGETS chassis_output_probe DESTINATION lib/${PROJECT_NAME})
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  foreach(test_name test_kinematics test_alignment)
+    add_test(NAME ${test_name}
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/${test_name}.py)
+    set_tests_properties(${test_name} PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+  endforeach()
+endif()
 
 ament_package()

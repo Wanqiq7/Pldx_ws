@@ -107,7 +107,7 @@ XY 速度替换 MPC 的平移输出；当 `tunnel_prepare_active && !tunnel_read
 odom_topic: /chassis/odom
 ```
 
-- `odom_topic`：实体底盘里程计。pose 使用 `camera_init`，twist 使用 `base_link`；状态转换集中在 `chassis_state`，控制器不再补偿雷达杆臂或固定安装倾角。
+- `odom_topic`：实体底盘里程计。pose 使用 `camera_init`，twist 使用 `base_link`；状态转换集中在 Point-LIO 的底盘输出，控制器不再补偿雷达杆臂或固定安装倾角。
 - 修改后应低速验证原地旋转、纯 x/y 平移和组合运动，确认补偿方向正确。
 
 ## 🚀 启动与检查

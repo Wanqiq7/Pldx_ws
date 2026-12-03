@@ -1,7 +1,7 @@
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -10,6 +10,7 @@ def generate_launch_description():
     # to body/gimbal. Do not hang livox_frame on base_link.
     return LaunchDescription(
         [
+            DeclareLaunchArgument("chassis_enabled", default_value="true"),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
                     PathJoinSubstitution(
@@ -32,6 +33,7 @@ def generate_launch_description():
                         [FindPackageShare("point_lio"), "config", "mid360.yaml"]
                     ),
                     "pointlio_imu_topic": "livox/imu_192_168_1_135",
+                    "chassis_enabled": LaunchConfiguration("chassis_enabled"),
                     "use_intra_process": "true",
                     "container_name": "livox_pointlio_container",
                     "log_level": "info",

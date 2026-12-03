@@ -6,6 +6,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -49,7 +50,9 @@ def generate_launch_description():
         respawn=True,
         respawn_delay=5.0,
         namespace=namespace,
-        parameters=[point_lio_cfg_dir, {"common.imu_topic": imu_topic}],
+        parameters=[point_lio_cfg_dir,
+                    {"common.imu_topic": imu_topic,
+                     "chassis.enabled": ParameterValue(LaunchConfiguration("chassis_enabled"), value_type=bool)}],
         remappings=remappings,
         output="screen",
     )
@@ -70,6 +73,7 @@ def generate_launch_description():
 
     ld = LaunchDescription()
 
+    ld.add_action(DeclareLaunchArgument("chassis_enabled", default_value="false"))
     ld.add_action(declare_namespace)
     ld.add_action(declare_rviz)
     ld.add_action(declare_point_lio_cfg_dir)

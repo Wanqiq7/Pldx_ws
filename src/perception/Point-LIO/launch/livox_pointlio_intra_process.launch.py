@@ -14,6 +14,7 @@ def generate_launch_description():
     container_name = LaunchConfiguration("container_name")
     log_level = LaunchConfiguration("log_level")
     pointlio_imu_topic = LaunchConfiguration("pointlio_imu_topic")
+    chassis_enabled = LaunchConfiguration("chassis_enabled")
     intra_process_value = ParameterValue(use_intra_process, value_type=bool)
 
     container = ComposableNodeContainer(
@@ -37,6 +38,7 @@ def generate_launch_description():
                 name="laserMapping",
                 parameters=[
                     pointlio_params_file,
+                    {"chassis.enabled": ParameterValue(chassis_enabled, value_type=bool)},
                     {"common.imu_topic": pointlio_imu_topic},
                 ],
                 extra_arguments=[{"use_intra_process_comms": intra_process_value}],
@@ -64,6 +66,7 @@ def generate_launch_description():
                 ),
                 description="Point-LIO parameter yaml.",
             ),
+            DeclareLaunchArgument("chassis_enabled", default_value="false"),
             DeclareLaunchArgument("use_intra_process", default_value="true"),
             DeclareLaunchArgument(
                 "container_name",

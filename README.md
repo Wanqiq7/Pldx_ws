@@ -394,26 +394,31 @@ mapping:
   extrinsic_T: [-0.011, -0.02329, 0.04412]
 
 publish:
-  tf_send_en: true
+  tf_send_en: false
 ```
 
 
-| 输出                       | parent / child               | 说明                          |
-| -------------------------- | ---------------------------- | ----------------------------- |
-| `/aft_mapped_to_init`      | `camera_init` → `body`      | LIO odometry                  |
-| `/cloud_registered[_full]` | `camera_init`                | 世界系配准点云                |
-| TF                         | `camera_init` → `body`      | 完整 LIO 姿态（body = 雷达内置 IMU） |
-| TF                         | `body` → `livox_frame`      | 雷达相对 IMU 的静态外参       |
-| TF                         | `body` → `base_link`        | 静态杆臂 `(0, 0.20, 0)`       |
-| TF                         | `base_link` → `base_link_fake` | 取消底盘 yaw，供 Nav2/MPC  |
-| TF                         | `base_link` → `vision_gimbal` | 云台相对底盘角，收到反馈后发布 |
+| 输出 | parent / child | 说明 |
+| --- | --- | --- |
+| `/aft_mapped_to_init` | `camera_init` / `body` | 原始 IMU 里程计 |
+| `/chassis/odom` | `camera_init` / `base_link` | 实体底盘里程计，twist 表达在底盘系 |
+| `/cloud_registered[_full]` | `camera_init` | 世界系配准点云 |
+| TF | `camera_init` → `base_link` | Point-LIO 恢复的完整底盘位姿 |
+| TF | `base_link` → `lidar_yaw_mount` → `body` | 大 Yaw 动态关节与固定 IMU 安装 |
+| TF | `body` → `livox_frame` | 雷达相对 IMU 的静态外参，沿用传感器 launch |
+| TF | `base_link` → `base_link_fake` | 在 camera_init 中保持单位朝向的导航参考系 |
+| TF | `lidar_yaw_mount` → `vision_gimbal` | 当前其他机构锁定时的安装关系 |
 
-> [!CAUTION]
-> `camera_init → base_link` 由 `camera_init → body` 与 `body → base_link` 自动链成，Point-LIO 不再直接发布底盘 TF。`body → base_link`、`base_link → base_link_fake`、`base_link → vision_gimbal` 均由 `fake_vel_transform` 发布；不要再启动 `base_link → livox_frame`、`base_link → gimbal`、`body → vision_gimbal` 或独立的 `gimbal`/`slambase`。
+单雷达和双雷达启动显式启用 `chassis.enabled`，几何参数位于 Point-LIO 的
+`config/mid360.yaml`。底盘状态转换直接接在原有里程计发布处，并复用已有 TF
+broadcaster。启用底盘 TF 时，原始 `camera_init → body` 直连广播自动关闭；
+`fake_vel_transform` 不再同时发布这条物理链。
 
-### 3. Planner / Controller 杆臂
+### 3. Planner / Controller 的底盘输入
 
-`sentry1.yaml` 中 planner 与 controller 的 `lidar_offset_x/y` 必须同为 `[0.0, -0.20]`，参与 `v_body = v_lidar + ω × r`。原地旋转时，补偿后的底盘旋转中心平移速度应接近零。
+规划器、MPC 和通信桥使用 `/chassis/odom`。三维安装几何与关节运动仅在
+Point-LIO 的底盘输出中处理一次，消费者不再配置 `lidar_offset_x/y`。
+雷达随大 Yaw 转动而底盘静止时，恢复后的底盘位置、姿态与速度应保持不变。
 
 ### 4. ROGMap 滑窗与高度
 
@@ -440,10 +445,11 @@ rog_map:
 | 前雷达 IP         | Livox JSON/YAML、Point-LIO IMU topic | `192.168.1.135` |
 | 后雷达 IP         | Livox JSON/YAML                      | `192.168.1.122` |
 | 近场关注中心      | `Point-LIO preprocess.blind_center`  | `[0, 0.20, 0]`  |
-| 雷达 IMU 到底盘   | `fake_vel_transform` `body_to_base_*` | `(0, 0.20, 0)`  |
-| 底盘到云台        | `base_to_gimbal_z` / `joint_yaw_sign` | `0.5 m` / `+1`  |
+| 底盘到大 Yaw 转轴 | `Point-LIO chassis.pivot_xyz`        | `[0, 0, 0.055]` |
+| 大 Yaw 零位/方向  | `Point-LIO chassis.joint_zero` / `joint_direction` | `-π/4` / `+1` |
+| 转动端到雷达 IMU  | `Point-LIO chassis.mount_to_imu_*`  | `mid360.yaml` 中的 CAD 初值 |
 | ROGMap 滑窗中心   | `rog_map.map_sliding.center_offset`  | `[0, 0.20, 0]`  |
-| 速度杆臂          | planner/controller`lidar_offset_*`   | `[0, -0.20]`    |
+| 状态参考点        | planner/controller `odom_topic`      | `/chassis/odom`；实体底盘系速度 |
 
 ### 关键运行参数（`sentry1.yaml` / `mid360.yaml` 基线）
 
@@ -571,22 +577,26 @@ flowchart TB
 map
 ├── minimap
 └── camera_init                    # GICP / LIO odom
-     └── body                      # Point-LIO：雷达内置 IMU，固定在底盘
-          ├── livox_frame          # 雷达相对 IMU 的小外参
-          └── base_link            # 静态杆臂 (0, 0.20, 0)，底盘中心
-               ├── base_link_fake  # 取消 yaw，供 Nav2/MPC
-               └── vision_gimbal   # 云台相对底盘角（下位机反馈）
+     └── base_link                 # Point-LIO：实体底盘参考点
+          ├── base_link_fake       # 在 camera_init 中保持单位旋转，供 Nav2/MPC
+          └── lidar_yaw_mount      # 同期大 Yaw 关节测量
+               ├── body            # 雷达内置 IMU 的固定安装
+               │    └── livox_frame # 雷达相对 IMU 的小外参
+               └── vision_gimbal   # 当前锁定机构下的固定安装
 ```
 
 - `map`：先验全局地图坐标系
 - `camera_init`：Point-LIO 世界坐标系，也是 ROGMap 工作坐标系
-- `body`：雷达内置 IMU 坐标系（雷达固定在底盘）
-- `vision_gimbal`：视觉目标帧，yaw 取自 `/sentry/offline_info.yaw_camerainit_to_gimbal`（云台相对底盘角）
-- `base_link`：底盘中心（`body` 经静态杆臂得到）
+- `body`：雷达内置 IMU 坐标系（随大 Yaw 转动）
+- `lidar_yaw_mount`：大 Yaw 转动端，角度和角速度取自 `/sentry/yaw_joint_state`
+- `vision_gimbal`：当前其他机构锁定时，固定在大 Yaw 转动端的视觉参考帧
+- `base_link`：由同期 IMU 状态和关节测量恢复的实体底盘参考点
 - `base_link_fake`：Nav2 规划用假车头，在 `camera_init` 中朝 +X
 - `minimap`：裁判系统小地图坐标系（红蓝方变换在 launch 中配置）
 
-如果 `tf2_tools view_frames` 出现跳变或成环，优先检查是否仍有 `camera_init → base_link`、`base_link → gimbal`、`body → vision_gimbal`、独立 `gimbal`/`slambase` 或 `base_link → livox_frame` 的旧发布者。
+如果 `tf2_tools view_frames` 出现跳变或成环，检查关键 child 是否存在重复发布者，
+以及是否仍有旧的 `camera_init → body`、`body → base_link`、`base_link → gimbal`、
+`body → vision_gimbal`、独立 `gimbal`/`slambase` 或 `base_link → livox_frame` 发布链。
 
 ## 📂 文件结构
 
@@ -596,13 +606,13 @@ navi_minco_bit_jazzy/
 │   ├── decision/
 │   │   └── bt_manager/                 # 行为树、比赛策略、blackboard
 │   ├── navigation/
-│   │   ├── fake_vel_transform/         # 底盘 / 假车头 / 云台 TF
+│   │   ├── fake_vel_transform/         # 独立 CAD/兼容 TF 工具，默认链路不启用
 │   │   ├── minco_controller/           # Nav2 velocity MPC controller plugin
 │   │   ├── minco_planner/              # 搜索、MINCO、FSM、安全恢复
 │   │   ├── navi2_bringup/              # 包名 navi2：Nav2 launch、地图、参数、RViz
 │   │   └── ros2_libxr/                 # MC02 USB CDC 通信桥
 │   ├── perception/
-│   │   ├── Point-LIO/                  # ROS 2 Point-LIO 与稠密点云输出
+│   │   ├── Point-LIO/                  # LIO、底盘状态/动态 TF 与稠密点云输出
 │   │   ├── livox_ros_driver2/          # Livox SDK2 驱动与双雷达融合
 │   │   ├── icp_relocalization/         # GICP 重定位
 │   │   ├── rog_map/                    # 三维概率地图、投影、Signed ESDF

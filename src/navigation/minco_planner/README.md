@@ -266,7 +266,7 @@ CSV 记录 `planner_mode`、`success`、`failure_reason`、`global_search_time_m
 `header.frame_id=camera_init`，`child_frame_id=base_link`，twist 表达在 `base_link`。
 规划器按消息测量时间将 pose 和完整三维 twist 转到规划世界系；PRIORMAP 下也使用相同
 参考点和 map 定位修正。低速 yaw、坡度姿态与速度来自同一底盘状态。
-雷达安装杆臂只在 `chassis_state` 恢复一次，规划器不再消费 `lidar_offset_x/y`。
+雷达安装杆臂只在 Point-LIO 的底盘输出 恢复一次，规划器不再消费 `lidar_offset_x/y`。
 ROG 点云订阅及其原始雷达 odometry 保持原语义。
 
 隔离 ROS 域下验证真实插件公共接口（不连接硬件）：

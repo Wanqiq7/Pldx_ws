@@ -29,6 +29,469 @@
 #include "runtime_statistics.h"
 #include "sensor_time_rate_limiter.h"
 
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include <map>
+#include <optional>
+#include <ros_interfaces/msg/yaw_joint_state.hpp>
+#include <stdexcept>
+#include <tf2_ros/static_transform_broadcaster.h>
+
+namespace point_lio {
+
+// Pose is expressed in the world frame; twist is expressed in the body's axes.
+struct RigidBodyState
+{
+  Eigen::Vector3d position{Eigen::Vector3d::Zero()};
+  Eigen::Quaterniond rotation{Eigen::Quaterniond::Identity()};
+  Eigen::Vector3d linear{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d angular{Eigen::Vector3d::Zero()};
+};
+
+struct ChassisGeometry
+{
+  Eigen::Vector3d pivot{Eigen::Vector3d::Zero()};
+  Eigen::Quaterniond axisRotation{Eigen::Quaterniond::Identity()};
+  Eigen::Vector3d imuTranslation{Eigen::Vector3d::Zero()};
+  Eigen::Quaterniond imuRotation{Eigen::Quaterniond::Identity()};
+  double jointZero{0.0};
+  double jointDirection{1.0};
+
+  Eigen::Quaterniond mountRotation(double angle) const;
+};
+
+Eigen::Quaterniond rotationFromRpy(const Eigen::Vector3d & rpy);
+RigidBodyState recoverChassisState(
+  const ChassisGeometry & geometry, const RigidBodyState & imu, double angle, double velocity);
+
+Eigen::Quaterniond rotationFromRpy(const Eigen::Vector3d & rpy)
+{
+  return Eigen::AngleAxisd(rpy.z(), Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(rpy.y(), Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(rpy.x(), Eigen::Vector3d::UnitX());
+}
+
+Eigen::Quaterniond ChassisGeometry::mountRotation(double angle) const
+{
+  return axisRotation * Eigen::AngleAxisd(jointDirection * angle + jointZero, Eigen::Vector3d::UnitZ());
+}
+
+RigidBodyState recoverChassisState(
+  const ChassisGeometry & geometry, const RigidBodyState & imu, double angle, double velocity)
+{
+  const auto mount = geometry.mountRotation(angle);
+  RigidBodyState chassis;
+  chassis.rotation = (imu.rotation * (mount * geometry.imuRotation).conjugate()).normalized();
+  const Eigen::Vector3d pivotWorld = chassis.rotation * geometry.pivot;
+  const Eigen::Vector3d armWorld = (chassis.rotation * mount) * geometry.imuTranslation;
+  const Eigen::Vector3d imuOmega = imu.rotation * imu.angular;
+  const Eigen::Vector3d axisWorld = (chassis.rotation * geometry.axisRotation) * Eigen::Vector3d::UnitZ();
+  const Eigen::Vector3d omega = imuOmega - axisWorld * geometry.jointDirection * velocity;
+  const Eigen::Vector3d speed =
+    imu.rotation * imu.linear - omega.cross(pivotWorld) - imuOmega.cross(armWorld);
+  chassis.position = imu.position - pivotWorld - armWorld;
+  chassis.linear = chassis.rotation.conjugate() * speed;
+  chassis.angular = chassis.rotation.conjugate() * omega;
+  return chassis;
+}
+
+struct JointSample
+{
+  double angle;
+  double velocity;
+};
+
+class JointBuffer
+{
+public:
+  void add(int64_t stamp, JointSample sample);
+  std::optional<JointSample> at(int64_t stamp) const;
+  std::optional<int64_t> oldestTime() const;
+  void clear();
+
+private:
+  static constexpr int64_t historyNanoseconds = 5000000000LL;
+  std::map<int64_t, JointSample> samples_;
+};
+
+void JointBuffer::add(int64_t stamp, JointSample sample)
+{
+  if (!std::isfinite(sample.angle) || !std::isfinite(sample.velocity)) {
+    return;
+  }
+  if (!samples_.empty() && stamp < samples_.rbegin()->first - historyNanoseconds) {
+    clear();
+  }
+  samples_[stamp] = sample;
+  const auto cutoff = samples_.rbegin()->first - historyNanoseconds;
+  samples_.erase(samples_.begin(), samples_.lower_bound(cutoff));
+}
+
+std::optional<JointSample> JointBuffer::at(int64_t stamp) const
+{
+  const auto right = samples_.lower_bound(stamp);
+  if (right != samples_.end() && right->first == stamp) {
+    return right->second;
+  }
+  if (right == samples_.begin() || right == samples_.end()) {
+    return std::nullopt;
+  }
+  const auto left = std::prev(right);
+  const double fraction =
+    static_cast<double>(stamp - left->first) / static_cast<double>(right->first - left->first);
+  const double delta = std::remainder(right->second.angle - left->second.angle, 2.0 * M_PI);
+  return JointSample{left->second.angle + fraction * delta,
+    left->second.velocity + fraction * (right->second.velocity - left->second.velocity)};
+}
+
+std::optional<int64_t> JointBuffer::oldestTime() const
+{
+  return samples_.empty() ? std::nullopt : std::optional<int64_t>(samples_.begin()->first);
+}
+
+void JointBuffer::clear()
+{
+  samples_.clear();
+}
+
+// Owns only the output adaptation. Call enqueue from the LIO worker with a completed message.
+class ChassisOutput
+{
+public:
+  ChassisOutput(rclcpp::Node & node, std::shared_ptr<tf2_ros::TransformBroadcaster> broadcaster);
+  ~ChassisOutput();
+  ChassisOutput(const ChassisOutput &) = delete;
+  ChassisOutput & operator=(const ChassisOutput &) = delete;
+
+  void enqueue(const nav_msgs::msg::Odometry & imu);
+  void reset();
+  bool ownsTf() const;
+
+private:
+  struct Impl;
+  std::shared_ptr<Impl> impl_;
+};
+
+namespace {
+
+int64_t stampOf(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
+}
+
+template <typename Vector> void setVector(Vector & message, const Eigen::Vector3d & value)
+{
+  message.x = value.x();
+  message.y = value.y();
+  message.z = value.z();
+}
+
+void setRotation(geometry_msgs::msg::Quaternion & message, const Eigen::Quaterniond & value)
+{
+  message.x = value.x();
+  message.y = value.y();
+  message.z = value.z();
+  message.w = value.w();
+}
+
+geometry_msgs::msg::TransformStamped transform(const builtin_interfaces::msg::Time & stamp,
+  const std::string & parent,
+  const std::string & child,
+  const Eigen::Vector3d & position,
+  const Eigen::Quaterniond & rotation)
+{
+  geometry_msgs::msg::TransformStamped message;
+  message.header.stamp = stamp;
+  message.header.frame_id = parent;
+  message.child_frame_id = child;
+  setVector(message.transform.translation, position);
+  setRotation(message.transform.rotation, rotation);
+  return message;
+}
+
+}  // namespace
+
+struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
+{
+  Impl(rclcpp::Node & node, std::shared_ptr<tf2_ros::TransformBroadcaster> tf)
+  : logger(node.get_logger()), clock(node.get_clock())
+  {
+    enabled = node.declare_parameter("chassis.enabled", false);
+    if (!enabled) {
+      return;
+    }
+    publishTf = node.declare_parameter("chassis.publish_tf", true);
+    world = node.declare_parameter<std::string>("chassis.world_frame", "camera_init");
+    base = node.declare_parameter<std::string>("chassis.base_frame", "base_link");
+    mount = node.declare_parameter<std::string>("chassis.mount_frame", "lidar_yaw_mount");
+    body = node.declare_parameter<std::string>("chassis.body_frame", "body");
+    fake = node.declare_parameter<std::string>("chassis.fake_frame", "base_link_fake");
+    vision = node.declare_parameter<std::string>("chassis.vision_frame", "vision_gimbal");
+    auto vectorParameter = [&](const std::string & name, const std::vector<double> & defaults) {
+      const auto values = node.declare_parameter<std::vector<double>>("chassis." + name, defaults);
+      if (values.size() != 3) {
+        throw std::invalid_argument("chassis." + name + " must contain three values");
+      }
+      Eigen::Vector3d value(values[0], values[1], values[2]);
+      if (!value.allFinite()) {
+        throw std::invalid_argument("chassis." + name + " must be finite");
+      }
+      return value;
+    };
+    geometry.pivot = vectorParameter("pivot_xyz", {0., 0., 0.});
+    geometry.axisRotation = rotationFromRpy(vectorParameter("axis_rpy", {0., 0., 0.}));
+    geometry.imuTranslation = vectorParameter("mount_to_imu_xyz", {0., 0., 0.});
+    geometry.imuRotation = rotationFromRpy(vectorParameter("mount_to_imu_rpy", {0., 0., 0.}));
+    geometry.jointZero = node.declare_parameter("chassis.joint_zero", 0.);
+    geometry.jointDirection = node.declare_parameter("chassis.joint_direction", 1.);
+    if (!std::isfinite(geometry.jointZero) ||
+        (geometry.jointDirection != -1. && geometry.jointDirection != 1.)) {
+      throw std::invalid_argument("chassis joint zero must be finite and direction must be +/-1");
+    }
+    const auto visionPosition = vectorParameter("mount_to_vision_xyz", {0.17282073, -0.042, 0.092});
+    const auto visionRotation = rotationFromRpy(vectorParameter("mount_to_vision_rpy", {0., 0., 0.}));
+    odomPublisher = node.create_publisher<nav_msgs::msg::Odometry>(
+      node.declare_parameter<std::string>("chassis.odom_topic", "/chassis/odom"), 20);
+    differencePublisher =
+      node.create_publisher<geometry_msgs::msg::TwistStamped>("/chassis/pose_difference", 20);
+    jointTopic = node.declare_parameter<std::string>("chassis.joint_topic", "/sentry/yaw_joint_state");
+    if (publishTf) {
+      broadcaster = std::move(tf);
+      staticBroadcaster = std::make_unique<tf2_ros::StaticTransformBroadcaster>(node);
+      std::vector<geometry_msgs::msg::TransformStamped> transforms{
+        transform(clock->now(), mount, body, geometry.imuTranslation, geometry.imuRotation)};
+      if (!vision.empty()) {
+        transforms.push_back(transform(clock->now(), mount, vision, visionPosition, visionRotation));
+      }
+      staticBroadcaster->sendTransform(transforms);
+    }
+    group = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  }
+
+  void start(rclcpp::Node & node)
+  {
+    if (!enabled) {
+      return;
+    }
+    const std::weak_ptr<Impl> weak = shared_from_this();
+    rclcpp::SubscriptionOptions options;
+    options.callback_group = group;
+    subscription = node.create_subscription<ros_interfaces::msg::YawJointState>(
+      jointTopic,
+      200,
+      [weak](ros_interfaces::msg::YawJointState::ConstSharedPtr message) {
+        if (auto self = weak.lock(); self && !self->stopped.load()) {
+          self->onJoint(*message);
+        }
+      },
+      options);
+    timer = node.create_wall_timer(
+      std::chrono::milliseconds(1),
+      [weak] {
+        if (auto self = weak.lock(); self && !self->stopped.load()) {
+          self->drain();
+        }
+      },
+      group);
+  }
+
+  void stop()
+  {
+    stopped.store(true);
+    if (timer) {
+      timer->cancel();
+    }
+  }
+
+  void reset()
+  {
+    std::lock_guard<std::mutex> lock(queueMutex);
+    pending.clear();
+    lastLioStamp.reset();
+    generation.fetch_add(1);
+  }
+
+  void enqueue(const nav_msgs::msg::Odometry & message)
+  {
+    if (!enabled || stopped.load()) {
+      return;
+    }
+    const int64_t stamp = stampOf(message.header.stamp);
+    std::lock_guard<std::mutex> lock(queueMutex);
+    if (lastLioStamp && stamp < *lastLioStamp - 1000000000LL) {
+      pending.clear();
+      generation.fetch_add(1);
+    }
+    lastLioStamp = stamp;
+    if (pending.size() == maxPending) {
+      pending.pop_front();
+    }
+    pending.push_back(message);
+  }
+
+  void synchronizeGeneration()
+  {
+    const auto current = generation.load();
+    if (current != outputGeneration) {
+      joints.clear();
+      previous.reset();
+      outputGeneration = current;
+    }
+  }
+
+  void onJoint(const ros_interfaces::msg::YawJointState & message)
+  {
+    synchronizeGeneration();
+    if (message.header.frame_id != base || message.child_frame_id != mount) {
+      RCLCPP_ERROR_THROTTLE(logger, *clock, 5000, "YawJointState frames do not match chassis geometry");
+      return;
+    }
+    joints.add(stampOf(message.header.stamp), {message.angle, message.velocity});
+    drain();
+  }
+
+  void drain()
+  {
+    for (size_t count = 0; count < maxBatch && !stopped.load(); ++count) {
+      synchronizeGeneration();
+      nav_msgs::msg::Odometry message;
+      std::optional<JointSample> joint;
+      uint64_t sampleGeneration;
+      {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (pending.empty()) {
+          return;
+        }
+        sampleGeneration = generation.load();
+        if (sampleGeneration != outputGeneration) {
+          continue;
+        }
+        const auto stamp = stampOf(pending.front().header.stamp);
+        joint = joints.at(stamp);
+        if (!joint) {
+          const auto oldest = joints.oldestTime();
+          if (oldest && stamp < *oldest) {
+            pending.pop_front();
+            continue;
+          }
+          return;
+        }
+        message = std::move(pending.front());
+        pending.pop_front();
+      }
+      if (sampleGeneration == generation.load()) {
+        publish(message, *joint, sampleGeneration);
+      }
+    }
+  }
+
+  void publish(const nav_msgs::msg::Odometry & message, JointSample joint, uint64_t sampleGeneration)
+  {
+    if (message.header.frame_id != world || message.child_frame_id != body) {
+      RCLCPP_ERROR_THROTTLE(logger, *clock, 5000, "LIO Odometry frames do not match chassis geometry");
+      return;
+    }
+    const auto & pose = message.pose.pose;
+    const auto & twist = message.twist.twist;
+    RigidBodyState imu;
+    imu.position = {pose.position.x, pose.position.y, pose.position.z};
+    imu.rotation = {pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z};
+    imu.linear = {twist.linear.x, twist.linear.y, twist.linear.z};
+    imu.angular = {twist.angular.x, twist.angular.y, twist.angular.z};
+    if (!imu.position.allFinite() || !imu.rotation.coeffs().allFinite() ||
+        imu.rotation.squaredNorm() < 1e-12 || !imu.linear.allFinite() || !imu.angular.allFinite()) {
+      RCLCPP_ERROR_THROTTLE(logger, *clock, 5000, "Invalid LIO state for chassis output");
+      return;
+    }
+    imu.rotation.normalize();
+    const auto state = recoverChassisState(geometry, imu, joint.angle, joint.velocity);
+    if (!state.position.allFinite() || !state.linear.allFinite() || !state.angular.allFinite() ||
+        sampleGeneration != generation.load() || stopped.load()) {
+      return;
+    }
+    nav_msgs::msg::Odometry output;
+    output.header = message.header;
+    output.child_frame_id = base;
+    setVector(output.pose.pose.position, state.position);
+    setRotation(output.pose.pose.orientation, state.rotation);
+    setVector(output.twist.twist.linear, state.linear);
+    setVector(output.twist.twist.angular, state.angular);
+    odomPublisher->publish(output);
+    if (publishTf) {
+      broadcaster->sendTransform(std::vector<geometry_msgs::msg::TransformStamped>{
+        transform(message.header.stamp, world, base, state.position, state.rotation),
+        transform(message.header.stamp, base, mount, geometry.pivot, geometry.mountRotation(joint.angle)),
+        transform(message.header.stamp, base, fake, Eigen::Vector3d::Zero(), state.rotation.conjugate())});
+    }
+    const int64_t stamp = stampOf(message.header.stamp);
+    if (previous) {
+      const double dt = static_cast<double>(stamp - previous->first) * 1e-9;
+      if (dt > 0. && dt < 1.) {
+        geometry_msgs::msg::TwistStamped difference;
+        difference.header.frame_id = world;
+        difference.header.stamp = rclcpp::Time(previous->first + (stamp - previous->first) / 2);
+        setVector(difference.twist.linear, (state.position - previous->second.position) / dt);
+        const Eigen::AngleAxisd delta(state.rotation * previous->second.rotation.conjugate());
+        setVector(difference.twist.angular, delta.axis() * delta.angle() / dt);
+        differencePublisher->publish(difference);
+      }
+    }
+    if (!previous || stamp > previous->first) {
+      previous = std::make_pair(stamp, state);
+    }
+  }
+
+  static constexpr size_t maxPending = 2000, maxBatch = 64;
+  bool enabled{false}, publishTf{false};
+  std::atomic<bool> stopped{false};
+  rclcpp::Logger logger;
+  rclcpp::Clock::SharedPtr clock;
+  ChassisGeometry geometry;
+  std::string world, base, mount, body, fake, vision, jointTopic;
+  rclcpp::CallbackGroup::SharedPtr group;
+  rclcpp::TimerBase::SharedPtr timer;
+  rclcpp::Subscription<ros_interfaces::msg::YawJointState>::SharedPtr subscription;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odomPublisher;
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr differencePublisher;
+  std::shared_ptr<tf2_ros::TransformBroadcaster> broadcaster;
+  std::unique_ptr<tf2_ros::StaticTransformBroadcaster> staticBroadcaster;
+  std::mutex queueMutex;
+  std::deque<nav_msgs::msg::Odometry> pending;
+  std::optional<int64_t> lastLioStamp;
+  std::atomic<uint64_t> generation{0};
+  uint64_t outputGeneration{0};
+  JointBuffer joints;
+  std::optional<std::pair<int64_t, RigidBodyState>> previous;
+};
+
+ChassisOutput::ChassisOutput(
+  rclcpp::Node & node, std::shared_ptr<tf2_ros::TransformBroadcaster> broadcaster)
+: impl_(std::make_shared<Impl>(node, std::move(broadcaster)))
+{
+  impl_->start(node);
+}
+
+ChassisOutput::~ChassisOutput()
+{
+  impl_->stop();
+}
+
+void ChassisOutput::enqueue(const nav_msgs::msg::Odometry & imu)
+{
+  impl_->enqueue(imu);
+}
+
+void ChassisOutput::reset()
+{
+  impl_->reset();
+}
+
+bool ChassisOutput::ownsTf() const
+{
+  return impl_->enabled && impl_->publishTf;
+}
+
+}  // namespace point_lio
+
 using namespace std;
 
 #define PUBFRAME_PERIOD (20)
@@ -515,7 +978,8 @@ template <typename T> void set_posestamp(T & out)
 
 // 发布里程计话题
 void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr & pubOdomAftMapped,
-  std::shared_ptr<tf2_ros::TransformBroadcaster> & tf_br)
+  std::shared_ptr<tf2_ros::TransformBroadcaster> & tf_br,
+  point_lio::ChassisOutput & chassis_output)
 {
   static point_lio::SensorTimeRateLimiter odom_rate_limiter;
   const double odom_sensor_time = publish_odometry_without_downsample ? time_current : lidar_end_time;
@@ -623,11 +1087,12 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
   }
 
   pubOdomAftMapped->publish(odomAftMapped);
+  chassis_output.enqueue(odomAftMapped);
   const double publish_time =
     std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
   point_lio::RuntimeStatistics::instance().recordOdomPublish(odom_sensor_time, publish_time);
 
-  if (tf_send_en) {
+  if (tf_send_en && !chassis_output.ownsTf()) {
     geometry_msgs::msg::TransformStamped transform;
     transform.header.frame_id = "camera_init";
     transform.child_frame_id = "body";
@@ -672,6 +1137,7 @@ public:
   ~LaserMappingNode() override
   {
     stopWorker();
+    chassis_output_.reset();
     if (!pcl_wait_save->empty() && pcd_save_en) {
       string file_name = string("scans.pcd");
       string all_points_dir(string(string(ROOT_DIR) + "PCD/") + file_name);
@@ -787,6 +1253,7 @@ private:
     pub_odom_aft_mapped_ = create_publisher<nav_msgs::msg::Odometry>("aft_mapped_to_init", 20);
     pub_path_ = create_publisher<nav_msgs::msg::Path>("path", 20);
     tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
+    chassis_output_ = std::make_unique<ChassisOutput>(*this, tf_broadcaster_);
   }
 
   void startWorker()
@@ -820,6 +1287,7 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_odom_aft_mapped_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_path_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+  std::unique_ptr<ChassisOutput> chassis_output_;
 
   double last_proc_time_{-1.0};
   int startup_frame_cnt_{0};
@@ -883,6 +1351,7 @@ void LaserMappingNode::processingLoop()
       last_proc_time_ = Measures.lidar_beg_time;
       if (flg_reset) {
         RCLCPP_WARN(LOGGER, "reset when rosbag play back");
+        chassis_output_->reset();
         p_imu->Reset();
         feats_undistort.reset(new PointCloudXYZI());
         if (use_imu_as_input) {
@@ -1188,7 +1657,7 @@ void LaserMappingNode::processingLoop()
             if (publish_odometry_without_downsample) {
               /******* Publish odometry *******/
 
-              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_);
+              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassis_output_);
               if (RuntimeStatistics::instance().enabled()) {
                 RuntimeStatistics::instance().recordMat(makeStateLogRecord());
               }
@@ -1371,7 +1840,7 @@ void LaserMappingNode::processingLoop()
             if (publish_odometry_without_downsample) {
               /******* Publish odometry *******/
 
-              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_);
+              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassis_output_);
               if (RuntimeStatistics::instance().enabled()) {
                 RuntimeStatistics::instance().recordMat(makeStateLogRecord());
               }
@@ -1455,7 +1924,7 @@ void LaserMappingNode::processingLoop()
       }
       /******* Publish odometry downsample *******/
       if (!publish_odometry_without_downsample) {
-        publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_);
+        publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassis_output_);
       }
 
       /*** add the feature points to map ***/
@@ -1578,8 +2047,27 @@ void LaserMappingNode::processingLoop()
 
 }  // namespace point_lio
 
-#ifndef POINT_LIO_BUILD_MAIN
+#if !defined(POINT_LIO_BUILD_MAIN) && !defined(POINT_LIO_BUILD_CHASSIS_PROBE)
 RCLCPP_COMPONENTS_REGISTER_NODE(point_lio::LaserMappingNode)
+#endif
+
+#ifdef POINT_LIO_BUILD_CHASSIS_PROBE
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<rclcpp::Node>("point_lio_chassis_probe");
+  auto broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(*node);
+  point_lio::ChassisOutput output(*node, broadcaster);
+  auto raw = node->create_publisher<nav_msgs::msg::Odometry>("/aft_mapped_to_init", 20);
+  auto input = node->create_subscription<nav_msgs::msg::Odometry>(
+    "/chassis/test/imu", rclcpp::SensorDataQoS(), [&](nav_msgs::msg::Odometry::ConstSharedPtr message) {
+      raw->publish(*message);
+      output.enqueue(*message);
+    });
+  rclcpp::spin(node);
+  rclcpp::shutdown();
+  return 0;
+}
 #endif
 
 #ifdef POINT_LIO_BUILD_MAIN

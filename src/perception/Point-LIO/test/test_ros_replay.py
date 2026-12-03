@@ -29,7 +29,7 @@ class ReplayTest(unittest.TestCase):
     def test_four_scenarios_and_unique_physical_tf(self):
         rclpy.init()
         node = rclpy.create_node('chassis_replay')
-        odom_pub = node.create_publisher(Odometry, '/aft_mapped_to_init', 50)
+        odom_pub = node.create_publisher(Odometry, '/chassis/test/imu', 50)
         joint_pub = node.create_publisher(YawJointState, '/sentry/yaw_joint_state', 200)
         observed, differences, transforms, packets = {}, [], {}, []
         planner_poses, planner_velocities, predictions, commands = {}, {}, {}, []
@@ -62,8 +62,8 @@ class ReplayTest(unittest.TestCase):
         report = []
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / 'geometry.yaml'
-            config.write_text(yaml.safe_dump({'chassis_state': {'ros__parameters': geometry}}))
-            process = subprocess.Popen(['ros2', 'run', 'chassis_state', 'chassis_state',
+            config.write_text(yaml.safe_dump({'/**': {'ros__parameters': {'chassis': {key: value for key, value in geometry.items() if key != 'use_sim_time'} | {'enabled': True}, 'use_sim_time': True}}}))
+            process = subprocess.Popen(['ros2', 'run', 'point_lio', 'chassis_output_probe',
                                         '--ros-args', '--params-file', str(config)], start_new_session=True)
             capture = subprocess.Popen(['ros2', 'run', 'ros2_libxr', 'chassis_command_capture',
                                         '--ros-args', '-p', 'rotate_latency:=0.0',

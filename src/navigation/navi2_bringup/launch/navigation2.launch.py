@@ -54,12 +54,6 @@ def generate_launch_description():
         #     arguments=['4.234', '7.1', '0', '0.04', '0', '0', 'map', 'camera_init'],
         #     output='screen'),
 
-        launch.actions.IncludeLaunchDescription(
-            PythonLaunchDescriptionSource([
-                get_package_share_directory('chassis_state'),
-                '/launch/chassis_state.launch.py']),
-            launch_arguments={'use_sim_time': use_sim_time}.items()),
-
         # 静态TF: map -> minimap
         launch_ros.actions.Node(
             package='tf2_ros',
