@@ -175,7 +175,7 @@ GicpRosInterface::GicpRosInterface(const rclcpp::NodeOptions & options)
 
   // 超时参数
   timeout_seconds_ = this->declare_parameter<double>("timeout_seconds", 30.0);
-  reloc_start_time_ = std::chrono::steady_clock::now();  // 记录开始时间
+  reloc_start_time_ = this->now();  // 记录开始时间
 
   // 默认位姿参数 [x, y, z, roll, pitch, yaw]
   default_pose_on_timeout_ = this->declare_parameter<std::vector<double>>(
@@ -188,7 +188,7 @@ GicpRosInterface::GicpRosInterface(const rclcpp::NodeOptions & options)
     default_pose_on_timeout_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   }
 
-  reloc_start_time_ = std::chrono::steady_clock::now();  // 记录开始时间
+  reloc_start_time_ = this->now();  // 记录开始时间
   std::cout << color_text::BLUE << "[GICP] Relocalization initialized: mode=" << mode_str
             << ", map_frame=" << map_frame_ << ", source_topic=" << source_cloud_topic_
             << ", alignment_hz=" << alignment_frequency_ << ", tf_hz=" << tf_publish_frequency_
@@ -387,7 +387,7 @@ void GicpRosInterface::relocalizeServiceCallback(
   last_cloud_stamp_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
 
   // 超时计时器重置
-  reloc_start_time_ = std::chrono::steady_clock::now();
+  reloc_start_time_ = this->now();
 
   // 2. Reactivate Lidar Subscription if needed
   if (!lidar_sub_) {
@@ -816,9 +816,7 @@ void GicpRosInterface::runFSM()
 {
   // 检查当前状态是否正在进行重定位
   if ((state_ == State::INITIALIZING || state_ == State::CONVERGING) && !has_localized_once_) {
-    auto now = std::chrono::steady_clock::now();  // 获取当前时间
-    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - reloc_start_time_)
-                     .count();  // 计算时间差（秒）
+    const double elapsed = (this->now() - reloc_start_time_).seconds();
 
     // 如果超过设定的超时时间
     if (elapsed > timeout_seconds_) {

@@ -438,7 +438,7 @@ bool MincoMpcController::inputsFreshLocked() const
     const double age = (ros_now - rclcpp::Time(stamp, ros_now.get_clock_type())).seconds();
     const double receive_age = std::chrono::duration<double>(steady_now - received).count();
     return std::isfinite(age) && age >= 0.0 && age <= timeout && receive_age >= 0.0 &&
-           receive_age <= timeout;
+           (node->get_clock()->ros_time_is_active() || receive_age <= timeout);
   };
   return fresh(latest_opt_path_->header.stamp, reference_received_at_, reference_timeout_sec_) &&
          fresh(latest_odom_->header.stamp, odom_received_at_, odom_timeout_sec_);
@@ -821,8 +821,9 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
           : std::numeric_limits<double>::infinity();
       if (!inputs_fresh || reference_version != reference_version_ || !inputsFreshLocked() ||
           sampled_odom_age < 0.0 || sampled_odom_age > odom_timeout_sec_ ||
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - odom_received).count() >
-            odom_timeout_sec_) {
+          (!node->get_clock()->ros_time_is_active() &&
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - odom_received).count() >
+              odom_timeout_sec_)) {
         out_cmd.twist = geometry_msgs::msg::Twist{};
         success = false;
       }

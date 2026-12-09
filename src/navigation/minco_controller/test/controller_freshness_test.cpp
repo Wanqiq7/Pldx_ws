@@ -227,6 +227,20 @@ TEST_F(ControllerFreshnessTest, FreshInputProducesMotion)
   EXPECT_DOUBLE_EQ(cmd.twist.angular.z, 1.0);
 }
 
+TEST_F(ControllerFreshnessTest, PausedSimulationDoesNotExpireInputsByWallReceiptAge)
+{
+  node->set_parameter(rclcpp::Parameter("use_sim_time", true));
+  ASSERT_EQ(rcl_enable_ros_time_override(node->get_clock()->get_clock_handle()), RCL_RET_OK);
+  ASSERT_EQ(rcl_set_ros_time_override(node->get_clock()->get_clock_handle(), 251000000000LL), RCL_RET_OK);
+  MincoMpcControllerTestPeer::restart(controller);
+  MincoMpcControllerTestPeer::expireReceipt(controller, true);
+  MincoMpcControllerTestPeer::expireReceipt(controller, false);
+  const auto command = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
+  EXPECT_GT(command.twist.linear.x, 0.0);
+  ASSERT_EQ(rcl_set_ros_time_override(node->get_clock()->get_clock_handle(), 252000000000LL), RCL_RET_OK);
+  expectStopped();
+}
+
 TEST_F(ControllerFreshnessTest, ShortRecoveryReferenceHonorsSimulationClockAndFreshnessGuards)
 {
   node->set_parameter(rclcpp::Parameter("use_sim_time", true));
