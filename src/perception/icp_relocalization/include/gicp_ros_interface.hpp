@@ -14,6 +14,7 @@
 
 #include "std_srvs/srv/trigger.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -38,7 +39,8 @@ private:
   // 超时处理
   rclcpp::Time reloc_start_time_{0, 0, RCL_ROS_TIME};  // 重定位开始时间
   double timeout_seconds_;                             // 超时阈值
-  std::vector<double> default_pose_on_timeout_;        // 超时后发布的默认位姿
+  bool require_convergence_before_tf_ = false;
+  std::vector<double> default_pose_on_timeout_;  // 超时后发布的默认位姿
 
   // 默认位姿发布函数
   void publishDefaultPose();
@@ -175,10 +177,10 @@ private:
   bool results_recording_enabled_ = false;
   std::string results_path_ = "/tmp/gicp_relocalization_results.csv";
   std::ofstream results_stream_;
-  int converged_count_threshold_;     // 收敛次数阈值
-  int converged_count_ = 0;           // 当前收敛次数
-  bool has_localized_once_ = false;   // 是否曾经成功进入LOCALIZED
-  std::vector<double> initial_pose_;  // 初始位姿猜测 [x, y, z, roll, pitch, yaw]
+  int converged_count_threshold_;               // 收敛次数阈值
+  int converged_count_ = 0;                     // 当前收敛次数
+  std::atomic_bool has_localized_once_{false};  // 是否曾经成功进入LOCALIZED
+  std::vector<double> initial_pose_;            // 初始位姿猜测 [x, y, z, roll, pitch, yaw]
 
   std::chrono::duration<double> fsm_period_{1.0};
   double tf_publish_frequency_ = 10.0;

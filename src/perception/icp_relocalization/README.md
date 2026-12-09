@@ -147,6 +147,7 @@ flowchart RL
 | `initial_pose_guard.max_yaw_correction` | double | 0.15 | 首次定位最大 yaw 修正（rad）。 |
 | `results.enable` | bool | false | 是否追加记录每次最终配准尝试。示例配置为 `true`。 |
 | `results.path` | string | `/tmp/gicp_relocalization_results.csv` | CSV 输出路径；自动创建父目录并即时 flush。 |
+| `require_convergence_before_tf` | bool | false | 开启后，仅在多个独立窗口通过质量和稳定性检查后发布定位 TF，同时禁用超时默认位姿回退。MuJoCo 验收启用此项；默认部署行为保持兼容。 |
 
 当 `publish_planar_tf: false` 时，上述平移门限按 XYZ 欧氏距离检查，旋转门限按完整 SO(3) 角距离检查；首次修正、收敛窗口和持续定位的跳变检查使用同一几何定义。参数名保留兼容，`max_yaw_*` 此时表示完整旋转角，而非仅 yaw。`publish_planar_tf: true` 继续使用 XY/yaw。
 

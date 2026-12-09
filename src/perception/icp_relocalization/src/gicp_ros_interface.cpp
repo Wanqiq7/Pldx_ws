@@ -175,6 +175,7 @@ GicpRosInterface::GicpRosInterface(const rclcpp::NodeOptions & options)
 
   // 超时参数
   timeout_seconds_ = this->declare_parameter<double>("timeout_seconds", 30.0);
+  require_convergence_before_tf_ = this->declare_parameter<bool>("require_convergence_before_tf", false);
   reloc_start_time_ = this->now();  // 记录开始时间
 
   // 默认位姿参数 [x, y, z, roll, pitch, yaw]
@@ -350,7 +351,7 @@ void GicpRosInterface::tfPublishTimerCallback()
   Eigen::Matrix4f pose_snapshot = Eigen::Matrix4f::Identity();
   {
     std::lock_guard<std::mutex> lock(pose_mtx_);
-    if (!gicp_initialized_) {
+    if (!gicp_initialized_ || (require_convergence_before_tf_ && !has_localized_once_)) {
       return;
     }
     pose_snapshot = map_to_camera_init_;
@@ -819,7 +820,7 @@ void GicpRosInterface::runFSM()
     const double elapsed = (this->now() - reloc_start_time_).seconds();
 
     // 如果超过设定的超时时间
-    if (elapsed > timeout_seconds_) {
+    if (!require_convergence_before_tf_ && elapsed > timeout_seconds_) {
       std::cout << color_text::YELLOW << "[GICP] Relocalization timeout after " << elapsed
                 << " s (threshold: " << timeout_seconds_ << " s), fallback to default pose"
                 << color_text::RESET << std::endl;
