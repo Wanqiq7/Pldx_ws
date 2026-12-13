@@ -25,6 +25,8 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <array>
+#include <ament_index_cpp/get_package_share_directory.hpp>
 
 #include "waypoint_editor/waypoint_editor_tool.hpp"
 
@@ -70,7 +72,155 @@ void WaypointEditorTool::onInitialize()
         }
     );
 
+    navigation_client_ = rclcpp_action::create_client<NavigateThroughPoses>(nh_, "navigate_through_poses");
+    navigation_state_ = std::make_shared<NavigationState>();
+    navigation_state_->status_pub = nh_->create_publisher<std_msgs::msg::String>(
+        "waypoint_navigation_status", 10);
+    start_navigation_service_ = nh_->create_service<Trigger>(
+        "navigate_editor_waypoints",
+        [this](const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response) {
+            startNavigation(*response);
+        });
+    cancel_navigation_service_ = nh_->create_service<Trigger>(
+        "cancel_editor_navigation",
+        [this](const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response) {
+            cancelNavigation(*response);
+        });
+
     waypoints_.clear();
+}
+
+void WaypointEditorTool::load(const rviz_common::Config &config)
+{
+    PoseTool::load(config);
+    if (!config.mapGetString("Waypoint File", &waypoint_file_) || waypoint_file_.isEmpty()) {
+        return;
+    }
+
+    QString path = waypoint_file_;
+    const QString prefix = "package://";
+    if (path.startsWith(prefix)) {
+        const int separator = path.indexOf('/', prefix.size());
+        if (separator <= prefix.size()) {
+            RCLCPP_ERROR(nh_->get_logger(), "Invalid waypoint package URL: %s", qPrintable(path));
+            return;
+        }
+        try {
+            const auto package = path.mid(prefix.size(), separator - prefix.size()).toStdString();
+            path = QString::fromStdString(ament_index_cpp::get_package_share_directory(package)) +
+                path.mid(separator);
+        } catch (const std::exception &error) {
+            RCLCPP_ERROR(nh_->get_logger(), "%s", error.what());
+            return;
+        }
+    }
+
+    Trigger::Response response;
+    loadWaypointsFile(path, response);
+    if (response.success) {
+        RCLCPP_INFO(nh_->get_logger(), "%s", response.message.c_str());
+    } else {
+        RCLCPP_ERROR(nh_->get_logger(), "%s", response.message.c_str());
+    }
+}
+
+void WaypointEditorTool::save(rviz_common::Config config) const
+{
+    PoseTool::save(config);
+    if (!waypoint_file_.isEmpty()) {
+        config.mapSetValue("Waypoint File", waypoint_file_);
+    }
+}
+
+void WaypointEditorTool::NavigationState::publishStatus(const std::string &text) const
+{
+    std_msgs::msg::String message;
+    message.data = text;
+    status_pub->publish(message);
+}
+
+void WaypointEditorTool::startNavigation(Trigger::Response &response)
+{
+    const auto state = navigation_state_;
+    if (state->pending || state->goal) {
+        response.message = "A waypoint task is already active";
+        return;
+    }
+    if (waypoints_.empty()) {
+        response.message = "Add or load waypoints first";
+        return;
+    }
+    if (!navigation_client_->action_server_is_ready()) {
+        response.message = "Nav2 navigate_through_poses is unavailable";
+        return;
+    }
+
+    NavigateThroughPoses::Goal request;
+    request.poses.reserve(waypoints_.size());
+    const auto stamp = nh_->now();
+    for (const auto &waypoint : waypoints_) {
+        auto pose = waypoint.pose;
+        pose.header.stamp = stamp;
+        request.poses.push_back(std::move(pose));
+    }
+
+    rclcpp_action::Client<NavigateThroughPoses>::SendGoalOptions options;
+    options.goal_response_callback = [state, count = request.poses.size()](GoalHandle::SharedPtr goal) {
+        state->pending = false;
+        state->goal = goal;
+        state->publishStatus(goal ? "Navigating through " + std::to_string(count) + " waypoints" :
+            "Nav2 rejected the waypoint task");
+    };
+    options.result_callback = [weak_state = std::weak_ptr<NavigationState>(state)](
+        const GoalHandle::WrappedResult &result) {
+        const auto state = weak_state.lock();
+        if (!state) {
+            return;
+        }
+        state->goal.reset();
+        auto status = std::string("Waypoint navigation failed");
+        if (result.code == rclcpp_action::ResultCode::SUCCEEDED) {
+            status = "Waypoint navigation completed";
+        } else if (result.code == rclcpp_action::ResultCode::CANCELED) {
+            status = "Waypoint navigation canceled";
+        } else if (result.result && !result.result->error_msg.empty()) {
+            status += ": " + result.result->error_msg;
+        }
+        state->publishStatus(status);
+    };
+
+    state->pending = true;
+    try {
+        navigation_client_->async_send_goal(request, options);
+    } catch (const std::exception &error) {
+        state->pending = false;
+        response.message = error.what();
+        return;
+    }
+    response.success = true;
+}
+
+void WaypointEditorTool::cancelNavigation(Trigger::Response &response)
+{
+    const auto state = navigation_state_;
+    const auto goal = state->goal;
+    if (!goal) {
+        response.message = state->pending ? "Waiting for Nav2 to accept the task" :
+            "No active waypoint task";
+        return;
+    }
+    try {
+        navigation_client_->async_cancel_goal(goal, [state, goal](const auto &reply) {
+            if (state->goal == goal) {
+                state->publishStatus(reply->goals_canceling.empty() ? "Nav2 rejected cancellation" :
+                    "Canceling waypoint navigation");
+            }
+        });
+    } catch (const std::exception &error) {
+        response.message = error.what();
+        return;
+    }
+    response.success = true;
 }
 
 void WaypointEditorTool::onPoseSet(double x, double y, double theta)
@@ -491,37 +641,53 @@ void WaypointEditorTool::handleLoadWaypoints(const std::shared_ptr<std_srvs::srv
         return;
     }
 
-    QFile file(qpath);
+    loadWaypointsFile(qpath, *res);
+    if (!res->success) {
+        QMessageBox::warning(nullptr, tr("Error"), QString::fromStdString(res->message));
+    }
+}
+
+void WaypointEditorTool::loadWaypointsFile(const QString &path, Trigger::Response &response)
+{
+    QFile file(path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QMessageBox::warning(nullptr, tr("Error"), tr("Cannot open file:\n%1").arg(qpath));
-        res->success = false;
-        res->message = "Failed to open file: " + qpath.toStdString();
+        response.message = "Failed to open file: " + path.toStdString();
         return;
     }
 
     QTextStream in(&file);
-    QString header = in.readLine();
-
-    waypoints_.clear();
+    in.readLine();
+    std::vector<Waypoint> loaded;
+    std::size_t line_number = 1;
 
     while (!in.atEnd()) {
+        ++line_number;
         QString line = in.readLine().trimmed();
         if (line.isEmpty()) continue;
 
         QStringList cols = line.split(',');
-        if (cols.size() < 9) continue;
+        if (cols.size() < 9) {
+            response.message = "Invalid waypoint at CSV line " + std::to_string(line_number);
+            return;
+        }
 
         Waypoint wp;
         wp.pose.header.frame_id = "map";
         wp.pose.header.stamp = nh_->now();
-        bool ok = false;
-        wp.pose.pose.position.x    = cols[1].toDouble(&ok);  if (!ok) continue;
-        wp.pose.pose.position.y    = cols[2].toDouble(&ok);  if (!ok) continue;
-        wp.pose.pose.position.z    = cols[3].toDouble(&ok);  if (!ok) continue;
-        wp.pose.pose.orientation.x = cols[4].toDouble(&ok);  if (!ok) continue;
-        wp.pose.pose.orientation.y = cols[5].toDouble(&ok);  if (!ok) continue;
-        wp.pose.pose.orientation.z = cols[6].toDouble(&ok);  if (!ok) continue;
-        wp.pose.pose.orientation.w = cols[7].toDouble(&ok);  if (!ok) continue;
+        auto &position = wp.pose.pose.position;
+        auto &orientation = wp.pose.pose.orientation;
+        const std::array<double *, 7> fields{
+            &position.x, &position.y, &position.z,
+            &orientation.x, &orientation.y, &orientation.z, &orientation.w};
+        int column = 1;
+        for (auto *field : fields) {
+            bool valid = false;
+            *field = cols[column++].toDouble(&valid);
+            if (!valid || !std::isfinite(*field)) {
+                response.message = "Invalid pose at CSV line " + std::to_string(line_number);
+                return;
+            }
+        }
 
         QStringList cmdParts = cols.mid(8);
         for (int i = cmdParts.size() - 1; i >= 0; --i) {
@@ -535,9 +701,13 @@ void WaypointEditorTool::handleLoadWaypoints(const std::shared_ptr<std_srvs::srv
             cmd = cmd.mid(1, cmd.size() - 2);
         }
         wp.function_command = cmd.toStdString();
-        waypoints_.push_back(std::move(wp));
+        loaded.push_back(std::move(wp));
     }
-    file.close();
+    if (loaded.empty()) {
+        response.message = "No waypoints in " + path.toStdString();
+        return;
+    }
+    waypoints_ = std::move(loaded);
 
     total_wp_dist_ = 0.0;
     last_wp_dist_  = 0.0;
@@ -555,8 +725,8 @@ void WaypointEditorTool::handleLoadWaypoints(const std::shared_ptr<std_srvs::srv
 
     updateWaypointMarker();
 
-    res->success = true;
-    res->message = "Loaded " + std::to_string(waypoints_.size()) + " waypoints from " + qpath.toStdString();
+    response.success = true;
+    response.message = "Loaded " + std::to_string(waypoints_.size()) + " waypoints from " + path.toStdString();
 }
 
 void WaypointEditorTool::activate() {}

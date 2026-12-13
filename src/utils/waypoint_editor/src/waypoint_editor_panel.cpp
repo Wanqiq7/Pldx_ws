@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QFileDialog>
 #include <QPixmap>
+#include <QPointer>
 #include <QFont>
 #include <QFontMetrics>
 #include <QSizePolicy>
@@ -106,6 +107,8 @@ WaypointEditorPanel::WaypointEditorPanel(QWidget *parent) : rviz_common::Panel(p
     load_2d_map_button_    = new QPushButton("Load Map", this);
     load_waypoints_button_ = new QPushButton("Load WPs", this);
     save_waypoints_button_ = new QPushButton("Save WPs", this);
+    auto *start_navigation_button = new QPushButton(tr("Navigate Through WPs"), this);
+    auto *cancel_navigation_button = new QPushButton(tr("Cancel Navigation"), this);
 
     QHBoxLayout *button_layout = new QHBoxLayout;
     button_layout->setContentsMargins(0, 0, 0, 0);
@@ -113,6 +116,11 @@ WaypointEditorPanel::WaypointEditorPanel(QWidget *parent) : rviz_common::Panel(p
     button_layout->addWidget(load_2d_map_button_);
     button_layout->addWidget(load_waypoints_button_);
     button_layout->addWidget(save_waypoints_button_);
+
+    auto *navigation_layout = new QHBoxLayout;
+    navigation_layout->addWidget(start_navigation_button);
+    navigation_layout->addWidget(cancel_navigation_button);
+    status_value_label_->setWordWrap(true);
 
     // Main layout
     layout_ = new QVBoxLayout;
@@ -122,6 +130,7 @@ WaypointEditorPanel::WaypointEditorPanel(QWidget *parent) : rviz_common::Panel(p
     layout_->addLayout(top_layout);
     layout_->addSpacing(8);
     layout_->addLayout(button_layout);
+    layout_->addLayout(navigation_layout);
     layout_->addStretch();
 
     setLayout(layout_);
@@ -130,6 +139,12 @@ WaypointEditorPanel::WaypointEditorPanel(QWidget *parent) : rviz_common::Panel(p
     connect(load_2d_map_button_, &QPushButton::clicked, this, &WaypointEditorPanel::onLoadMapButtonClick);
     connect(load_waypoints_button_, &QPushButton::clicked, this, &WaypointEditorPanel::onLoadWaypointsButtonClick);
     connect(save_waypoints_button_, &QPushButton::clicked, this, &WaypointEditorPanel::onSaveWaypointsButtonClick);
+    connect(start_navigation_button, &QPushButton::clicked, this, [this]() {
+        requestNavigation(start_navigation_client_);
+    });
+    connect(cancel_navigation_button, &QPushButton::clicked, this, [this]() {
+        requestNavigation(cancel_navigation_client_);
+    });
 }
 
 WaypointEditorPanel::~WaypointEditorPanel() {}
@@ -140,6 +155,16 @@ void WaypointEditorPanel::onInitialize()
     load_map_client_  = nh_->create_client<nav2_msgs::srv::LoadMap>("map_server/load_map");
     load_client_      = nh_->create_client<std_srvs::srv::Trigger>("load_waypoints");
     save_client_      = nh_->create_client<std_srvs::srv::Trigger>("save_waypoints");
+    start_navigation_client_ = nh_->create_client<std_srvs::srv::Trigger>("navigate_editor_waypoints");
+    cancel_navigation_client_ = nh_->create_client<std_srvs::srv::Trigger>("cancel_editor_navigation");
+    navigation_status_sub_ = nh_->create_subscription<std_msgs::msg::String>(
+        "waypoint_navigation_status", 10,
+        [label = QPointer<QLabel>(status_value_label_)](const std_msgs::msg::String &message) {
+            if (label) {
+                QMetaObject::invokeMethod(label, "setText", Qt::QueuedConnection,
+                    Q_ARG(QString, QString::fromStdString(message.data)));
+            }
+        });
 
     last_wp_dist_sub_ = nh_->create_subscription<std_msgs::msg::Float64>(
         "last_wp_dist", 10,
@@ -156,6 +181,23 @@ void WaypointEditorPanel::onInitialize()
     );
     
     cloud_pub_ = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("map_cloud", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
+}
+
+void WaypointEditorPanel::requestNavigation(const TriggerClient::SharedPtr &client)
+{
+    if (!client || !client->service_is_ready()) {
+        status_value_label_->setText(tr("Add the Waypoint Editor tool first"));
+        return;
+    }
+    auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
+    client->async_send_request(request,
+        [label = QPointer<QLabel>(status_value_label_)](TriggerClient::SharedFuture future) {
+            const auto response = future.get();
+            if (label && !response->success) {
+                QMetaObject::invokeMethod(label, "setText", Qt::QueuedConnection,
+                    Q_ARG(QString, QString::fromStdString(response->message)));
+            }
+        });
 }
 
 void WaypointEditorPanel::load(const rviz_common::Config &config)

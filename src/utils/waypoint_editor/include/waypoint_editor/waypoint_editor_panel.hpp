@@ -11,6 +11,7 @@
 
 #include <std_srvs/srv/trigger.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <nav2_msgs/srv/load_map.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
@@ -35,6 +36,9 @@ protected Q_SLOTS:
     void onSaveWaypointsButtonClick();
 
 private:
+    using TriggerClient = rclcpp::Client<std_srvs::srv::Trigger>;
+    void requestNavigation(const TriggerClient::SharedPtr &client);
+
     QLabel *status_text_label_;
     QLabel *status_value_label_;
     QLabel *last_wp_dist_text_label_;
@@ -52,6 +56,9 @@ private:
     rclcpp::Client<nav2_msgs::srv::LoadMap>::SharedPtr load_map_client_;
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr load_client_;
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr save_client_;
+    TriggerClient::SharedPtr start_navigation_client_;
+    TriggerClient::SharedPtr cancel_navigation_client_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr navigation_status_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr last_wp_dist_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr total_wp_dist_sub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;

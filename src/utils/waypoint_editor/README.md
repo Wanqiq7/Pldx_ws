@@ -75,8 +75,14 @@ ros2 launch waypoint_editor waypoint_editor.launch.py
 ### 5. Loading Waypoints  
 - Click "**Load WPs**" button in the bottom-right panel of RViz2 and select the previously saved `.csv` file.  
 - The waypoints can then be edited again in the same interface.
+- Use [sample_wp.csv](data/sample_wp.csv) to try loading waypoints on the sample map.
 
 ![loading_waypoints_demo](https://raw.github.com/wiki/kzm784/waypoint_editor/images/loading_waypoints.gif)
+
+## Using an Existing Nav2 Stack
+
+Add the tool and panel to the running RViz2 instance to reuse its map server.
+See the [English guide](USAGE_WITH_NAV2.md) or [中文指南](USAGE_WITH_NAV2.zh.md) for setup and CSV bridge commands.
 
 
 ## License

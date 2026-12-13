@@ -1,0 +1,704 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BT Editor · 实时监控原型</title>
+<style>
+    @font-face { font-family: Geist; src: local(Geist), url('https://cdn.jsdelivr.net/npm/geist@1.4.2/dist/fonts/geist-sans/Geist-Variable.woff2') format('woff2'); font-weight: 100 900; font-display: swap; }
+    :root { color-scheme: light; --ink: #181818; --muted: #6a6a6a; --line: #dedede; --surface: #f6f6f6; --accent: #426b96; --wash: #eaf0f6; --success: #347450; --failure: #ab4448; --success-fill: #a4d5b2; --failure-fill: #efaeb2; }
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; background: #fff; color: var(--ink); font: 400 14px/1.5 Geist, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
+    h1, h2, p, dl, dd { margin: 0; }
+    h1, h2 { font-size: 18px; line-height: 24px; font-weight: 600; }
+    h1 { font-weight: 700; white-space: nowrap; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button, input, select { font: inherit; color: inherit; min-width: 0; }
+    button, select { cursor: pointer; }
+    button { border: 0; min-height: 40px; border-radius: 8px; padding: 8px 12px; background: transparent; font-weight: 500; }
+    button:not(.node):hover:not(:disabled) { background: #ededed; }
+    button:disabled { opacity: .42; cursor: default; }
+    .primary, .primary:hover:not(:disabled) { background: var(--accent); color: #fff; }
+    .mode button[aria-pressed="true"], button[aria-selected="true"] { background: var(--wash); color: var(--accent); }
+    .icon { display: inline-grid; place-items: center; width: 24px; height: 24px; flex: 0 0 24px; }
+    .icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .bar, .brand, .mode, .row, .log-tools { display: flex; align-items: center; gap: 8px; }
+    .bar { justify-content: space-between; flex-wrap: wrap; padding: 16px 32px 12px; gap: 16px; }
+    .brand { gap: 12px; }
+    .brand .icon { color: var(--accent); }
+    .mode { border-radius: 12px; background: var(--surface); padding: 4px; gap: 4px; }
+    .intro { color: var(--muted); margin: 0 32px 20px; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 288px; gap: 28px; padding: 0 32px 28px; }
+    .canvas-stack { min-width: 0; }
+    .canvas { position: relative; overflow: hidden; background: var(--surface); border-radius: 24px; min-height: 580px; height: calc(100dvh - 128px); }
+    .canvas-stack[data-log-open] .canvas { min-height: 440px; height: calc(100dvh - 376px); }
+    .viewport { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='2' cy='2' r='1' fill='%23d4d4d4'/%3E%3C/svg%3E"); }
+    .viewport[data-panning] { cursor: grabbing; }
+    .world { position: absolute; inset: 0 auto auto 0; width: 728px; height: 400px; transform-origin: 0 0; }
+    .edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+    .edges path { fill: none; stroke: #b5b5b5; stroke-width: 1.5; }
+    .edges path[data-running] { stroke: var(--accent); stroke-width: 2; }
+    .edges .result-edge { stroke: none; stroke-width: 3; }
+    .edges .result-edge[data-result="success"] { stroke: var(--success); }
+    .edges .result-edge[data-result="failure"] { stroke: var(--failure); }
+    .canvas-top, .canvas-bottom { position: absolute; left: 16px; right: 16px; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; pointer-events: none; }
+    .canvas-top { top: 16px; }
+    .canvas-bottom { bottom: 16px; align-items: flex-end; }
+    .canvas-top > *, .canvas-bottom > * { pointer-events: auto; }
+    .tree-title { padding: 8px 12px; background: #fff; border-radius: 8px; font-weight: 600; }
+    .signal { display: inline-flex; gap: 8px; align-items: center; color: var(--muted); padding: 8px 12px; border-radius: 8px; background: #fff; font-weight: 500; }
+    .signal::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #929292; flex: 0 0 8px; }
+    .signal[data-live="true"] { color: var(--accent); }
+    .signal[data-live="true"]::before { background: var(--accent); }
+    .zoom { display: flex; align-items: center; gap: 0; padding: 4px; background: #fff; border-radius: 12px; }
+    .zoom button { display: grid; place-items: center; padding: 4px; width: 32px; min-height: 32px; }
+    .zoom output { min-width: 48px; text-align: center; font-variant-numeric: tabular-nums; color: var(--muted); }
+    .log-toggle { display: flex; align-items: center; gap: 4px; background: #fff; }
+    .log-toggle[aria-expanded="true"] { background: var(--wash); color: var(--accent); }
+    .node { position: absolute; display: flex; align-items: center; gap: 8px; width: 224px; height: 64px; padding: 12px; background: #fff; border: 1px solid var(--line); border-radius: 12px; text-align: start; }
+    .node .icon { color: var(--muted); }
+    .node-name { overflow-wrap: anywhere; min-width: 0; line-height: 20px; }
+    .node:hover { border-color: #a0a0a0; }
+    .node[data-running] { background: var(--wash); border-color: var(--accent); }
+    .node[data-selected] { outline: 2px solid #535353; outline-offset: 2px; }
+    .node[data-result="success"] { background: var(--success-fill); border-color: var(--success); }
+    .node[data-result="failure"] { background: var(--failure-fill); border-color: var(--failure); }
+    .node[data-result] .icon { color: var(--ink); }
+    .node[data-result] .node-name { font-weight: 600; }
+    .legend-swatch svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .legend { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--muted); }
+    .legend span { display: inline-flex; align-items: center; gap: 4px; }
+    .legend .legend-swatch { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 8px; color: var(--ink); }
+    .legend-swatch[data-icon="run"] { background: var(--wash); }
+    .legend-swatch[data-icon="check"] { background: var(--success-fill); }
+    .legend-swatch[data-icon="cross"] { background: var(--failure-fill); }
+    .branch { position: absolute; width: 28px; min-height: 28px; padding: 0; border: 1px solid var(--line); background: #fff; font-size: 16px; line-height: 24px; }
+    .empty { position: absolute; inset: 50% auto auto 50%; translate: -50% -50%; background: #fff; border-radius: 12px; padding: 12px 16px; text-align: center; width: max-content; max-width: calc(100% - 32px); }
+    .rail { min-width: 0; display: flex; flex-direction: column; gap: 24px; padding: 8px 0; }
+    .rail section { display: flex; flex-direction: column; gap: 12px; }
+    .field { display: grid; gap: 4px; color: var(--muted); }
+    input, select { width: 100%; height: 40px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+    .row { flex-wrap: wrap; }
+    .row .primary { flex: 1; }
+    dl { display: grid; gap: 4px; }
+    dl div { display: grid; grid-template-columns: 72px 1fr; gap: 8px; align-items: baseline; }
+    dt, .muted { color: var(--muted); }
+    dd { overflow-wrap: anywhere; }
+    .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .tabs button { padding-inline: 8px; }
+    .step-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+    .step-list button { text-align: start; width: 100%; }
+    .step-list button:not(:disabled) { background: var(--wash); color: var(--accent); }
+    .step-list button[data-done] { opacity: .72; }
+    details > summary { color: var(--muted); cursor: pointer; }
+    details .row { margin-top: 4px; gap: 4px; }
+    details button { background: var(--surface); }
+    .log-panel { padding: 16px 0 0; }
+    .log-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+    .log-tools { width: min(380px, 100%); }
+    .log-tools select { flex: 1; width: 0; text-overflow: ellipsis; }
+    .log-tools button { flex: 0 0 auto; }
+    .log-scroll { max-height: 160px; overflow: auto; }
+    .log-table { width: 100%; border-spacing: 0; text-align: start; table-layout: fixed; }
+    .log-table th, .log-table td { text-align: start; padding: 4px 8px; overflow-wrap: anywhere; vertical-align: top; }
+    .log-table th { position: sticky; top: 0; background: #fff; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); }
+    .log-table th:first-child, .log-table td:first-child { width: 96px; font-variant-numeric: tabular-nums; }
+    .log-table th:nth-child(2) { width: 112px; }
+    .log-table td[data-kind="success"] { color: var(--success); }
+    .log-table td[data-kind="failure"] { color: var(--failure); }
+    @media (max-width: 900px) {
+        .bar { padding-inline: 20px; }
+        .intro { margin-inline: 20px; }
+        .layout { padding-inline: 20px; gap: 16px; grid-template-columns: minmax(0, 1fr) 236px; }
+    }
+    @media (max-width: 680px) {
+        .bar { padding: 12px 12px 8px; gap: 8px; }
+        .intro { margin: 0 12px 12px; }
+        .layout { grid-template-columns: minmax(0, 1fr); padding: 0 12px 24px; gap: 16px; }
+        .canvas { min-height: 0; height: clamp(360px, 58dvh, 560px); border-radius: 16px; }
+        .canvas-stack[data-log-open] .canvas { min-height: 0; height: clamp(360px, 58dvh, 560px); }
+        .canvas-top, .canvas-bottom { left: 8px; right: 8px; }
+        .canvas-top { top: 8px; }
+        .canvas-bottom { bottom: 8px; }
+        .rail { padding-inline: 4px; }
+        .log-table th:first-child, .log-table td:first-child { width: 88px; }
+        .log-table th:nth-child(2) { width: 80px; }
+    }
+</style>
+</head>
+<body>
+<header class="bar">
+    <div class="brand"><span class="icon" data-icon="activity" aria-hidden="true"></span><h1>BT Editor</h1></div>
+    <div class="mode" aria-label="工作模式" role="group">
+        <button id="edit-mode" aria-pressed="false">编辑</button>
+        <button id="monitor-mode" aria-pressed="true">实时监控</button>
+    </div>
+</header>
+<p class="intro">交互原型 · 仅模拟数据</p>
+<main class="layout">
+    <div class="canvas-stack" id="canvas-stack">
+    <section class="canvas" aria-label="行为树画布">
+        <div id="viewport" class="viewport"><div id="world" class="world"></div></div>
+        <div id="empty" class="empty" hidden></div>
+        <div class="canvas-top"><span id="tree-title" class="tree-title"></span><span id="signal" class="signal" role="status"></span></div>
+        <div class="canvas-bottom">
+            <div class="zoom" role="group" aria-label="画布缩放">
+                <button id="zoom-out" aria-label="缩小"><span class="icon" data-icon="minus" aria-hidden="true"></span></button>
+                <output id="zoom-value">100%</output>
+                <button id="zoom-in" aria-label="放大"><span class="icon" data-icon="plus" aria-hidden="true"></span></button>
+                <button id="fit" aria-label="适应画布" title="适应画布"><span class="icon" data-icon="fit" aria-hidden="true"></span></button>
+            </div>
+            <button class="log-toggle" id="log-toggle" aria-controls="log-panel" aria-expanded="false"><span class="icon" data-icon="log" aria-hidden="true"></span>日志</button>
+        </div>
+    </section>
+    <section class="log-panel" id="log-panel" aria-labelledby="log-title" hidden>
+        <div class="log-head">
+            <h2 id="log-title" tabindex="-1">监控日志</h2>
+            <div class="log-tools">
+                <select id="log-session" aria-label="日志会话"></select>
+                <button id="log-export">导出 JSON</button>
+            </div>
+        </div>
+        <p class="muted" id="log-note" hidden></p>
+        <p class="muted" id="log-empty" hidden>连接后记录观察到的节点变化。</p>
+        <div class="log-scroll" id="log-scroll" tabindex="0" aria-label="日志条目">
+            <table class="log-table"><thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">节点 / 目标</th></tr></thead><tbody id="log-entries"></tbody></table>
+        </div>
+    </section>
+    </div>
+    <aside class="rail">
+        <section id="connection">
+            <h2>监控目标</h2>
+            <label class="field" for="target">数据源<select id="target"><option value="sim">本机仿真（演示）</option><option value="robot">实车地址（演示）</option></select></label>
+            <label class="field" id="host-field" for="host" hidden>实车地址<input id="host" value="robot.local" spellcheck="false"></label>
+            <div class="row"><button class="primary" id="connect">连接</button><button id="disconnect">断开</button></div>
+        </section>
+        <section aria-label="节点或草稿详情">
+            <h2 id="detail-title">节点状态</h2>
+            <div class="legend" id="legend" aria-label="节点状态图例">
+                <span><span class="legend-swatch" data-icon="run" aria-hidden="true"></span>运行中</span>
+                <span><span class="legend-swatch" data-icon="check" aria-hidden="true"></span>成功</span>
+                <span><span class="legend-swatch" data-icon="cross" aria-hidden="true"></span>失败</span>
+            </div>
+            <dl id="state"></dl>
+            <label class="field" id="draft-field" for="draft" hidden>草稿节点名称<input id="draft" maxlength="40"></label>
+        </section>
+        <section aria-label="原型演练">
+            <h2>演练</h2>
+            <div class="tabs" role="tablist" aria-label="演练场景">
+                <button id="scenario-results" role="tab" aria-controls="walkthrough" aria-selected="true" data-scenario="results">节点结果</button>
+                <button id="scenario-retry" role="tab" aria-controls="walkthrough" aria-selected="false" data-scenario="retry" tabindex="-1">断线重连</button>
+                <button id="scenario-draft" role="tab" aria-controls="walkthrough" aria-selected="false" data-scenario="draft" tabindex="-1">草稿保留</button>
+            </div>
+            <div id="walkthrough" role="tabpanel" aria-labelledby="scenario-results"><ol id="steps" class="step-list"></ol></div>
+            <details><summary>自由体验</summary><div class="row">
+                <button data-demo="result">运行 → 成功</button><button data-demo="failure">运行 → 失败</button>
+                <button data-demo="compare">对照成功与失败</button>
+                <button data-demo="repeat">重复快照</button><button data-demo="lost">模拟掉线</button>
+                <button data-demo="restore">恢复数据源</button><button data-demo="unavailable">决策树未启动</button>
+            </div></details>
+        </section>
+    </aside>
+</main>
+<script>
+const monitorModel = (() => {
+    const initial = () => ({ mode: 'monitor', draft: '草稿：导航条件', target: 'sim', host: 'robot.local', phase: 'off', online: true, targetKey: '', tree: null, nodes: {}, version: 1, session: 0 });
+    const empty = current => ({ ...current, phase: 'off', nodes: {}, session: current.session + 1 });
+    function reduce(current, action) {
+        switch (action.type) {
+            case 'mode': return current.mode === action.mode ? current : { ...empty(current), mode: action.mode, tree: null };
+            case 'draft': return current.mode === 'edit' ? { ...current, draft: action.value } : current;
+            case 'target': return { ...empty(current), target: action.value, tree: null };
+            case 'host': return { ...current, host: action.value };
+            case 'connect': {
+                if (current.mode !== 'monitor') return current;
+                const targetKey = current.target === 'sim' ? '本机仿真' : current.host.trim();
+                if (!targetKey) return current;
+                return { ...empty(current), targetKey, phase: current.online ? 'connecting' : 'lost', tree: targetKey === current.targetKey ? current.tree : null };
+            }
+            case 'disconnect': return empty(current);
+            case 'lost': return current.mode === 'monitor' && ['live', 'connecting'].includes(current.phase) ? { ...empty(current), phase: 'lost', online: false } : current;
+            case 'unavailable': return current.mode === 'monitor' ? { ...empty(current), phase: 'unavailable', online: false, tree: null } : current;
+            case 'restore': {
+                if (current.online) return current;
+                return { ...current, online: true, version: current.version + 1 };
+            }
+            case 'tree': return current.session === action.session && current.phase === 'connecting' ? { ...current, tree: action.tree, phase: 'live', nodes: {} } : current;
+            case 'snapshot': {
+                if (current.session !== action.session || current.phase !== 'live' || current.tree !== action.tree) return current;
+                const nodes = {};
+                for (const [key, sample] of Object.entries(action.frame)) {
+                    const previous = current.nodes[key];
+                    const actualResult = ['success', 'failure'].includes(sample.actual) ? sample.actual : null;
+                    const last = sample.actual === 'running' ? null : actualResult || sample.last || previous?.last || null;
+                    nodes[key] = { actual: sample.actual, last };
+                }
+                return { ...current, nodes };
+            }
+            default: return current;
+        }
+    }
+    return { initial, reduce };
+})();
+</script>
+<script>
+const icons = {
+    activity: '<path d="M9 22H15C20 22 22 20 22 15V9C22 4 20 2 15 2H9C4 2 2 4 2 9V15C2 20 4 22 9 22Z"/><path d="M7.33 14.49l3.38-3.39c.34-.34.88-.31 1.16.06l1.69 2.18c.28.37.82.4 1.15.06l1.96-3.03"/>',
+    plus: '<path d="M6 12H18M12 18V6"/>',
+    minus: '<path d="M6 12H18"/>',
+    fit: '<path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',
+    run: '<path d="M6 12h3l2-4 2 8 2-4h3"/>',
+    check: '<path d="m6 12 4 4 8-8"/>',
+    cross: '<path d="m8 8 8 8m0-8-8 8"/>',
+    log: '<path d="M8 4h8l4 4v12H4V4h4m8 0v4h4M8 12h8m-8 4h6"/>'
+};
+const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name]}</svg>`;
+const byId = id => document.getElementById(id);
+for (const item of document.querySelectorAll('[data-icon]')) item.innerHTML = icon(item.dataset.icon);
+
+const names = { off: '未连接', connecting: '连接中', live: '已连接', lost: '已断开 · 自动重试', unavailable: 'Sentry 决策树未运行', running: '运行中', idle: '空闲', success: '成功', failure: '失败' };
+const treeNodes = [
+    { id: 'main', name: 'MainReactiveSequence', x: 252, y: 24 },
+    { id: 'priority', name: 'NavPriorityRoot', parent: 'main', x: 252, y: 120 },
+    { id: 'tunnel', name: 'TunnelTimeoutBackoutAction', parent: 'priority', x: 0, y: 216 },
+    { id: 'retreat', name: 'GlobalHealthRecovery', parent: 'priority', x: 252, y: 216, branch: true },
+    { id: 'patrol', name: 'PatrolSelector', parent: 'priority', x: 504, y: 216 },
+    { id: 'check', name: 'CheckGlobalHealthRecoveryCondition', parent: 'retreat', x: 128, y: 324 },
+    { id: 'navigate', name: 'NavigateGlobalHealthHome', parent: 'retreat', x: 376, y: 324 }
+];
+const draftNodes = [{ id: 'draft-root', name: '本地草稿', x: 252, y: 120 }, { id: 'draft-node', parent: 'draft-root', x: 252, y: 216 }];
+const scenarios = {
+    results: [['连接演示数据源', 'connect'], ['对照成功与失败', 'compare'], ['重复快照，保留结果', 'repeat']],
+    retry: [['连接演示数据源', 'connect'], ['掉线：保留树，清除状态', 'lost'], ['恢复数据源，自动重连', 'restore']],
+    draft: [['写入一处未保存的修改', 'write'], ['切到实时监控', 'connect'], ['返回编辑，查看草稿', 'edit']]
+};
+const viewport = byId('viewport');
+const world = byId('world');
+let state = monitorModel.initial();
+let activeScenario = 'results';
+let step = 0;
+let selection = 'navigate';
+let collapsed = false;
+let frame = {};
+let view = { x: 0, y: 0, scale: 1 };
+let drag;
+let drawnTree;
+let lastPaint = '';
+let retryTimer;
+let connectionTimer;
+let resultTimer;
+const logStorageKey = 'bt-editor-monitoring-prototype-logs-v1';
+const eventNames = { connecting: '开始连接', live: '已连接', lost: '连接中断', unavailable: '树未启动', ended: '结束监控', running: '运行中', idle: '转为空闲', success: '成功', failure: '失败' };
+const stateIcons = { running: 'run', success: 'check', failure: 'cross' };
+let logs = [];
+let storageAvailable = true;
+let liveLog;
+let selectedLogId = '';
+let paintedSessions = '';
+try {
+    const cached = JSON.parse(localStorage.getItem(logStorageKey) || '[]');
+    if (Array.isArray(cached)) logs = cached;
+} catch { storageAvailable = false; }
+
+function updateLog(previous, action) {
+    if (state === previous) return;
+    const time = Date.now();
+    const events = [];
+    if (action.type === 'connect' && state.mode === 'monitor' && !liveLog) {
+        liveLog = { id: `${time}-${Math.random().toString(36).slice(2, 8)}`, target: state.targetKey, startedAt: time, endedAt: null, dropped: 0, events: [] };
+        logs = [liveLog, ...logs].slice(0, 20);
+        events.push({ time, kind: 'connecting', subject: state.targetKey });
+    }
+    if (!liveLog) return;
+    if (state.phase !== previous.phase && ['live', 'lost', 'unavailable'].includes(state.phase)) {
+        events.push({ time, kind: state.phase, subject: state.phase === 'live' ? `MainTree · ${state.tree}` : liveLog.target });
+    }
+    if (action.type === 'snapshot' && state.phase === 'live') {
+        for (const node of treeNodes) {
+            const current = state.nodes[node.id];
+            const old = previous.nodes[node.id];
+            if (!current) continue;
+            const freshResult = current.last && (current.last !== old?.last || old?.actual === 'running');
+            const kind = freshResult ? current.last : current.actual !== (old?.actual || 'idle') ? current.actual : '';
+            if (kind) events.push({ time: action.now, kind, subject: node.name, nodeId: node.id, tree: state.tree });
+        }
+    }
+    const ending = state.phase === 'off' && ['disconnect', 'mode', 'target'].includes(action.type);
+    if (ending) {
+        liveLog.endedAt = time;
+        events.push({ time, kind: 'ended', subject: liveLog.target });
+    }
+    if (!events.length) return;
+    liveLog.events.push(...events);
+    if (liveLog.events.length > 300) {
+        const count = liveLog.events.length - 300;
+        liveLog.events.splice(0, count);
+        liveLog.dropped += count;
+    }
+    if (ending) liveLog = undefined;
+    try { localStorage.setItem(logStorageKey, JSON.stringify(logs)); }
+    catch { storageAvailable = false; }
+    renderLog();
+}
+
+const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+const calendar = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+function renderLog() {
+    if (byId('log-panel').hidden) return;
+    const select = byId('log-session');
+    const session = logs.find(log => log.id === selectedLogId) || liveLog || logs[0];
+    const sessionKeys = `${liveLog?.id || ''}:${logs.map(log => log.id).join(',')}`;
+    if (paintedSessions !== sessionKeys) {
+        paintedSessions = sessionKeys;
+        select.replaceChildren(...logs.map(log => new Option(`${calendar.format(log.startedAt)}　${log.target}${log === liveLog ? '（本次）' : ''}`, log.id)));
+    }
+    if (session) select.value = session.id;
+    select.disabled = !session;
+    byId('log-export').disabled = !session;
+    const entries = session?.events || [];
+    byId('log-empty').hidden = Boolean(entries.length);
+    byId('log-scroll').hidden = !entries.length;
+    const note = byId('log-note');
+    const warnings = [];
+    if (!storageAvailable) warnings.push('浏览器未能保存，关闭前可导出 JSON。');
+    if (session?.dropped) warnings.push(`已省略 ${session.dropped} 条较早事件。`);
+    note.textContent = warnings.join(' ');
+    note.hidden = !warnings.length;
+    byId('log-entries').replaceChildren(...entries.slice().reverse().map(event => {
+        const row = document.createElement('tr');
+        for (const [index, text] of [clock.format(event.time), eventNames[event.kind], event.subject].entries()) {
+            const cell = row.insertCell();
+            cell.textContent = text;
+            if (index === 1) cell.dataset.kind = event.kind;
+        }
+        return row;
+    }));
+}
+
+byId('log-toggle').onclick = () => {
+    const opened = byId('log-panel').hidden;
+    byId('log-panel').hidden = !opened;
+    byId('log-toggle').setAttribute('aria-expanded', String(opened));
+    byId('canvas-stack').toggleAttribute('data-log-open', opened);
+    renderLog();
+    if (opened) {
+        byId('log-title').focus({ preventScroll: true });
+        byId('log-panel').scrollIntoView({ block: 'nearest' });
+    }
+};
+byId('log-panel').onkeydown = event => {
+    if (event.key !== 'Escape') return;
+    byId('log-toggle').click();
+    byId('log-toggle').focus();
+};
+byId('log-session').onchange = event => { selectedLogId = event.target.value; renderLog(); };
+byId('log-export').onclick = () => {
+    const session = logs.find(log => log.id === byId('log-session').value);
+    if (!session) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify({ source: 'BT Editor monitoring prototype (simulated)', ...session }, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `bt-monitor-${session.id}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+function snapshot(session = state.session, tree = state.tree) {
+    apply({ type: 'snapshot', frame, session, tree, now: Date.now() });
+}
+
+function apply(action) {
+    const previous = state;
+    state = monitorModel.reduce(previous, action);
+    updateLog(previous, action);
+    if (previous.session !== state.session) {
+        clearTimeout(connectionTimer);
+        clearTimeout(resultTimer);
+        clearTimeout(retryTimer);
+        retryTimer = null;
+    }
+    if (previous.tree !== state.tree || previous.mode !== state.mode) {
+        selection = state.mode === 'edit' ? 'draft-node' : 'navigate';
+        collapsed = false;
+    }
+    if (state.phase === 'connecting' && (previous.phase !== 'connecting' || previous.session !== state.session)) {
+        const { session, version } = state;
+        connectionTimer = setTimeout(() => {
+            frame = Object.fromEntries(treeNodes.map(node => [node.id, { actual: ['main', 'priority', 'retreat', 'navigate'].includes(node.id) ? 'running' : 'idle' }]));
+            apply({ type: 'tree', session, tree: version });
+            snapshot(session, version);
+        }, 420);
+    }
+    if (['lost', 'unavailable'].includes(state.phase) && state.online && !retryTimer) {
+        retryTimer = setTimeout(() => { retryTimer = null; apply({ type: 'connect' }); }, 800);
+    }
+    render();
+}
+
+function presentation(nodeId) {
+    if (state.phase !== 'live' || !state.nodes[nodeId]) return { label: '—', kind: '' };
+    const sample = state.nodes[nodeId];
+    if (sample.actual === 'running') return { label: '运行中', kind: 'running' };
+    if (sample.last) return { label: sample.actual === 'idle' ? `上次${names[sample.last]}（当前空闲）` : names[sample.last], kind: sample.last };
+    return { label: names[sample.actual], kind: '' };
+}
+
+function buildGraph(list) {
+    world.replaceChildren();
+    const edges = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    edges.setAttribute('class', 'edges');
+    edges.setAttribute('viewBox', '0 0 728 400');
+    edges.setAttribute('aria-hidden', 'true');
+    for (const node of list) {
+        if (node.parent) {
+            const parent = list.find(item => item.id === node.parent);
+            const edge = document.createElementNS(edges.namespaceURI, 'path');
+            const start = parent.x + 112;
+            const end = node.x + 112;
+            const middle = (parent.y + 64 + node.y) / 2;
+            edge.setAttribute('d', `M${start} ${parent.y + 64}V${middle}H${end}V${node.y}`);
+            edge.dataset.edge = node.id;
+            const resultEdge = document.createElementNS(edges.namespaceURI, 'path');
+            resultEdge.setAttribute('class', 'result-edge');
+            resultEdge.setAttribute('d', `M${end} ${middle}V${node.y}`);
+            resultEdge.dataset.resultEdge = node.id;
+            edges.append(edge, resultEdge);
+        }
+        const card = document.createElement('button');
+        card.className = 'node';
+        card.dataset.node = node.id;
+        card.style.left = `${node.x}px`;
+        card.style.top = `${node.y}px`;
+        card.innerHTML = '<span class="icon" aria-hidden="true"></span><span class="node-name"></span>';
+        card.onclick = () => { selection = node.id; render(); };
+        world.append(card);
+        if (node.branch) {
+            const toggle = document.createElement('button');
+            toggle.className = 'branch';
+            toggle.style.left = `${node.x + 200}px`;
+            toggle.style.top = `${node.y + 48}px`;
+            toggle.onclick = () => { collapsed = !collapsed; if (collapsed && list.find(item => item.id === selection)?.parent === 'retreat') selection = 'retreat'; render(); };
+            world.append(toggle);
+        }
+    }
+    world.prepend(edges);
+}
+
+function render() {
+    const monitoring = state.mode === 'monitor';
+    const list = monitoring ? (state.tree ? treeNodes : []) : draftNodes;
+    const key = monitoring ? `monitor-${state.tree}` : 'draft';
+    if (drawnTree !== key) { drawnTree = key; buildGraph(list); fitView(); }
+    for (const node of list) {
+        const card = world.querySelector(`[data-node="${node.id}"]`);
+        const { label, kind } = presentation(node.id);
+        card.hidden = collapsed && node.parent === 'retreat';
+        const labelElement = card.querySelector('.node-name');
+        const nodeName = node.name ?? (state.draft || '未命名节点');
+        if (labelElement.textContent !== nodeName) {
+            const words = nodeName.split(/(?<=[a-z])(?=[A-Z])/);
+            labelElement.replaceChildren(...words.flatMap((word, index) => index ? [document.createElement('wbr'), word] : [word]));
+        }
+        card.toggleAttribute('data-running', kind === 'running');
+        card.toggleAttribute('data-selected', selection === node.id);
+        card.setAttribute('aria-pressed', String(selection === node.id));
+        card.setAttribute('aria-label', kind ? `${nodeName}：${label}` : nodeName);
+        card.title = kind ? `${nodeName}：${label}` : nodeName;
+        const result = kind === 'success' || kind === 'failure';
+        if (result) card.dataset.result = kind;
+        else delete card.dataset.result;
+        const glyph = card.querySelector('.icon');
+        const glyphName = stateIcons[kind] || 'activity';
+        if (glyph.dataset.glyph !== glyphName) {
+            glyph.dataset.glyph = glyphName;
+            glyph.innerHTML = icon(glyphName);
+        }
+        const edge = world.querySelector(`[data-edge="${node.id}"]`);
+        if (edge) {
+            edge.style.display = card.hidden ? 'none' : '';
+            edge.toggleAttribute('data-running', kind === 'running');
+            const resultEdge = world.querySelector(`[data-result-edge="${node.id}"]`);
+            if (result && !card.hidden) resultEdge.dataset.result = kind;
+            else delete resultEdge.dataset.result;
+        }
+    }
+    const branch = world.querySelector('.branch');
+    if (branch) {
+        branch.textContent = collapsed ? '+' : '−';
+        branch.setAttribute('aria-expanded', String(!collapsed));
+        branch.setAttribute('aria-label', `${collapsed ? '展开' : '收起'}回家分支`);
+    }
+    byId('edit-mode').setAttribute('aria-pressed', String(!monitoring));
+    byId('monitor-mode').setAttribute('aria-pressed', String(monitoring));
+    byId('tree-title').textContent = monitoring ? 'Sentry 决策树' : '本地草稿';
+    const signal = byId('signal');
+    const signalText = monitoring ? names[state.phase] : '编辑模式';
+    if (signal.textContent !== signalText) signal.textContent = signalText;
+    signal.dataset.live = String(monitoring && state.phase === 'live');
+    const empty = byId('empty');
+    empty.hidden = list.length > 0;
+    empty.textContent = state.phase === 'unavailable' ? names.unavailable : state.phase === 'off' ? '连接后显示运行树' : '等待运行树';
+    byId('connection').hidden = !monitoring;
+    byId('target').value = state.target;
+    byId('host-field').hidden = state.target !== 'robot';
+    if (byId('host').value !== state.host) byId('host').value = state.host;
+    byId('connect').disabled = ['live', 'connecting'].includes(state.phase) || (state.target === 'robot' && !state.host.trim());
+    byId('disconnect').disabled = state.phase === 'off';
+    byId('host').disabled = state.phase !== 'off';
+    byId('detail-title').textContent = monitoring ? '节点状态' : '节点属性';
+    byId('legend').hidden = !monitoring;
+    byId('draft-field').hidden = monitoring;
+    if (byId('draft').value !== state.draft) byId('draft').value = state.draft;
+    const selected = list.find(node => node.id === selection);
+    const selectedStatus = selected ? presentation(selected.id).label : '—';
+    const fields = monitoring ? [['连接目标', state.phase === 'off' ? '—' : state.targetKey || (state.target === 'sim' ? '本机仿真' : state.host)], ['运行树', state.tree ? `MainTree · ${state.tree}${state.phase === 'live' ? '' : '（上次）'}` : '—'], ['选中节点', selected?.name ?? '—'], ['显示状态', selectedStatus]] : [['运行连接', '已断开'], ['草稿', '未保存']];
+    const paint = JSON.stringify(fields);
+    if (paint !== lastPaint) {
+        lastPaint = paint;
+        byId('state').replaceChildren(...fields.map(([term, value]) => {
+            const row = document.createElement('div');
+            const label = document.createElement('dt');
+            const content = document.createElement('dd');
+            label.textContent = term;
+            content.textContent = value;
+            row.append(label, content);
+            return row;
+        }));
+    }
+    paintWalkthrough();
+}
+
+function play(action) {
+    if (action === 'connect') { apply({ type: 'mode', mode: 'monitor' }); apply({ type: 'connect' }); }
+    if (action === 'lost' || action === 'restore' || action === 'unavailable') apply({ type: action });
+    if (action === 'repeat') snapshot();
+    if (action === 'edit' || action === 'write') apply({ type: 'mode', mode: 'edit' });
+    if (action === 'write') apply({ type: 'draft', value: '我的草稿：导航条件已修改' });
+    if (['result', 'failure', 'compare'].includes(action) && state.phase === 'live') {
+        clearTimeout(resultTimer);
+        const { session, tree } = state;
+        frame = { ...frame, navigate: { actual: 'running' }, ...(action === 'compare' ? { check: { actual: 'running' } } : {}) };
+        snapshot();
+        resultTimer = setTimeout(() => {
+            if (session !== state.session) return;
+            frame = { ...frame, navigate: { actual: 'idle', last: action === 'result' ? 'success' : 'failure' }, retreat: { actual: 'idle' }, ...(action === 'compare' ? { check: { actual: 'idle', last: 'success' } } : {}) };
+            snapshot(session, tree);
+        }, 560);
+    }
+}
+
+function allowed(action) {
+    if (action === 'repeat') return state.phase === 'live' && Boolean(state.nodes.navigate?.last);
+    if (['result', 'failure', 'compare', 'lost'].includes(action)) return state.phase === 'live';
+    if (action === 'restore') return !state.online;
+    if (action === 'edit' && activeScenario === 'draft') return state.phase === 'live';
+    return true;
+}
+
+function paintWalkthrough() {
+    const buttons = Array.from(byId('steps').querySelectorAll('button'));
+    for (const [index, [, action]] of scenarios[activeScenario].entries()) {
+        const button = buttons[index];
+        if (!button) continue;
+        button.disabled = index !== step || !allowed(action);
+        button.toggleAttribute('data-done', index < step);
+        button.firstChild.textContent = index < step ? '✓ ' : `${index + 1}. `;
+    }
+    for (const button of document.querySelectorAll('[data-demo]')) button.disabled = state.mode !== 'monitor' || !allowed(button.dataset.demo);
+}
+
+const tabs = Array.from(document.querySelectorAll('[data-scenario]'));
+function walkthrough(name, reset = true) {
+    activeScenario = name;
+    step = 0;
+    if (reset) {
+        apply({ type: 'disconnect' });
+        const session = state.session + 1;
+        state = { ...monitorModel.initial(), session, mode: name === 'draft' ? 'edit' : 'monitor' };
+        selection = name === 'draft' ? 'draft-node' : 'navigate';
+        collapsed = false;
+    }
+    for (const tab of tabs) {
+        const current = tab.dataset.scenario === name;
+        tab.setAttribute('aria-selected', String(current));
+        tab.tabIndex = current ? 0 : -1;
+        if (current) byId('walkthrough').setAttribute('aria-labelledby', tab.id);
+    }
+    byId('steps').replaceChildren(...scenarios[name].map(([label, action], index) => {
+        const row = document.createElement('li');
+        const button = document.createElement('button');
+        button.append(document.createTextNode(`${index + 1}. `), document.createTextNode(label));
+        button.onclick = () => { step++; play(action); render(); };
+        row.append(button);
+        return row;
+    }));
+    render();
+}
+
+function transform() {
+    world.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
+    byId('zoom-value').textContent = `${Math.round(view.scale * 100)}%`;
+}
+
+function fitView(overview = false) {
+    const width = viewport.clientWidth;
+    const treeWidth = !overview && width < 480 ? 488 : 728;
+    const scale = Math.min(1, (width - 24) / treeWidth, (viewport.clientHeight - 104) / 400);
+    view = { scale, x: (viewport.clientWidth - 728 * scale) / 2, y: (viewport.clientHeight - 400 * scale) / 2 };
+    transform();
+}
+
+function zoomBy(factor, x = viewport.clientWidth / 2, y = viewport.clientHeight / 2) {
+    const scale = Math.min(2, Math.max(0.35, view.scale * factor));
+    const ratio = scale / view.scale;
+    view = { scale, x: x - (x - view.x) * ratio, y: y - (y - view.y) * ratio };
+    transform();
+}
+
+viewport.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || event.target.closest('button')) return;
+    drag = { x: event.clientX - view.x, y: event.clientY - view.y };
+    viewport.dataset.panning = '';
+    viewport.setPointerCapture(event.pointerId);
+});
+viewport.addEventListener('pointermove', event => {
+    if (!drag) return;
+    view.x = event.clientX - drag.x;
+    view.y = event.clientY - drag.y;
+    transform();
+});
+viewport.addEventListener('lostpointercapture', () => { drag = null; delete viewport.dataset.panning; });
+viewport.addEventListener('wheel', event => {
+    event.preventDefault();
+    const bounds = viewport.getBoundingClientRect();
+    zoomBy(event.deltaY > 0 ? 0.9 : 1.1, event.clientX - bounds.left, event.clientY - bounds.top);
+}, { passive: false });
+new ResizeObserver(() => fitView()).observe(viewport);
+byId('zoom-in').onclick = () => zoomBy(1.2);
+byId('zoom-out').onclick = () => zoomBy(1 / 1.2);
+byId('fit').onclick = () => fitView(true);
+byId('edit-mode').onclick = () => apply({ type: 'mode', mode: 'edit' });
+byId('monitor-mode').onclick = () => apply({ type: 'mode', mode: 'monitor' });
+byId('target').onchange = event => apply({ type: 'target', value: event.currentTarget.value });
+byId('host').oninput = event => apply({ type: 'host', value: event.currentTarget.value });
+byId('draft').oninput = event => apply({ type: 'draft', value: event.currentTarget.value });
+byId('connect').onclick = () => apply({ type: 'connect' });
+byId('disconnect').onclick = () => apply({ type: 'disconnect' });
+for (const tab of tabs) {
+    tab.onclick = () => walkthrough(tab.dataset.scenario);
+    tab.onkeydown = event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const index = tabs.indexOf(tab);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + tabs.length + (event.key === 'ArrowRight' ? 1 : -1)) % tabs.length;
+        tabs[next].focus();
+        tabs[next].click();
+    };
+}
+for (const button of document.querySelectorAll('[data-demo]')) button.onclick = () => play(button.dataset.demo);
+walkthrough('results', false);
+apply({ type: 'connect' });
+</script>
+</body>
+</html>

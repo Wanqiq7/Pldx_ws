@@ -2,6 +2,8 @@
 #define WAYPOINT_EDITOR__WAYPOINT_EDITOR_TOOL_HPP_
 
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <nav2_msgs/action/navigate_through_poses.hpp>
 #include <rviz_default_plugins/tools/pose/pose_tool.hpp>
 #include <interactive_markers/interactive_marker_server.hpp>
 #include <visualization_msgs/msg/interactive_marker.hpp>
@@ -10,6 +12,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include <vector>
 #include <string>
@@ -30,6 +33,8 @@ public:
     ~WaypointEditorTool() override;
 
     void onInitialize() override;
+    void load(const rviz_common::Config &config) override;
+    void save(rviz_common::Config config) const override;
     void activate() override;
     void deactivate() override;
 
@@ -45,6 +50,22 @@ public:
     void publishLastWpsDist();
 
 private:
+    using NavigateThroughPoses = nav2_msgs::action::NavigateThroughPoses;
+    using GoalHandle = rclcpp_action::ClientGoalHandle<NavigateThroughPoses>;
+    using Trigger = std_srvs::srv::Trigger;
+
+    struct NavigationState
+    {
+        void publishStatus(const std::string &text) const;
+        rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub;
+        GoalHandle::SharedPtr goal;
+        bool pending{false};
+    };
+
+    void loadWaypointsFile(const QString &path, Trigger::Response &response);
+    void startNavigation(Trigger::Response &response);
+    void cancelNavigation(Trigger::Response &response);
+
     rclcpp::Node::SharedPtr nh_;
     std::shared_ptr<interactive_markers::InteractiveMarkerServer> server_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr line_pub_;
@@ -53,6 +74,11 @@ private:
     rclcpp::TimerBase::SharedPtr line_timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_service_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr load_service_;
+    rclcpp::Service<Trigger>::SharedPtr start_navigation_service_;
+    rclcpp::Service<Trigger>::SharedPtr cancel_navigation_service_;
+    rclcpp_action::Client<NavigateThroughPoses>::SharedPtr navigation_client_;
+    std::shared_ptr<NavigationState> navigation_state_;
+    QString waypoint_file_;
 
     std::vector<Waypoint> waypoints_;
     double total_wp_dist_{0.0};

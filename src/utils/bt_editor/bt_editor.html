@@ -3,37 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>RM Sentry BT Editor Ultimate</title>
+    <title>BT Editor</title>
+    <link rel="stylesheet" href="editor.css">
+    <link rel="stylesheet" href="monitor.css">
 
-    <!-- React & Tailwind -->
-    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+    <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.28.5/babel.min.js"></script>
 
     <!-- ROS Libs -->
-    <script src="https://unpkg.com/eventemitter2@6.4.9/lib/eventemitter2.min.js"></script>
-    <script src="https://unpkg.com/roslib@1.3.0/build/roslib.min.js"></script>
-
-    <style>
-        body, html { height: 100%; margin: 0; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
-        ::-webkit-scrollbar { width: 6px; height: 6px; }
-        ::-webkit-scrollbar-track { background: #f1f1f1; }
-        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
-        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
-        @keyframes flash-green { 0% { background-color: #dcfce7; } 100% { background-color: transparent; } }
-        .animate-flash { animation: flash-green 1s ease-out; }
-        @keyframes slide-down { 0% { transform: translate(-50%, -100%); opacity: 0; } 100% { transform: translate(-50%, 0); opacity: 1; } }
-        .animate-toast { animation: slide-down 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
-        
-        .resizer-col { width: 5px; cursor: col-resize; position: absolute; top: 0; bottom: 0; left: 0; z-index: 50; transition: background 0.2s; }
-        .resizer-col:hover { background: #3b82f6; }
-        .resizer-row { height: 5px; cursor: row-resize; position: absolute; top: 0; left: 0; right: 0; z-index: 50; transition: background 0.2s; }
-        .resizer-row:hover { background: #3b82f6; }
-    </style>
+    <script src="https://cdn.jsdelivr.net/npm/eventemitter2@6.4.9/lib/eventemitter2.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/roslib@1.3.0/build/roslib.min.js"></script>
+    <script src="reicon-outlines.js"></script>
+    <script src="monitor.js"></script>
 </head>
 <body>
-    <div id="root" class="h-full w-full"></div>
+    <div id="root"></div>
 
     <script>
         // File structure stays separate from the editable behavior graph.
@@ -96,54 +81,40 @@
     <script type="text/babel">
         const { useState, useCallback, useRef, useEffect } = React;
 
-        // ==========================================
-        // 1. 图标库 (Icons)
-        // ==========================================
-        const Icon = ({ path, size = 16, className, ...props }) => (<svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} {...props}>{path}</svg>);
-        const Icons = {
-            ArrowRight: (p) => <Icon {...p} path={<><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></>} />,
-            HelpCircle: (p) => <Icon {...p} path={<><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></>} />,
-            RefreshCw: (p) => <Icon {...p} path={<><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></>} />,
-            CheckCircle: (p) => <Icon {...p} path={<><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></>} />,
-            AlertCircle: (p) => <Icon {...p} path={<><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></>} />,
-            Activity: (p) => <Icon {...p} path={<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>} />,
-            Upload: (p) => <Icon {...p} path={<><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></>} />,
-            Download: (p) => <Icon {...p} path={<><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></>} />,
-            Trash2: (p) => <Icon {...p} path={<><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></>} />,
-            Plus: (p) => <Icon {...p} path={<><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></>} />,
-            X: (p) => <Icon {...p} path={<><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></>} />,
-            Shield: (p) => <Icon {...p} path={<><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></>} />,
-            Crosshair: (p) => <Icon {...p} path={<><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></>} />,
-            Zap: (p) => <Icon {...p} path={<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>} />,
-            Play: (p) => <Icon {...p} path={<polygon points="5 3 19 12 5 21 5 3"/>} />,
-            Square: (p) => <Icon {...p} path={<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>} />,
-            Database: (p) => <Icon {...p} path={<><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></>} />,
-            Wifi: (p) => <Icon {...p} path={<path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/>} />,
-            WifiOff: (p) => <Icon {...p} path={<><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></>} />,
-            FileCode: (p) => <Icon {...p} path={<><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="m10 13-2 2 2 2"/><path d="m14 17 2-2-2-2"/></>} />,
-            Save: (p) => <Icon {...p} path={<><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></>} />,
-            Star: (p) => <Icon {...p} path={<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>} />,
-            PanelLeft: (p) => <Icon {...p} path={<><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="9" y1="3" x2="9" y2="21"/></>} />,
-            PanelRight: (p) => <Icon {...p} path={<><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="15" y1="3" x2="15" y2="21"/></>} />
-        };
+        const Icon = ({ name }) => (
+            <span className="editor-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" focusable="false"
+                    dangerouslySetInnerHTML={{ __html: globalThis.REICON_OUTLINES?.[name] || globalThis.REICON_OUTLINES?.Activity || '' }} />
+            </span>
+        );
+
+        const IconButton = ({ icon, label, className = '', buttonRef, ...props }) => (
+            <button ref={buttonRef} type="button" className={`icon-button ${className}`} aria-label={label} title={label} {...props}><Icon name={icon} /></button>
+        );
+
+        const Button = ({ icon, children, className = '', buttonRef, ...props }) => (
+            <button ref={buttonRef} type="button" className={`button ${className}`} aria-label={children} title={children} {...props}>
+                {icon && <Icon name={icon} />}<span className="button-label">{children}</span>
+            </button>
+        );
 
         // ==========================================
         // 2. 节点基础定义 (Node Types Definitions)
         // ==========================================
         const BASE_NODE_TYPES = {
-            Sequence: { label: 'Sequence', group: 'flow', baseType: 'SEQUENCE', color: '#f59e0b', icon: 'ArrowRight', desc: '按序执行，遇失败即断' },
-            ReactiveSequence: { label: 'ReactiveSequence', group: 'flow', baseType: 'SEQUENCE', color: '#f59e0b', icon: 'RefreshCw', desc: '响应式按序执行，每Tick从头检查' },
-            Fallback: { label: 'Fallback', group: 'flow', baseType: 'FALLBACK', color: '#8b5cf6', icon: 'HelpCircle', desc: '依次尝试，遇成功即断' },
-            ReactiveFallback: { label: 'ReactiveFallback', group: 'flow', baseType: 'FALLBACK', color: '#8b5cf6', icon: 'RefreshCw', desc: '响应式尝试，高优抢占' },
-            Parallel: { label: 'Parallel', group: 'flow', baseType: 'PARALLEL', color: '#0ea5e9', icon: 'Activity', desc: '并行执行所有子节点' },
-            ForceSuccess: { label: 'ForceSuccess', group: 'decorator', baseType: 'DECORATOR', color: '#ec4899', icon: 'CheckCircle', desc: '强制子节点返回成功' },
-            ForceFailure: { label: 'ForceFailure', group: 'decorator', baseType: 'DECORATOR', color: '#ec4899', icon: 'X', desc: '强制子节点返回失败' },
-            Inverter: { label: 'Inverter', group: 'decorator', baseType: 'DECORATOR', color: '#ec4899', icon: 'RefreshCw', desc: '取反子节点结果' },
-            Timeout: { label: 'Timeout', group: 'decorator', baseType: 'DECORATOR', color: '#ec4899', icon: 'AlertCircle', desc: '超时强行打断返回失败' },
-            Repeat: { label: 'Repeat', group: 'decorator', baseType: 'DECORATOR', color: '#ec4899', icon: 'RefreshCw', desc: '重复执行子节点N次' },
-            Action: { label: 'Action (Sync)', group: 'action', baseType: 'ACTION', color: '#3b82f6', icon: 'Activity', desc: '通用同步动作(即刻返回结果)' },
-            AsyncAction: { label: 'AsyncAction', group: 'action', baseType: 'ACTION', color: '#3b82f6', icon: 'Activity', desc: '异步动作(返回RUNNING)' },
-            Condition: { label: 'Condition', group: 'condition', baseType: 'CONDITION', color: '#10b981', icon: 'AlertCircle', desc: '通用条件判断' }
+            Sequence: { label: 'Sequence', group: 'flow', baseType: 'SEQUENCE', icon: 'ArrowRight' },
+            ReactiveSequence: { label: 'ReactiveSequence', group: 'flow', baseType: 'SEQUENCE', icon: 'RefreshCw' },
+            Fallback: { label: 'Fallback', group: 'flow', baseType: 'FALLBACK', icon: 'HelpCircle' },
+            ReactiveFallback: { label: 'ReactiveFallback', group: 'flow', baseType: 'FALLBACK', icon: 'RefreshCw' },
+            Parallel: { label: 'Parallel', group: 'flow', baseType: 'PARALLEL', icon: 'Activity' },
+            ForceSuccess: { label: 'ForceSuccess', group: 'decorator', baseType: 'DECORATOR', icon: 'CheckCircle' },
+            ForceFailure: { label: 'ForceFailure', group: 'decorator', baseType: 'DECORATOR', icon: 'X' },
+            Inverter: { label: 'Inverter', group: 'decorator', baseType: 'DECORATOR', icon: 'RefreshCw' },
+            Timeout: { label: 'Timeout', group: 'decorator', baseType: 'DECORATOR', icon: 'AlertCircle' },
+            Repeat: { label: 'Repeat', group: 'decorator', baseType: 'DECORATOR', icon: 'RefreshCw' },
+            Action: { label: 'Action (Sync)', group: 'action', baseType: 'ACTION', icon: 'Activity' },
+            AsyncAction: { label: 'AsyncAction', group: 'action', baseType: 'ACTION', icon: 'Activity' },
+            Condition: { label: 'Condition', group: 'condition', baseType: 'CONDITION', icon: 'AlertCircle' }
         };
 
         const INITIAL_BLACKBOARD = [
@@ -153,9 +124,31 @@
             { key: 'current_mode', value: 'PATROL', type: 'enum', optionsStr: 'PATROL,ATTACK,RETREAT' }
         ];
 
-        const NODE_WIDTH = 180;
-        const NODE_HEIGHT = 70;
-        const CANVAS_OFFSET = 5000;
+        const NODE_WIDTH = 208;
+        const NODE_HEIGHT = 64;
+
+        const NODE_GROUPS = [
+            ['flow', '控制', 'Hierarchy'], ['action', '动作', 'Play'],
+            ['condition', '条件', 'HelpCircle'], ['decorator', '装饰器', 'RefreshCw'], ['custom', '自定义', 'Star']
+        ];
+
+        function visibleGraph(nodes, edges, collapsed) {
+            if (!collapsed.size) return { nodes, edges };
+            const children = new Map();
+            for (const edge of edges) {
+                if (!children.has(edge.source)) children.set(edge.source, []);
+                children.get(edge.source).push(edge.target);
+            }
+            const hidden = new Set();
+            const pending = Array.from(collapsed).flatMap(id => children.get(id) || []);
+            while (pending.length) {
+                const id = pending.pop();
+                if (hidden.has(id)) continue;
+                hidden.add(id);
+                pending.push(...(children.get(id) || []));
+            }
+            return { nodes: nodes.filter(node => !hidden.has(node.id)), edges: edges.filter(edge => !hidden.has(edge.source) && !hidden.has(edge.target)) };
+        }
 
         const generateId = (prefix) => `${prefix}-${Math.random().toString(36).substr(2, 9)}`;
         const downloadFile = (filename, content) => {
@@ -167,84 +160,469 @@
             document.body.removeChild(element);
         };
 
-        // ==========================================
-        // 3. UI 子组件 (Modals & Toast)
-        // ==========================================
-        const ToastMessage = ({ message, onClose }) => {
+        const OPEN_DELAY = 160;
+        const CLOSE_DELAY = 240;
+        const MENU_GAP = 8;
+        const MENU_WIDTH = 224;
+        const canFlyOut = () => window.innerWidth >= 560;
+        const inMenuTriangle = (point, origin, rect, side) => {
+            if (!origin) return false;
+            const edge = side === 'left' ? rect.right : rect.left;
+            const progress = (point.x - origin.x) / (edge - origin.x);
+            return progress > 0 && progress <= 1
+                && point.y >= origin.y + (rect.top - origin.y) * progress
+                && point.y <= origin.y + (rect.bottom - origin.y) * progress;
+        };
+
+        function AddNodeMenu({ groups, onAdd }) {
+            const [open, setOpen] = useState(false);
+            const [active, setActive] = useState(null);
+            const anchor = useRef(null);
+            const menu = useRef(null);
+            const submenu = useRef(null);
+            const trigger = useRef(null);
+            const origin = useRef(null);
+            const hoverOrigin = useRef(null);
+            const timer = useRef(null);
+            const focusChild = useRef(false);
+
+            const cancelPending = () => {
+                clearTimeout(timer.current?.id);
+                timer.current = null;
+            };
+            const schedule = (next, delay) => {
+                if (timer.current?.next === next) return;
+                cancelPending();
+                timer.current = { next, id: setTimeout(() => {
+                    timer.current = null;
+                    if (next) origin.current = hoverOrigin.current;
+                    setActive(next);
+                }, delay) };
+            };
+            const close = restoreFocus => {
+                cancelPending();
+                focusChild.current = false;
+                setActive(null);
+                setOpen(false);
+                if (restoreFocus) trigger.current.focus();
+            };
+            const rowFor = id => menu.current?.querySelector(`[data-node-group="${id}"]`);
+            const enterGroup = (id, focus = true) => {
+                cancelPending();
+                focusChild.current = focus;
+                if (id === active) {
+                    submenu.current?.querySelector('button')?.focus();
+                    focusChild.current = false;
+                } else setActive(id);
+            };
+            const leaveGroup = () => {
+                cancelPending();
+                const row = rowFor(active);
+                setActive(null);
+                requestAnimationFrame(() => row?.focus());
+            };
+
+            React.useLayoutEffect(() => {
+                if (!active || !submenu.current) return;
+                const popup = submenu.current;
+                if (canFlyOut()) {
+                    const parent = menu.current.getBoundingClientRect();
+                    const row = rowFor(active).getBoundingClientRect();
+                    const side = parent.right + MENU_GAP + MENU_WIDTH <= window.innerWidth - MENU_GAP ? 'right' : 'left';
+                    popup.dataset.side = side;
+                    popup.style.left = `${Math.max(MENU_GAP, side === 'right' ? parent.right + MENU_GAP : parent.left - MENU_GAP - MENU_WIDTH)}px`;
+                    popup.style.top = `${Math.max(MENU_GAP, Math.min(row.top - MENU_GAP, window.innerHeight - MENU_GAP - popup.offsetHeight))}px`;
+                }
+                if (focusChild.current) {
+                    popup.querySelector('button')?.focus();
+                    focusChild.current = false;
+                }
+            }, [active]);
+
+            useEffect(() => {
+                if (!open) return;
+                const dismiss = event => { if (!anchor.current?.contains(event.target)) close(false); };
+                const reset = () => close(false);
+                window.addEventListener('pointerdown', dismiss);
+                window.addEventListener('focusin', dismiss);
+                window.addEventListener('resize', reset);
+                return () => {
+                    cancelPending();
+                    window.removeEventListener('pointerdown', dismiss);
+                    window.removeEventListener('focusin', dismiss);
+                    window.removeEventListener('resize', reset);
+                };
+            }, [open]);
+
+            useEffect(() => {
+                if (!open || !canFlyOut()) return;
+                const onPointerMove = event => {
+                    if (event.pointerType !== 'mouse') return;
+                    const point = { x: event.clientX, y: event.clientY };
+                    const group = event.target.closest?.('[data-node-group]')?.dataset.nodeGroup;
+                    const popup = submenu.current;
+                    if (group === active || popup?.contains(event.target)) {
+                        if (group === active) origin.current = point;
+                        cancelPending();
+                    } else if (popup && inMenuTriangle(point, origin.current, popup.getBoundingClientRect(), popup.dataset.side)) {
+                        cancelPending();
+                    } else if (group) {
+                        hoverOrigin.current = point;
+                        schedule(group, OPEN_DELAY);
+                    }
+                    else if (active) schedule(null, CLOSE_DELAY);
+                    else cancelPending();
+                };
+                const onPointerOut = event => {
+                    if (event.pointerType === 'mouse' && !event.relatedTarget) {
+                        if (active) schedule(null, CLOSE_DELAY);
+                        else cancelPending();
+                    }
+                };
+                window.addEventListener('pointermove', onPointerMove);
+                window.addEventListener('pointerout', onPointerOut);
+                return () => {
+                    window.removeEventListener('pointermove', onPointerMove);
+                    window.removeEventListener('pointerout', onPointerOut);
+                };
+            }, [open, active]);
+
+            const onKeyDown = event => {
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    close(true);
+                    return;
+                }
+                const group = event.target.dataset.nodeGroup;
+                const isChild = submenu.current?.contains(event.target);
+                if (event.key === 'ArrowRight' && group) {
+                    event.preventDefault();
+                    enterGroup(group);
+                } else if (event.key === 'ArrowLeft' && isChild) {
+                    event.preventDefault();
+                    leaveGroup();
+                } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+                    event.preventDefault();
+                    if (!open) {
+                        setOpen(true);
+                        requestAnimationFrame(() => menu.current?.querySelector('button')?.focus());
+                        return;
+                    }
+                    const items = Array.from((isChild ? submenu.current : menu.current).querySelectorAll(isChild ? 'button' : '[data-node-group]'));
+                    const current = items.indexOf(event.target);
+                    const last = items.length - 1;
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+                        : event.key === 'ArrowDown' ? (current + 1) % items.length : current <= 0 ? last : current - 1;
+                    items[next]?.focus();
+                }
+            };
+            const drillDown = active && !canFlyOut();
+            return (
+                <div ref={anchor} className="menu-anchor" onKeyDown={onKeyDown}>
+                    <Button buttonRef={trigger} icon="Add" aria-expanded={open} aria-haspopup="menu" aria-controls={open ? 'add-node-menu' : undefined}
+                        onClick={event => {
+                            if (open) close(false);
+                            else {
+                                setOpen(true);
+                                if (event.detail === 0) requestAnimationFrame(() => menu.current?.querySelector('button')?.focus());
+                            }
+                        }}>添加节点</Button>
+                    {open && <div id="add-node-menu" ref={menu} className="node-menu" role="menu" aria-label="节点类别">
+                        <div role="presentation" hidden={Boolean(drillDown)}>
+                            {groups.map(group => (
+                                <button key={group.id} type="button" role="menuitem" className="menu-row" data-node-group={group.id} aria-haspopup="menu"
+                                    aria-expanded={active === group.id} onClick={event => {
+                                        origin.current = { x: event.clientX, y: event.clientY };
+                                        enterGroup(group.id);
+                                    }}>
+                                    <Icon name={group.icon} />{group.label}<Icon name="ArrowRight" />
+                                </button>
+                            ))}
+                        </div>
+                        {active && <div ref={submenu} className={drillDown ? 'node-submenu-inline' : 'node-submenu'} role="menu" aria-label={groups.find(group => group.id === active)?.label}>
+                            {drillDown && <button type="button" role="menuitem" className="menu-row" onClick={leaveGroup}><Icon name="ArrowLeft" />返回</button>}
+                            {groups.find(group => group.id === active)?.entries.map(entry => (
+                                <button key={entry.type} type="button" role="menuitem" className="menu-row" onClick={() => { close(true); onAdd(entry.type); }}>
+                                    <Icon name={entry.icon} /><span className="truncate" title={entry.label}>{entry.label}</span>
+                                </button>
+                            ))}
+                        </div>}
+                    </div>}
+                </div>
+            );
+        }
+
+        function Dialog({ title, onClose, children }) {
+            const dialog = useRef(null);
+            const titleId = React.useId();
+            useEffect(() => {
+                const element = dialog.current;
+                const opener = document.activeElement;
+                element.showModal();
+                return () => {
+                    if (element.open) element.close();
+                    if (opener?.isConnected) opener.focus();
+                };
+            }, []);
+            return (
+                <dialog ref={dialog} className="editor-dialog" aria-labelledby={titleId} onCancel={event => { event.preventDefault(); onClose(); }}
+                    onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+                    <div className="dialog-body"><h2 id={titleId}>{title}</h2>{children}</div>
+                </dialog>
+            );
+        }
+
+        function ToastMessage({ message, onClose }) {
             useEffect(() => {
                 if (!message) return;
-                // --- Timeout 设置为 5000ms ---
                 const timer = setTimeout(onClose, 5000);
                 return () => clearTimeout(timer);
             }, [message, onClose]);
+            return message && <div className="editor-toast" role="status">{message}</div>;
+        }
 
-            if (!message) return null;
-            return (
-                <div className="fixed top-20 left-1/2 z-50 animate-toast" style={{ transform: 'translateX(-50%)' }}>
-                    <div className="bg-emerald-600 text-white px-6 py-4 rounded-lg shadow-xl flex items-center gap-3 border border-emerald-400">
-                        <Icons.CheckCircle size={20}/>
-                        <pre className="font-bold text-sm leading-tight whitespace-pre-wrap font-sans">{message}</pre>
-                    </div>
-                </div>
-            );
-        };
-
-        const ROSConnectionModal = ({ config, onConnect, onClose, status }) => {
+        function ROSConnectionModal({ config, onConnect, onClose, status }) {
             const [url, setUrl] = useState(config.url || 'ws://localhost:9090');
+            const statusLabel = { Connected: '已连接', Disconnected: '未连接', Error: '连接失败' }[status] || status;
             return (
-                <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center">
-                    <div className="bg-white p-6 rounded-lg shadow-lg w-96">
-                        <h3 className="font-bold mb-4 text-slate-700 flex items-center gap-2"><Icons.Wifi className="text-blue-500"/> ROS2 Bridge 连接</h3>
-                        <p className="text-xs text-red-500 mb-2 font-bold">重要: 必须运行 `ros2 run rosapi rosapi_node`</p>
-                        <p className="text-xs text-gray-500 mb-4">通过 rosbridge 连接。为拉取消息结构，请务必保证上方指令已在终端运行。</p>
-                        <div className="mb-4">
-                            <label className="block text-xs text-gray-500 mb-1">WebSocket URL</label>
-                            <input className="w-full border p-2 rounded text-sm font-mono" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="ws://localhost:9090"/>
-                        </div>
-                        <div className="flex items-center gap-2 mb-4 text-sm">
-                            状态: <span className={status === 'Connected' ? 'text-green-600 font-bold' : status === 'Error' ? 'text-red-600 font-bold' : 'text-gray-500'}>{status}</span>
-                        </div>
-                        <div className="flex justify-end gap-2">
-                            <button onClick={onClose} className="px-3 py-1 text-sm text-gray-500 hover:bg-gray-100 rounded">关闭</button>
-                            <button onClick={() => onConnect(url)} className="px-3 py-1 text-sm bg-blue-600 text-white rounded hover:bg-blue-700">
-                                {status === 'Connected' ? '重新连接' : '连接'}
-                            </button>
-                        </div>
+                <Dialog title="ROS2 连接" onClose={onClose}>
+                    <label className="form-field">WebSocket URL<input className="field" value={url} onChange={event => setUrl(event.target.value)} /></label>
+                    <output className="dialog-status" aria-live="polite">{statusLabel}</output>
+                    <div className="dialog-footer">
+                        <Button onClick={onClose}>关闭</Button>
+                        <Button className="button--primary" disabled={!url.trim()} onClick={() => onConnect(url.trim())}>{status === 'Connected' ? '重新连接' : '连接'}</Button>
                     </div>
-                </div>
+                </Dialog>
             );
-        };
-
-        const CodePreviewModal = ({ files, onClose }) => {
-            const [activeTab, setActiveTab] = useState(Object.keys(files)[0]);
-            return (
-                <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-10">
-                    <div className="bg-white w-full max-w-5xl h-[80vh] rounded-lg shadow-2xl flex flex-col overflow-hidden">
-                        <div className="flex items-center justify-between p-4 border-b bg-gray-50">
-                            <h3 className="font-bold text-slate-700 flex items-center gap-2"><Icons.FileCode className="text-blue-600" /> 代码预览与导出</h3>
-                            <div className="flex gap-2">
-                                <button onClick={() => { Object.entries(files).forEach(([name, content]) => downloadFile(name, content)); }} className="flex items-center gap-1 bg-green-600 text-white px-3 py-1 rounded text-sm hover:bg-green-700"><Icons.Download size={14} /> 下载所有</button>
-                                <button onClick={onClose} className="p-1 hover:bg-gray-200 rounded"><Icons.X size={20}/></button>
-                            </div>
-                        </div>
-                        <div className="flex border-b bg-gray-100 overflow-x-auto">{Object.keys(files).map(fileName => (<button key={fileName} onClick={() => setActiveTab(fileName)} className={`px-4 py-2 text-xs font-mono border-r whitespace-nowrap ${activeTab === fileName ? 'bg-white text-blue-600 font-bold border-t-2 border-t-blue-500' : 'text-gray-600 hover:bg-gray-200'}`}>{fileName}</button>))}</div>
-                        <div className="flex-1 overflow-hidden relative group"><pre className="h-full overflow-auto p-4 text-xs font-mono bg-[#1e1e1e] text-gray-300">{files[activeTab]}</pre></div>
-                    </div>
-                </div>
-            );
-        };
+        }
 
         // ==========================================
         // 4. 核心编辑器主程序 (Main Application)
         // ==========================================
+        function MonitorLabel({ text = '' }) {
+            return text.split(/(?<=[a-z0-9])(?=[A-Z])/).map((part, index) =>
+                <React.Fragment key={index}>{index > 0 && <wbr />}{part}</React.Fragment>);
+        }
+
+        function MonitorLogs({ logs, activeLog, storageAvailable }) {
+            const [chosen, setChosen] = useState('');
+            const log = logs.find(item => item.id === chosen) || logs.find(item => item.id === activeLog) || logs[0];
+            const date = time => new Date(time).toLocaleString('zh-CN', { hour12: false });
+            const download = () => {
+                const href = URL.createObjectURL(new Blob([JSON.stringify(log, null, 2)], { type: 'application/json' }));
+                const link = document.createElement('a');
+                link.href = href;
+                link.download = `bt-monitor-${log.id}.json`;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(href), 1000);
+            };
+            return <section className="monitor-logs" id="monitor-logs" aria-label="监控日志">
+                <div className="monitor-log-tools cluster">
+                    <select aria-label="日志会话" value={log?.id || ''} onChange={event => setChosen(event.target.value)} disabled={!logs.length}>
+                        {!logs.length && <option value="">暂无日志</option>}
+                        {logs.map(item => <option key={item.id} value={item.id}>{date(item.startedAt)} · {item.target}</option>)}
+                    </select>
+                    <Button icon="Download" onClick={download} disabled={!log}>导出 JSON</Button>
+                </div>
+                {!storageAvailable && <p role="status">无法保存到浏览器，可导出 JSON。</p>}
+                {log?.dropped > 0 && <p>已省略较早的 {log.dropped} 条记录</p>}
+                {log && <div className="monitor-log-scroll">
+                    <table><thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">节点 / 目标</th></tr></thead>
+                        <tbody>{log.events.slice().reverse().map((event, index) => <tr key={`${event.time}-${index}`}>
+                            <td><time dateTime={new Date(event.time).toISOString()}>{new Date(event.time).toLocaleTimeString('zh-CN', { hour12: false })}</time></td>
+                            <td data-result={event.kind}>{BTMonitor.labels[event.kind]}</td><td><MonitorLabel text={event.subject} /></td>
+                        </tr>)}</tbody>
+                    </table>
+                </div>}
+            </section>;
+        }
+
+        function MonitorWorkspace({ enabled }) {
+            const live = BTMonitor.useLiveMonitor(enabled);
+            const [target, setTarget] = useState('sim');
+            const [host, setHost] = useState('');
+            const [port, setPort] = useState('1667');
+            const [showLogs, setShowLogs] = useState(false);
+            const [activeLog, setActiveLog] = useState(null);
+            const [treeIndex, setTreeIndex] = useState(0);
+            const [collapsed, setCollapsed] = useState(() => new Set());
+            const [selected, setSelected] = useState(null);
+            const [view, setView] = useState({ x: 0, y: 0, k: 1 });
+            const [panning, setPanning] = useState(false);
+            const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 720px)').matches);
+            const viewport = useRef(null);
+            const drag = useRef(null);
+            const treeId = live.tree?.id;
+            const tree = live.tree?.trees[treeIndex] || live.tree?.trees[0];
+            const layout = React.useMemo(() => BTMonitor.graph(tree, collapsed, compact), [tree, collapsed, compact]);
+            const node = layout.nodes.find(item => item.uid === selected);
+            const { width, height } = layout.size;
+            const bridgePage = location.protocol === 'http:' && location.hostname === '127.0.0.1';
+            const busy = ['connecting', 'live', 'lost'].includes(live.phase);
+
+            function fit(graph, minimum = .16) {
+                const area = viewport.current;
+                if (!area?.clientWidth || !graph.nodes.length) return;
+                const k = Math.max(minimum, Math.min(.95, (area.clientWidth - 48) / graph.width, (area.clientHeight - 136) / graph.height));
+                setView({ x: (area.clientWidth - graph.width * k) / 2, y: Math.max(64, (area.clientHeight - graph.height * k) / 2), k });
+            }
+
+            React.useLayoutEffect(() => {
+                setSelected(null);
+                const next = BTMonitor.initialCollapse(tree, compact);
+                setCollapsed(next);
+                fit(BTMonitor.graph(tree, next, compact), .54);
+            }, [treeId, treeIndex, compact]);
+
+            useEffect(() => {
+                const media = window.matchMedia('(max-width: 720px)');
+                const change = event => setCompact(event.matches);
+                media.addEventListener('change', change);
+                return () => media.removeEventListener('change', change);
+            }, []);
+
+            React.useLayoutEffect(() => {
+                const area = viewport.current;
+                let previous;
+                const observer = new ResizeObserver(([entry]) => {
+                    const { width, height } = entry.contentRect;
+                    if (!width || !height) { previous = undefined; return; }
+                    if (previous) {
+                        const x = (width - previous.width) / 2, y = (height - previous.height) / 2;
+                        setView(current => ({ ...current, x: current.x + x, y: current.y + y }));
+                    }
+                    previous = { width, height };
+                });
+                observer.observe(area);
+                return () => observer.disconnect();
+            }, []);
+
+            function zoom(factor, x, y) {
+                setView(current => {
+                    const k = Math.max(.16, Math.min(2, current.k * factor));
+                    const ratio = k / current.k;
+                    return { x: x - (x - current.x) * ratio, y: y - (y - current.y) * ratio, k };
+                });
+            }
+
+            useEffect(() => {
+                const area = viewport.current;
+                const wheel = event => {
+                    event.preventDefault();
+                    const rect = area.getBoundingClientRect();
+                    zoom(Math.exp(-event.deltaY * .0015), event.clientX - rect.left, event.clientY - rect.top);
+                };
+                area.addEventListener('wheel', wheel, { passive: false });
+                return () => area.removeEventListener('wheel', wheel);
+            }, []);
+
+            function toggleBranch(item) {
+                const next = new Set(collapsed);
+                if (next.has(item.uid)) next.delete(item.uid);
+                else next.add(item.uid);
+                const nextGraph = BTMonitor.graph(tree, next, compact);
+                const updated = nextGraph.nodes.find(entry => entry.uid === item.uid);
+                setView(current => ({ ...current, x: current.x + (item.x - updated.x) * current.k, y: current.y + (item.y - updated.y) * current.k }));
+                setCollapsed(next);
+            }
+
+            function connect(event) {
+                event.preventDefault();
+                const address = target === 'sim' ? '127.0.0.1' : host.trim().replace(/^\[(.*)\]$/, '$1');
+                if (!address || !bridgePage) return;
+                setTreeIndex(0);
+                setActiveLog(live.start({ host: address, port: Number(port) }, target === 'sim' ? `本机仿真 :${port}` : `${address} · ${port}`));
+            }
+
+            return <section className="monitor-workspace" hidden={!enabled}>
+                <div className="monitor-toolbar">
+                    <form className="monitor-target cluster" onSubmit={connect}>
+                        <select aria-label="监控目标" value={target} disabled={busy} onChange={event => setTarget(event.target.value)}>
+                            <option value="sim">本机仿真</option><option value="remote">实车</option>
+                        </select>
+                        {target === 'remote' && <input aria-label="实车地址" placeholder="主机名或 IP" value={host} disabled={busy}
+                            onChange={event => setHost(event.target.value)} maxLength="255" required />}
+                        <input aria-label="Groot2 端口" type="number" min="1" max="65535" required value={port} disabled={busy}
+                            onChange={event => setPort(event.target.value)} />
+                        {busy ? <Button onClick={live.stop}>断开</Button> : <button className="button button--primary" type="submit" disabled={!bridgePage}>连接</button>}
+                    </form>
+                    <span className="monitor-phase" role="status" data-phase={live.phase}><span aria-hidden="true" />{BTMonitor.connectPhases[live.phase]}</span>
+                    <Button className="monitor-log-toggle" icon="FileCode" aria-expanded={showLogs} aria-controls={showLogs ? 'monitor-logs' : undefined}
+                        onClick={() => setShowLogs(value => !value)}>日志</Button>
+                </div>
+                <main className="canvas monitor-canvas" aria-label="实时行为树画布">
+                    <div ref={viewport} className="canvas-viewport" data-panning={panning}
+                        onPointerDown={event => {
+                            if (event.button !== 0 || event.target.closest('button')) return;
+                            drag.current = { id: event.pointerId, x: event.clientX - view.x, y: event.clientY - view.y };
+                            event.currentTarget.setPointerCapture(event.pointerId);
+                            setPanning(true);
+                        }} onPointerMove={event => {
+                            if (drag.current?.id !== event.pointerId) return;
+                            const { x, y } = drag.current;
+                            setView(current => ({ ...current, x: event.clientX - x, y: event.clientY - y }));
+                        }} onLostPointerCapture={() => { drag.current = null; setPanning(false); }}>
+                        <div className="canvas-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
+                            <svg className="canvas-edges" aria-hidden="true">{layout.nodes.filter(item => item.parent).map(item => {
+                                const fromX = item.parent.x + (compact ? width : width / 2), fromY = item.parent.y + (compact ? height / 2 : height);
+                                const toX = item.x + (compact ? 0 : width / 2), toY = item.y + (compact ? height / 2 : 0);
+                                const bend = compact ? (fromX + toX) / 2 : (fromY + toY) / 2;
+                                const path = compact ? `C ${bend} ${fromY}, ${bend} ${toY}, ${toX - 16} ${toY}` : `C ${fromX} ${bend}, ${toX} ${bend}, ${toX} ${toY - 16}`;
+                                const tail = compact ? `M ${toX - 16} ${toY} H ${toX}` : `M ${toX} ${toY - 16} V ${toY}`;
+                                return <g key={item.uid}><path d={`M ${fromX} ${fromY} ${path}`} />
+                                    <path data-result={BTMonitor.result(live.nodes[item.uid])} d={tail} /></g>;
+                            })}</svg>
+                            {layout.nodes.map(item => {
+                                const sample = live.nodes[item.uid];
+                                const result = BTMonitor.result(sample);
+                                const resultIcon = { success: 'CheckCircle', failure: 'X', running: 'Activity' }[result];
+                                return <div className="graph-node monitor-node" key={item.uid} data-uid={item.uid} data-result={result} data-selected={selected === item.uid}
+                                    style={{ left: item.x, top: item.y, width, height }}>
+                                    <button className="graph-node-button" type="button" title={item.name} onClick={() => setSelected(item.uid)}
+                                        aria-label={item.name} aria-description={BTMonitor.statusText(sample)} aria-pressed={selected === item.uid}>
+                                        <Icon name={BTMonitor.nodeIcons[item.kind] || 'Hierarchy'} />
+                                        <span className="graph-node-name"><MonitorLabel text={item.name} /></span>{resultIcon && <Icon name={resultIcon} />}
+                                    </button>
+                                    {item.branch && <IconButton className="branch-toggle intent-action" icon={collapsed.has(item.uid) ? 'Add' : 'Minus'}
+                                        label={`${collapsed.has(item.uid) ? '展开' : '收起'} ${item.name}`} aria-expanded={!collapsed.has(item.uid)} onClick={() => toggleBranch(item)} />}
+                                </div>;
+                            })}
+                        </div>
+                    </div>
+                    {!tree && <p className="monitor-empty">{!bridgePage ? '请从本地监控服务打开 BT Editor。' : busy ? '等待 Sentry 决策树' : '选择目标后连接'}</p>}
+                    {tree && <div className="canvas-top">
+                        {live.tree.trees.length > 1 ? <select className="tree-picker" aria-label="运行树实例" value={treeIndex} onChange={event => setTreeIndex(Number(event.target.value))}>
+                            {live.tree.trees.map((item, index) => <option value={index} key={item.path}>{item.name}{item.path && ` · ${item.path}`}</option>)}
+                        </select> : <strong className="truncate canvas-name">{tree.name}</strong>}
+                    </div>}
+                    {tree && <div className="canvas-bottom">
+                        <div className="monitor-details" hidden={!node}>
+                            {node && <><strong title={node.name}>{node.name}</strong><span>{BTMonitor.statusText(live.nodes[node.uid])}</span>
+                                {node.tree !== undefined && <IconButton icon="ArrowRight" label="打开子树" onClick={() => setTreeIndex(node.tree)} />}
+                                <IconButton icon="X" label="关闭节点详情" onClick={() => setSelected(null)} /></>}
+                        </div>
+                        <div className="canvas-controls cluster">
+                            <IconButton icon="Minus" label="缩小" onClick={() => zoom(.8, viewport.current.clientWidth / 2, viewport.current.clientHeight / 2)} />
+                            <span className="zoom-value">{Math.round(view.k * 100)}%</span>
+                            <IconButton icon="Add" label="放大" onClick={() => zoom(1.25, viewport.current.clientWidth / 2, viewport.current.clientHeight / 2)} />
+                            <IconButton icon="Crosshair" label="适应画布" onClick={() => fit(layout)} />
+                        </div>
+                    </div>}
+                </main>
+                {showLogs && <MonitorLogs logs={live.logs} activeLog={activeLog} storageAvailable={live.storageAvailable} />}
+            </section>;
+        }
+
         function BehaviorTreeEditor() {
+            const [monitoring, setMonitoring] = useState(false);
             // -- 状态定义 --
             const [customPresets, setCustomPresets] = useState(() => JSON.parse(localStorage.getItem('rm_bt_presets') || '[]'));
-            const [showLibrary, setShowLibrary] = useState(true);
-            const [showRightPanel, setShowRightPanel] = useState(true);
+            const [showLibrary, setShowLibrary] = useState(false);
+            const [showDock, setShowDock] = useState(() => window.innerWidth > 720);
             
             const [nodes, setNodes] = useState([]);
             const [edges, setEdges] = useState([]);
+            const [collapsed, setCollapsed] = useState(() => new Set());
             const [xmlFile, setXmlFile] = useState(null);
             const [activeTree, setActiveTree] = useState('MainTree');
             const treeGraphs = useRef({});
@@ -259,17 +637,15 @@
             const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
             const [lastMousePos, setLastMousePos] = useState({ x: 0, y: 0 });
             
-            const [rightPanelWidth, setRightPanelWidth] = useState(380);
-            const [bottomPanelHeight, setBottomPanelHeight] = useState(250);
+            const [dockWidth, setDockWidth] = useState(416);
+            const [bottomPanelHeight, setBottomPanelHeight] = useState(320);
             const [isResizingPanel, setIsResizingPanel] = useState(false);
             const [isResizingBottom, setIsResizingBottom] = useState(false);
             
             // 模态框, 反馈与 ROS
-            const [showCodeModal, setShowCodeModal] = useState(false);
             const [showROSModal, setShowROSModal] = useState(false);
-            const [presetToDelete, setPresetToDelete] = useState(null); // --- 自定义删除确认 UI 状态 ---
-            
-            const [generatedFiles, setGeneratedFiles] = useState({});
+            const [showIncludes, setShowIncludes] = useState(false);
+            const [presetToDelete, setPresetToDelete] = useState(null);
             const [toastMessage, setToastMessage] = useState(null);
             
             const [ros, setRos] = useState(null);
@@ -280,8 +656,12 @@
             // 仿真控制
             const [isSimulating, setIsSimulating] = useState(false);
             const canvasRef = useRef(null);
+            const workspaceRef = useRef(null);
+            const libraryRef = useRef(null);
+            const libraryTriggerRef = useRef(null);
             const xmlInputRef = useRef(null);
             const cppInputRef = useRef(null);
+            const scrollTimers = useRef(new Map());
             
             // 仿真内存
             const simMemory = useRef({ nodeStatus: {}, runningChild: {}, actionTimers: {}, needsReset: false });
@@ -293,29 +673,54 @@
             useEffect(() => { nodesRef.current = nodes; }, [nodes]);
             useEffect(() => { edgesRef.current = edges; }, [edges]);
             useEffect(() => { bbRef.current = blackboard; }, [blackboard]);
+            useEffect(() => () => scrollTimers.current.forEach(clearTimeout), []);
 
             // 初始化空树
             useEffect(() => {
-                if(nodes.length === 0) {
-                    setNodes([{ id: generateId('n'), type: 'ReactiveSequence', x: window.innerWidth/2 - NODE_WIDTH/2, y: 100, data: { label: 'SentryMainLogic', attributes: { name: 'SentryMainLogic' } } }]);
-                }
+                const rootNode = { id: generateId('n'), type: 'ReactiveSequence', x: 0, y: 0, data: { label: 'SentryMainLogic', attributes: { name: 'SentryMainLogic' } } };
+                setNodes([rootNode]);
+                setView(focusRoot(rootNode, 1));
+            }, []);
+
+            useEffect(() => {
+                if (!showLibrary) return;
+                const dismiss = event => {
+                    if (!libraryRef.current?.contains(event.target) && !libraryTriggerRef.current?.contains(event.target)) setShowLibrary(false);
+                };
+                window.addEventListener('pointerdown', dismiss);
+                return () => window.removeEventListener('pointerdown', dismiss);
+            }, [showLibrary]);
+
+            React.useLayoutEffect(() => {
+                if (!canvasRef.current || typeof ResizeObserver === 'undefined') return;
+                let width = canvasRef.current.clientWidth;
+                const observer = new ResizeObserver(([entry]) => {
+                    const next = entry.contentRect.width;
+                    if (next && next !== width) {
+                        const delta = (next - width) / 2;
+                        width = next;
+                        setView(current => ({ ...current, x: current.x + delta }));
+                    }
+                });
+                observer.observe(canvasRef.current);
+                return () => observer.disconnect();
             }, []);
 
             // 动态获取节点定义 (带启发式智能推断)
             const getDef = useCallback((type) => {
                 if (BASE_NODE_TYPES[type]) return BASE_NODE_TYPES[type];
                 const preset = customPresets.find(p => p.type === type);
-                if (preset) return { label: preset.label, group: 'custom', baseType: preset.baseType, color: preset.color, icon: preset.icon, desc: preset.desc };
+                if (preset) return { label: preset.label, group: 'custom', baseType: preset.baseType, icon: preset.icon };
                 
                 // --- 启发式推断 (Heuristics for imported unknown nodes) ---
                 if (/Check|Condition|Is|Can|Has/.test(type)) {
-                    return { label: type, group: 'condition', baseType: 'CONDITION', color: '#10b981', icon: 'AlertCircle', desc: '导入的条件节点 (推断)' };
+                    return { label: type, group: 'condition', baseType: 'CONDITION', icon: 'AlertCircle' };
                 }
                 if (/Action|Set|Change|Navigate|Select|Wait|Accumulate|Descend/.test(type)) {
-                     return { label: type, group: 'action', baseType: 'ACTION', color: '#3b82f6', icon: 'Activity', desc: '导入的动作节点 (推断)' };
+                    return { label: type, group: 'action', baseType: 'ACTION', icon: 'Activity' };
                 }
                 
-                return { label: type, group: 'action', baseType: 'ACTION', color: '#64748b', icon: 'Activity', desc: '未知自定义节点' };
+                return { label: type, group: 'action', baseType: 'ACTION', icon: 'Activity' };
             }, [customPresets]);
 
             // ==========================================
@@ -545,16 +950,14 @@
                     baseType: baseDef.baseType,
                     label: newName.trim(),
                     group: 'custom',
-                    color: '#0d9488', // 给自定义节点专门的颜色区分
                     icon: 'Star',
-                    desc: '用户自定义节点',
                     dataTemplate: { ...node.data, label: newName.trim(), attributes: { ...(node.data.attributes || {}), name: newName.trim() } }
                 };
 
                 const updated = [...customPresets.filter(p => p.type !== newName.trim()), newPreset];
                 setCustomPresets(updated);
                 localStorage.setItem('rm_bt_presets', JSON.stringify(updated));
-                setToastMessage(`已成功保存自定义节点: ${newName.trim()}\n您现在可以在左侧节点库复用它。`);
+                setToastMessage(`已保存预置：${newName.trim()}`);
             };
 
             const confirmDeletePreset = (id, e) => {
@@ -580,17 +983,21 @@
                     const tree = Array.from(file.doc.documentElement.children).find(el => el.tagName === 'BehaviorTree' && el.getAttribute('ID') === id);
                     graph = BTXML.graph(tree, customPresets, generateId);
                     graph.nodes = autoLayout(graph.rootId, graph.nodes, graph.edges);
+                    graph.collapsed = new Set(graph.nodes.length > 24 ? graph.edges
+                        .filter(edge => edge.source === graph.rootId && graph.edges.some(child => child.source === edge.target))
+                        .map(edge => edge.target) : []);
+                    if (graph.collapsed.size) graph.nodes = arrangeVisible(graph.rootId, graph.nodes, graph.edges, graph.collapsed);
                     treeGraphs.current[id] = graph;
                 }
                 setIsSimulating(false);
                 setSelectedNodeId(null); setConnectingSourceId(null); setDraggingNodeId(null);
-                setNodes(graph.nodes); setEdges(graph.edges); setActiveTree(id);
-                setView({ x: 0, y: 50, k: 0.8 });
+                setNodes(graph.nodes); setEdges(graph.edges); setCollapsed(graph.collapsed); setActiveTree(id);
+                setView(focusRoot(graph.nodes.find(node => node.id === graph.rootId || !graph.edges.some(edge => edge.target === node.id)), .8));
             };
 
             const switchTree = id => {
                 if (id === activeTree) return;
-                treeGraphs.current[activeTree] = { nodes, edges };
+                treeGraphs.current[activeTree] = { nodes, edges, collapsed };
                 showTree(id);
             };
 
@@ -796,32 +1203,101 @@
             }, [view]);
 
             const handleGlobalMouseMove = (e) => {
-                const worldPos = screenToWorld(e.clientX, e.clientY);
-                setMousePos(worldPos);
+                if (connectingSourceId) setMousePos(screenToWorld(e.clientX, e.clientY));
                 if (isPanning) { setView(v => ({ ...v, x: v.x + e.clientX - lastMousePos.x, y: v.y + e.clientY - lastMousePos.y })); setLastMousePos({ x: e.clientX, y: e.clientY }); }
-                else if (draggingNodeId) { setNodes(prev => prev.map(n => n.id === draggingNodeId ? { ...n, x: Math.round((worldPos.x - NODE_WIDTH/2)/20)*20, y: Math.round((worldPos.y - 10)/20)*20 } : n)); }
-                else if (isResizingPanel) { e.preventDefault(); setRightPanelWidth(Math.max(350, Math.min(document.body.clientWidth - e.clientX, 800))); }
-                else if (isResizingBottom) { e.preventDefault(); setBottomPanelHeight(Math.max(150, Math.min(document.body.clientHeight - e.clientY, 600))); }
+                else if (draggingNodeId) {
+                    const worldPos = screenToWorld(e.clientX, e.clientY);
+                    setNodes(prev => prev.map(n => n.id === draggingNodeId ? { ...n, x: Math.round((worldPos.x - NODE_WIDTH / 2) / 4) * 4, y: Math.round((worldPos.y - NODE_HEIGHT / 2) / 4) * 4 } : n));
+                }
+                else if (isResizingPanel) {
+                    e.preventDefault();
+                    const { left } = workspaceRef.current.getBoundingClientRect();
+                    setDockWidth(Math.max(352, Math.min(e.clientX - left - 12, 600)));
+                }
+                else if (isResizingBottom) { e.preventDefault(); setBottomPanelHeight(Math.max(148, Math.min(document.body.clientHeight - e.clientY - 12, 600))); }
             };
 
             const handleGlobalMouseUp = () => { setIsPanning(false); setDraggingNodeId(null); setIsResizingPanel(false); setIsResizingBottom(false); };
 
             const autoLayout = (rootId, allNodes, allEdges) => {
-                const childrenMap = {}; allEdges.forEach(e => { if(!childrenMap[e.source]) childrenMap[e.source] = []; childrenMap[e.source].push(e.target); });
-                let leafX = 0; const H_SPACE = 220; const V_SPACE = 140;
+                const byId = new Map(allNodes.map(node => [node.id, node]));
+                const childrenMap = new Map();
+                for (const edge of allEdges) {
+                    if (!childrenMap.has(edge.source)) childrenMap.set(edge.source, []);
+                    childrenMap.get(edge.source).push(edge.target);
+                }
+                childrenMap.forEach(children => children.sort((left, right) => byId.get(left).x - byId.get(right).x));
+                let leafX = 0; const H_SPACE = 224; const V_SPACE = 128;
+                const visited = new Set();
                 const assignPositions = (nodeId, depth) => {
-                    const children = childrenMap[nodeId] || []; let myX = 0;
+                    if (visited.has(nodeId)) return null;
+                    visited.add(nodeId);
+                    const children = childrenMap.get(nodeId) || []; let myX = 0;
                     if (children.length === 0) { myX = leafX; leafX += H_SPACE; } 
-                    else { let minX = Infinity, maxX = -Infinity; children.forEach(childId => { const cx = assignPositions(childId, depth + 1); minX = Math.min(minX, cx); maxX = Math.max(maxX, cx); }); myX = (minX + maxX) / 2; }
-                    const nIdx = allNodes.findIndex(n => n.id === nodeId);
-                    if (nIdx > -1) { allNodes[nIdx].x = myX; allNodes[nIdx].y = 50 + depth * V_SPACE; }
+                    else {
+                        const positions = children.map(childId => assignPositions(childId, depth + 1)).filter(position => position !== null);
+                        if (positions.length) myX = (Math.min(...positions) + Math.max(...positions)) / 2;
+                        else { myX = leafX; leafX += H_SPACE; }
+                    }
+                    byId.set(nodeId, { ...byId.get(nodeId), x: myX, y: depth * V_SPACE });
                     return myX;
                 };
-                assignPositions(rootId, 0);
-                const rootNode = allNodes.find(n => n.id === rootId);
-                const offset = (window.innerWidth / 2) - 150 - (rootNode ? rootNode.x : 0);
-                allNodes.forEach(n => { n.x += offset; });
-                return allNodes;
+                if (rootId) assignPositions(rootId, 0);
+                allNodes.forEach(node => { if (!visited.has(node.id)) assignPositions(node.id, 0); });
+                return allNodes.map(node => byId.get(node.id));
+            };
+
+            const arrangeVisible = (rootId, allNodes, allEdges, folds) => {
+                const visible = visibleGraph(allNodes, allEdges, folds);
+                const positions = new Map(autoLayout(rootId, visible.nodes, visible.edges).map(node => [node.id, node]));
+                return allNodes.map(node => positions.get(node.id) || node);
+            };
+
+            const focusRoot = (node, scale) => ({
+                x: (canvasRef.current?.clientWidth || 640) / 2 - ((node?.x ?? 0) + NODE_WIDTH / 2) * scale,
+                y: 104 - (node?.y ?? 0) * scale,
+                k: scale
+            });
+
+            const fitCanvas = () => {
+                if (!visibleNodes.length) return;
+                const { clientWidth: width, clientHeight: height } = canvasRef.current;
+                const left = Math.min(...visibleNodes.map(node => node.x));
+                const top = Math.min(...visibleNodes.map(node => node.y));
+                const graphWidth = Math.max(...visibleNodes.map(node => node.x)) - left + NODE_WIDTH;
+                const graphHeight = Math.max(...visibleNodes.map(node => node.y)) - top + NODE_HEIGHT;
+                const scale = Math.min(1, Math.max(.01, Math.min((width - 48) / graphWidth, (height - 144) / graphHeight)));
+                setView({ x: (width - graphWidth * scale) / 2 - left * scale, y: (height - graphHeight * scale) / 2 - top * scale, k: scale });
+            };
+
+            const zoomBy = amount => {
+                const centerX = canvasRef.current.clientWidth / 2;
+                const centerY = canvasRef.current.clientHeight / 2;
+                setView(current => {
+                    const scale = Math.max(.01, Math.min(2, current.k + amount));
+                    const ratio = scale / current.k;
+                    return { x: centerX - (centerX - current.x) * ratio, y: centerY - (centerY - current.y) * ratio, k: scale };
+                });
+            };
+
+            const addNode = (type, point) => {
+                const preset = customPresets.find(item => item.type === type);
+                const label = getDef(type).label;
+                const data = preset ? JSON.parse(JSON.stringify(preset.dataTemplate)) : { label, attributes: { name: label } };
+                const bounds = canvasRef.current.getBoundingClientRect();
+                const pos = point || screenToWorld(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2);
+                const id = generateId('n');
+                setNodes(previous => {
+                    const x = Math.round((pos.x - NODE_WIDTH / 2) / 4) * 4;
+                    let y = Math.round((pos.y - NODE_HEIGHT / 2) / 4) * 4;
+                    if (!point) while (visibleNodes.some(node => Math.abs(node.x - x) < NODE_WIDTH && Math.abs(node.y - y) < NODE_HEIGHT)) y += NODE_HEIGHT + 16;
+                    return [...previous, { id, type, x, y, data }];
+                });
+                setSelectedNodeId(id);
+                if (showLibrary) {
+                    setShowLibrary(false);
+                    libraryTriggerRef.current?.focus();
+                }
             };
 
             // 数据操作
@@ -829,7 +1305,33 @@
                 setNodes(ns => ns.map(n => n.id === selectedNodeId ? { ...n, data: { ...n.data, attributes: { ...(n.data.attributes || {}), [key]: value } } } : n));
             };
             const updateNodeData = (key, value) => { setNodes(ns => ns.map(n => n.id === selectedNodeId ? {...n, data: {...n.data, [key]: value}} : n)); };
-            const deleteNode = (id) => { setNodes(ns => ns.filter(n => n.id !== id)); setEdges(es => es.filter(e => e.source !== id && e.target !== id)); if(selectedNodeId === id) setSelectedNodeId(null); };
+            const deleteNode = useCallback(id => {
+                setNodes(items => items.filter(node => node.id !== id));
+                setEdges(items => items.filter(edge => edge.source !== id && edge.target !== id));
+                setSelectedNodeId(current => current === id ? null : current);
+                setConnectingSourceId(current => current === id ? null : current);
+                setDraggingNodeId(current => current === id ? null : current);
+                setCollapsed(current => {
+                    if (!current.has(id)) return current;
+                    const remaining = new Set(current);
+                    remaining.delete(id);
+                    return remaining;
+                });
+            }, []);
+
+            useEffect(() => {
+                if (monitoring || !selectedNodeId) return;
+                const handleDelete = event => {
+                    if (event.key !== 'Delete' || event.defaultPrevented || event.isComposing || event.repeat ||
+                        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+                    const target = event.target;
+                    if (target?.isContentEditable || target?.closest?.('input, textarea, select, dialog, [role="textbox"], [role="menu"], [aria-haspopup="menu"][aria-expanded="true"], #node-library')) return;
+                    event.preventDefault();
+                    deleteNode(selectedNodeId);
+                };
+                window.addEventListener('keydown', handleDelete);
+                return () => window.removeEventListener('keydown', handleDelete);
+            }, [monitoring, selectedNodeId, deleteNode]);
             
             // Condition 多维条件修改器
             const addConditionRow = () => {
@@ -847,414 +1349,356 @@
                 updateNodeData('conditions', conds);
             };
 
-            const selectedNode = nodes.find(n => n.id === selectedNodeId);
+            const selectedNode = nodes.find(node => node.id === selectedNodeId);
             const selectedDef = selectedNode ? getDef(selectedNode.type) : null;
-            const getBezierPath = (x1, y1, x2, y2) => `M ${x1} ${y1} C ${x1} ${y1+60} ${x2} ${y2-60} ${x2} ${y2}`;
+            const attrs = selectedNode?.data.attributes || {};
+            const includes = xmlFile ? Array.from(xmlFile.doc.documentElement.children).filter(el => el.tagName === 'include').map(el => el.getAttribute('path')) : [];
+            const groups = NODE_GROUPS.map(([id, label, icon]) => ({
+                id, label, icon, entries: id === 'custom' ? customPresets : Object.entries(BASE_NODE_TYPES)
+                    .filter(([, def]) => def.group === id).map(([type, def]) => ({ ...def, type }))
+            })).filter(group => group.entries.length);
+            const edgePath = (source, target) => `M ${source.x} ${source.y} C ${source.x} ${source.y + 56}, ${target.x} ${target.y - 56}, ${target.x} ${target.y}`;
+            const outputPort = node => ({ x: node.x + NODE_WIDTH / 2, y: node.y + NODE_HEIGHT });
+            const inputPort = node => ({ x: node.x + NODE_WIDTH / 2, y: node.y });
+            const connectingNode = nodes.find(node => node.id === connectingSourceId);
+            const { nodes: visibleNodes, edges: visibleEdges } = React.useMemo(() => visibleGraph(nodes, edges, collapsed), [nodes, edges, collapsed]);
+            const nodesById = new Map(visibleNodes.map(node => [node.id, node]));
+            const parents = new Set(edges.map(edge => edge.source));
+            const statusIcons = { RUNNING: 'Activity', SUCCESS: 'CheckCircle', FAILURE: 'X' };
+            const statuses = { RUNNING: '运行中', SUCCESS: '成功', FAILURE: '失败' };
+            const setAttributes = attributes => updateNodeData('attributes', attributes);
+            const setAttributeKey = (oldKey, input) => {
+                const key = input.value.trim();
+                if (key === oldKey) return;
+                if (!key || Object.hasOwn(attrs, key)) { input.value = oldKey; return; }
+                setAttributes(Object.fromEntries(Object.entries(attrs).map(([name, value]) => [name === oldKey ? key : name, value])));
+            };
+            const addAttribute = () => {
+                let index = Object.keys(attrs).length;
+                while (Object.hasOwn(attrs, `attr_${index}`)) index++;
+                updateNodeAttr(`attr_${index}`, 'value');
+            };
+            const changeBlackboard = (index, key, value) => setBlackboard(items => items.map((item, itemIndex) => itemIndex === index ? { ...item, [key]: value } : item));
+            const arrangeNodes = () => {
+                const rootNode = nodes.find(node => !edges.some(edge => edge.target === node.id)) || nodes[0];
+                const arranged = arrangeVisible(rootNode?.id, nodes, edges, collapsed);
+                setNodes(arranged);
+                if (rootNode) setView(focusRoot(arranged.find(node => node.id === rootNode.id), .8));
+            };
+            const toggleBranch = node => {
+                const next = new Set(collapsed);
+                if (next.has(node.id)) next.delete(node.id);
+                else next.add(node.id);
+                const root = nodes.find(item => !edges.some(edge => edge.target === item.id));
+                const arranged = arrangeVisible(root?.id, nodes, edges, next);
+                const anchorNode = arranged.find(item => item.id === node.id);
+                const remaining = new Set(visibleGraph(arranged, edges, next).nodes.map(item => item.id));
+                setCollapsed(next);
+                setNodes(arranged);
+                setView(current => ({ ...current, x: current.x + (node.x - anchorNode.x) * current.k, y: current.y + (node.y - anchorNode.y) * current.k }));
+                if (selectedNodeId && !remaining.has(selectedNodeId)) setSelectedNodeId(null);
+                if (connectingSourceId && !remaining.has(connectingSourceId)) setConnectingSourceId(null);
+            };
+            const selectOrConnect = node => {
+                if (connectingSourceId && connectingSourceId !== node.id) {
+                    setEdges(previous => [...previous, { id: generateId('e'), source: connectingSourceId, target: node.id }]);
+                    setConnectingSourceId(null);
+                    return false;
+                }
+                setSelectedNodeId(node.id);
+                return true;
+            };
+            const dismissToast = useCallback(() => setToastMessage(null), []);
+            const revealOnScroll = event => {
+                const panel = event.currentTarget;
+                const timers = scrollTimers.current;
+                clearTimeout(timers.get(panel));
+                panel.dataset.scrolling = 'true';
+                timers.set(panel, setTimeout(() => {
+                    delete panel.dataset.scrolling;
+                    timers.delete(panel);
+                }, 600));
+            };
 
             return (
-                <div className="flex flex-col h-screen w-full bg-[#f8fafc] text-slate-800 font-sans select-none overflow-hidden" onMouseMove={handleGlobalMouseMove} onMouseUp={handleGlobalMouseUp}>
-                    <datalist id="bb-keys-list">
-                        {blackboard.map((item, idx) => <option key={idx} value={item.key} />)}
-                    </datalist>
-                    <datalist id="ros-topics-list">
-                        {rosTopics.map((topic, idx) => <option key={idx} value={topic.name}>{topic.type}</option>)}
-                    </datalist>
-
-                    <ToastMessage message={toastMessage} onClose={() => setToastMessage(null)} />
-
-                    {/* --- 自定义预置删除确认 UI 弹窗 --- */}
-                    {presetToDelete && (
-                        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center">
-                            <div className="bg-white p-5 rounded-lg shadow-xl w-80">
-                                <h3 className="font-bold text-slate-800 mb-2 flex items-center gap-2"><Icons.AlertCircle className="text-red-500"/> 确认删除</h3>
-                                <p className="text-sm text-gray-600 mb-5">您确定要删除这个自定义预置节点吗？该操作无法撤销。</p>
-                                <div className="flex justify-end gap-2">
-                                    <button onClick={() => setPresetToDelete(null)} className="px-3 py-1.5 text-sm text-gray-600 hover:bg-gray-100 rounded transition-colors border border-gray-200">取消</button>
-                                    <button onClick={executeDeletePreset} className="px-3 py-1.5 text-sm bg-red-500 text-white rounded hover:bg-red-600 font-bold transition-colors shadow-sm">确定删除</button>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
-                    <input type="file" accept=".xml" ref={xmlInputRef} onChange={handleImportXML} className="hidden" />
-                    <input type="file" accept=".cpp,.hpp,.h" multiple ref={cppInputRef} onChange={handleImportCPP} className="hidden" />
-                    
+                <div className="editor" data-monitor={monitoring} onMouseMove={monitoring ? undefined : handleGlobalMouseMove} onMouseUp={monitoring ? undefined : handleGlobalMouseUp}
+                    onKeyDown={event => {
+                        if (monitoring || event.key !== 'Escape' || event.defaultPrevented) return;
+                        if (showLibrary) {
+                            setShowLibrary(false);
+                            libraryTriggerRef.current?.focus();
+                        } else setConnectingSourceId(null);
+                    }}>
+                    <datalist id="bb-keys-list">{blackboard.map((item, index) => <option key={index} value={item.key} />)}</datalist>
+                    <datalist id="ros-topics-list">{rosTopics.map(topic => <option key={topic.name} value={topic.name}>{topic.type}</option>)}</datalist>
+                    <input type="file" accept=".xml" ref={xmlInputRef} onChange={handleImportXML} hidden />
+                    <input type="file" accept=".cpp,.hpp,.h" multiple ref={cppInputRef} onChange={handleImportCPP} hidden />
+                    <ToastMessage message={toastMessage} onClose={dismissToast} />
                     {showROSModal && <ROSConnectionModal config={rosConfig} status={rosStatus} onConnect={connectROS} onClose={() => setShowROSModal(false)} />}
-                    {showCodeModal && <CodePreviewModal files={generatedFiles} onClose={() => setShowCodeModal(false)} />}
-
-                    {/* 顶部工具栏 */}
-                    <div className="h-14 bg-white border-b flex items-center px-5 justify-between shadow-sm z-30 shrink-0">
-                        <div className="flex items-center gap-4">
-                            <div className="flex items-center gap-2 font-black text-xl text-slate-800 tracking-tight">
-                                <Icons.Zap className="text-amber-500" size={24}/> BT Ultimate <span className="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full border border-blue-200 ml-2">v2.5 Pro</span>
-                            </div>
-                            
-                            <div className="flex gap-1 border-l pl-4 border-gray-200">
-                                <button onClick={() => setShowLibrary(!showLibrary)} className={`p-1.5 rounded transition-colors ${showLibrary ? 'bg-indigo-50 text-indigo-600' : 'text-slate-400 hover:bg-slate-100'}`} title="显示/隐藏节点库"><Icons.PanelLeft size={18}/></button>
-                                <button onClick={() => setShowRightPanel(!showRightPanel)} className={`p-1.5 rounded transition-colors ${showRightPanel ? 'bg-indigo-50 text-indigo-600' : 'text-slate-400 hover:bg-slate-100'}`} title="显示/隐藏属性与黑板面板"><Icons.PanelRight size={18}/></button>
-                            </div>
+                    {showIncludes && <Dialog title="外部依赖" onClose={() => setShowIncludes(false)}>
+                        <ul className="dependency-list">{includes.map((path, index) => <li key={index}>{path}</li>)}</ul>
+                        <div className="dialog-footer"><Button onClick={() => setShowIncludes(false)}>关闭</Button></div>
+                    </Dialog>}
+                    {presetToDelete && <Dialog title="删除预置？" onClose={() => setPresetToDelete(null)}>
+                        <p className="dialog-status">{customPresets.find(preset => preset.id === presetToDelete)?.label}</p>
+                        <div className="dialog-footer">
+                            <Button onClick={() => setPresetToDelete(null)}>取消</Button>
+                            <Button className="button--primary" onClick={executeDeletePreset}>删除</Button>
                         </div>
+                    </Dialog>}
 
-                        <div className="flex gap-2">
-                            <button onClick={() => cppInputRef.current.click()} className="flex items-center gap-1 px-3 py-1.5 bg-purple-50 text-purple-700 hover:bg-purple-100 border border-purple-200 rounded font-bold text-sm transition" title="框选任意数量的 .hpp / .cpp 文件提取黑板与枚举">
-                                <Icons.FileCode size={14}/> 批量解析 C++
-                            </button>
-                            <button onClick={() => setShowROSModal(true)} className={`flex items-center gap-1 px-3 py-1.5 rounded transition font-bold text-sm border ${rosStatus === 'Connected' ? 'bg-green-50 border-green-200 text-green-600' : 'bg-red-50 border-red-200 text-red-600'}`}>
-                               {rosStatus === 'Connected' ? <Icons.Wifi size={14}/> : <Icons.WifiOff size={14}/>} ROS2
-                           </button>
-                           <button onClick={() => setIsSimulating(!isSimulating)} className={`flex items-center gap-1 px-3 py-1.5 rounded transition text-sm font-bold border ${isSimulating ? 'bg-amber-100 text-amber-700 border-amber-300 shadow-inner' : 'bg-emerald-50 text-emerald-600 border-emerald-200 hover:bg-emerald-100'}`}>
-                               {isSimulating ? <><Icons.Square size={14} /> 停止仿真</> : <><Icons.Play size={14} /> 启动连续仿真</>}
-                           </button>
-                            <button onClick={() => xmlInputRef.current.click()} className="flex items-center gap-1 px-4 py-1.5 bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 rounded font-bold text-sm transition">
-                                <Icons.Upload size={14}/> 导入 XML
-                            </button>
-                            <button onClick={handleExportXML} className="flex items-center gap-1 px-4 py-1.5 bg-blue-600 text-white hover:bg-blue-700 rounded font-bold text-sm shadow-sm transition">
-                                <Icons.Download size={14}/> 导出 XML
-                            </button>
+                    <header className="editor-header">
+                        <div className="cluster editor-brand">
+                            <Icon name="Hierarchy" /><h1>BT Editor</h1>
                         </div>
-                    </div>
-
-                    {xmlFile && (
-                        <div className="flex items-center gap-3 px-4 py-2 bg-white border-b text-xs flex-wrap">
-                            <label>当前树 <select aria-label="当前树" value={activeTree} onChange={e => switchTree(e.target.value)} className="border rounded px-2 py-1 ml-1">
-                                {xmlFile.ids.map(id => <option key={id} value={id}>{id}{id === xmlFile.main ? '（主树）' : ''}</option>)}
-                            </select></label>
-                            <span className="text-slate-500">外部依赖：{Array.from(xmlFile.doc.documentElement.children).filter(el => el.tagName === 'include').map(el => el.getAttribute('path')).join('、') || '无'}（保留声明，未加载）</span>
-                            {selectedNode?.type === 'SubTree' && (
-                                xmlFile.ids.includes(selectedNode.data.attributes?.ID)
-                                    ? <button className="text-blue-600 underline" onClick={() => switchTree(selectedNode.data.attributes.ID)}>打开子树 {selectedNode.data.attributes.ID}</button>
-                                    : <span className="text-amber-700">子树 {selectedNode.data.attributes?.ID} 未解析，请检查外部依赖</span>
-                            )}
+                        <div className="monitor-mode cluster" role="group" aria-label="工作模式">
+                            <Button aria-pressed={!monitoring} onClick={() => setMonitoring(false)}>编辑</Button>
+                            <Button aria-pressed={monitoring} onClick={() => {
+                                setIsSimulating(false);
+                                setShowLibrary(false);
+                                setConnectingSourceId(null);
+                                setMonitoring(true);
+                            }}>实时监控</Button>
                         </div>
-                    )}
+                        {!monitoring && <div className="cluster editor-tools" role="toolbar" aria-label="编辑器工具">
+                            <IconButton icon="Hierarchy" label="节点库" buttonRef={libraryTriggerRef} aria-expanded={showLibrary} aria-controls={showLibrary ? 'node-library' : undefined}
+                                onClick={event => {
+                                    if (showLibrary) setShowLibrary(false);
+                                    else {
+                                        setShowLibrary(true);
+                                        if (event.detail === 0) requestAnimationFrame(() => libraryRef.current?.querySelector('button')?.focus());
+                                    }
+                                }} />
+                            <IconButton icon="PanelLeft" label="属性与黑板" aria-pressed={showDock} onClick={() => setShowDock(value => !value)} />
+                            <IconButton icon="FileCode" label="解析 C++" onClick={() => cppInputRef.current.click()} />
+                            <Button icon={rosStatus === 'Connected' ? 'Wifi' : 'WifiOff'} data-connected={rosStatus === 'Connected'}
+                                title={rosStatus === 'Connected' ? 'ROS2 · 已连接' : 'ROS2 · 未连接'} onClick={() => setShowROSModal(true)}>ROS2</Button>
+                            <Button icon={isSimulating ? 'Square' : 'Play'} aria-pressed={isSimulating} onClick={() => setIsSimulating(value => !value)}>
+                                {isSimulating ? '停止仿真' : '仿真'}
+                            </Button>
+                            <Button icon="Upload" onClick={() => xmlInputRef.current.click()}>导入 XML</Button>
+                            <Button icon="Download" className="button--primary" onClick={handleExportXML}>导出 XML</Button>
+                        </div>}
+                    </header>
 
-                    <div className="flex flex-1 overflow-hidden relative">
-                        {/* 左侧节点库 */}
-                        {showLibrary && (
-                            <div className="w-60 bg-white border-r flex flex-col shadow-sm z-20 shrink-0 overflow-y-auto">
-                                <div className="p-3 border-b bg-gray-50 flex justify-between items-center">
-                                    <span className="text-xs font-bold text-gray-500 uppercase tracking-wider">节点分类库</span>
-                                    <button onClick={() => { setNodes(autoLayout(nodes.find(n=>!edges.some(e=>e.target===n.id))?.id, [...nodes], edges)); setView({x:0, y:50, k:0.8}); }} className="p-1 hover:bg-gray-200 rounded text-gray-600" title="自动排版"><Icons.RefreshCw size={14}/></button>
-                                </div>
-                                
-                                <div className="p-3 space-y-5">
-                                    {/* 渲染自定义节点库 */}
-                                    {customPresets.length > 0 && (
-                                        <div>
-                                            <div className="text-[11px] font-bold text-teal-600 mb-2 pl-1 uppercase tracking-widest border-b border-teal-100 pb-1 flex items-center gap-1">
-                                                <Icons.Star size={12}/> 自定义预制 (Custom)
-                                            </div>
-                                            <div className="space-y-1">
-                                                {customPresets.map((preset) => (
-                                                    <div key={preset.id} draggable onDragStart={(e) => e.dataTransfer.setData('nodeType', preset.type)} className="group flex items-start gap-2 p-2 rounded cursor-grab border border-teal-100 bg-teal-50 hover:bg-teal-100 hover:shadow-sm relative">
-                                                        <span style={{color: preset.color}} className="mt-0.5">{React.createElement(Icons[preset.icon] || Icons.Star, {size: 16})}</span>
-                                                        <div className="flex flex-col flex-1 overflow-hidden">
-                                                            <span className="text-sm font-bold text-teal-900 leading-tight truncate" title={preset.label}>{preset.label}</span>
-                                                            <span className="text-[10px] text-teal-600 mt-0.5 leading-tight">{preset.desc}</span>
-                                                        </div>
-                                                        <button onClick={(e) => confirmDeletePreset(preset.id, e)} className="hidden group-hover:block absolute right-2 top-2 text-teal-400 hover:text-red-500 bg-white rounded p-1 shadow-sm transition"><Icons.Trash2 size={12}/></button>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    )}
-
-                                    {/* 原生节点库 */}
-                                    {['flow', 'action', 'condition', 'decorator'].map(group => (
-                                        <div key={group}>
-                                            <div className="text-[11px] font-bold text-slate-400 mb-2 pl-1 uppercase tracking-widest border-b pb-1">
-                                                {group === 'flow' ? '顺序控制 (Flow)' : group === 'action' ? '动作 (Action)' : group === 'condition' ? '条件 (Condition)' : '装饰器 (Decorator)'}
-                                            </div>
-                                            <div className="space-y-1">
-                                                {Object.entries(BASE_NODE_TYPES).filter(([_, n]) => n.group === group).map(([type, def]) => (
-                                                    <div key={type} draggable onDragStart={(e) => e.dataTransfer.setData('nodeType', type)} className={`flex items-start gap-2 p-2 rounded cursor-grab border border-transparent hover:border-gray-200 hover:shadow-sm ${group === 'action' ? 'hover:bg-blue-50' : group === 'condition' ? 'hover:bg-emerald-50' : group === 'decorator' ? 'hover:bg-pink-50' : 'hover:bg-amber-50'}`}>
-                                                        <span style={{color: def.color}} className="mt-0.5">{React.createElement(Icons[def.icon] || Icons.Activity, {size: 16})}</span>
-                                                        <div className="flex flex-col">
-                                                            <span className="text-sm font-bold text-gray-700 leading-tight">{def.label}</span>
-                                                            <span className="text-[10px] text-gray-400 mt-0.5 leading-tight">{def.desc}</span>
-                                                        </div>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    ))}
-                                </div>
+                    {globalThis.BTMonitor && <MonitorWorkspace enabled={monitoring} />}
+                    <div ref={workspaceRef} className="editor-workspace" data-dock={showDock} hidden={monitoring}
+                        style={{ '--panel-width': `${dockWidth}px`, '--board-height': `${bottomPanelHeight}px` }}>
+                        {showLibrary && <aside id="node-library" ref={libraryRef} className="library-panel" aria-label="节点库">
+                            <div className="panel-heading"><h2>节点库</h2></div>
+                            <div className="panel-scroll library-scroll">
+                                {groups.map(group => <section key={group.id} className="library-group">
+                                    <h3>{group.label}</h3>
+                                    {group.entries.map(entry => <div className="library-row intent-region" key={entry.type}>
+                                        <button type="button" className="library-entry" draggable title={entry.label} onClick={() => addNode(entry.type)}
+                                            onDragStart={event => { event.dataTransfer.setData('nodeType', entry.type); event.dataTransfer.effectAllowed = 'copy'; }}>
+                                            <Icon name={entry.icon} /><span className="truncate">{entry.label}</span>
+                                        </button>
+                                        {group.id === 'custom' && <IconButton icon="Trash2" label={`删除预置 ${entry.label}`} className="intent-action" onClick={event => confirmDeletePreset(entry.id, event)} />}
+                                    </div>)}
+                                </section>)}
                             </div>
-                        )}
+                        </aside>}
 
-                        {/* 无限画布 */}
-                        <div className="flex-1 bg-[#e2e8f0] relative overflow-hidden" ref={canvasRef} 
-                            onMouseDown={(e) => { if(e.button===0||e.button===1){ setIsPanning(true); setLastMousePos({x:e.clientX,y:e.clientY}); setSelectedNodeId(null); } }} 
-                            onWheel={(e) => { e.preventDefault(); setView(v => ({ ...v, k: Math.min(2, Math.max(0.2, v.k - e.deltaY * 0.001)) })); }} 
-                            onDragOver={(e) => e.preventDefault()} 
-                            onDrop={(e) => {
-                                e.preventDefault(); const type = e.dataTransfer.getData('nodeType'); if(!type) return;
-                                const pos = screenToWorld(e.clientX, e.clientY);
-                                const def = getDef(type);
-                                setNodes(prev => [...prev, { id: generateId('n'), type, x: pos.x - NODE_WIDTH/2, y: pos.y - 20, data: { label: def.label, attributes: { name: def.label } } }]);
-                            }}>
-                            
-                            <div style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`, transformOrigin: '0 0', width: '100%', height: '100%' }}>
-                                <div className="absolute pointer-events-none opacity-30" style={{ top: -CANVAS_OFFSET, left: -CANVAS_OFFSET, width: CANVAS_OFFSET*2, height: CANVAS_OFFSET*2, backgroundImage: 'radial-gradient(#64748b 1px, transparent 1px)', backgroundSize: '20px 20px' }} />
-                                
-                                <svg className="absolute pointer-events-none overflow-visible z-0" style={{ top: -CANVAS_OFFSET, left: -CANVAS_OFFSET, width: CANVAS_OFFSET*2, height: CANVAS_OFFSET*2 }}>
-                                    {edges.map(edge => {
-                                        const src = nodes.find(n => n.id === edge.source); const tgt = nodes.find(n => n.id === edge.target);
-                                        if(!src || !tgt) return null;
-                                        return <path key={edge.id} d={getBezierPath(src.x+NODE_WIDTH/2+CANVAS_OFFSET, src.y+NODE_HEIGHT+4+CANVAS_OFFSET, tgt.x+NODE_WIDTH/2+CANVAS_OFFSET, tgt.y-4+CANVAS_OFFSET)} stroke="#94a3b8" strokeWidth="3" fill="none" className="pointer-events-auto" onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setEdges(es => es.filter(x => x.id !== edge.id)); }}><title>拖动平移画布；右键删除连线</title></path>;
-                                    })}
-                                    {connectingSourceId && <path d={getBezierPath(nodes.find(n=>n.id===connectingSourceId).x+NODE_WIDTH/2+CANVAS_OFFSET, nodes.find(n=>n.id===connectingSourceId).y+NODE_HEIGHT+4+CANVAS_OFFSET, mousePos.x+CANVAS_OFFSET, mousePos.y+CANVAS_OFFSET)} stroke="#3b82f6" strokeWidth="3" strokeDasharray="5,5" fill="none" />}
+                        <main className="canvas" aria-label="行为树画布">
+                            <div className="canvas-viewport" ref={canvasRef} data-panning={isPanning}
+                                onMouseDown={event => {
+                                    if (event.button !== 0 && event.button !== 1) return;
+                                    setIsPanning(true);
+                                    setLastMousePos({ x: event.clientX, y: event.clientY });
+                                    setSelectedNodeId(null);
+                                }} onWheel={event => zoomBy(-event.deltaY * .001)} onDragOver={event => event.preventDefault()}
+                                onDrop={event => {
+                                    event.preventDefault();
+                                    const type = event.dataTransfer.getData('nodeType');
+                                    if (type) addNode(type, screenToWorld(event.clientX, event.clientY));
+                                }}>
+                                <svg className="canvas-dots" aria-hidden="true">
+                                    <defs><pattern id="canvas-grid" width={24 * view.k} height={24 * view.k} x={view.x % (24 * view.k)} y={view.y % (24 * view.k)} patternUnits="userSpaceOnUse">
+                                        <circle cx="4" cy="4" r={Math.max(.7, Math.min(1.25, view.k))} fill="#d2d2d2" />
+                                    </pattern></defs>
+                                    <rect width="100%" height="100%" fill="url(#canvas-grid)" />
                                 </svg>
-
-                                {nodes.map(node => {
-                                    const def = getDef(node.type);
-                                    const IconComp = Icons[def.icon] || Icons.Activity;
-                                    const isSelected = selectedNodeId === node.id;
-                                    const status = node.data.status;
-                                    return (
-                                        <div key={node.id} onMouseDown={(e) => { e.stopPropagation(); if(e.button===0){ if(connectingSourceId && connectingSourceId!==node.id){ setEdges(p=>[...p,{id:generateId('e'),source:connectingSourceId,target:node.id}]); setConnectingSourceId(null); return;} setSelectedNodeId(node.id); setDraggingNodeId(node.id); } }} style={{ transform: `translate(${node.x}px, ${node.y}px)`, width: `${NODE_WIDTH}px`, height: `${NODE_HEIGHT}px` }} className={`absolute flex flex-col bg-white rounded-lg border-2 shadow-sm transition-all z-10 ${isSelected ? 'border-blue-500 shadow-md ring-4 ring-blue-500/20' : 'border-gray-200 hover:border-gray-300'} ${status === 'RUNNING' ? 'border-amber-400 ring-4 ring-amber-400/50 bg-amber-50' : status === 'SUCCESS' ? 'border-emerald-500 ring-4 ring-emerald-500/50 bg-emerald-50' : status === 'FAILURE' ? 'border-red-500 ring-4 ring-red-500/50 bg-red-50' : ''}`}>
-                                            <div className={`flex items-center gap-1.5 px-3 py-1.5 border-b rounded-t-md pointer-events-none ${status ? 'bg-transparent' : 'bg-gray-50'}`}>
-                                                <IconComp size={14} color={def.color} />
-                                                <span className="text-[10px] font-black tracking-widest uppercase truncate" style={{color: def.color}}>{node.type}</span>
-                                            </div>
-                                            <div className="flex-1 flex items-center justify-center p-2 text-center pointer-events-none">
-                                                <span className="text-sm font-bold text-slate-700 truncate" title={node.data.label}>{node.data.label}</span>
-                                            </div>
-                                            <div onMouseDown={(e) => { e.stopPropagation(); if(e.button===0) setConnectingSourceId(p => p===node.id ? null : node.id); }} className={`absolute -bottom-3 left-1/2 -translate-x-1/2 w-6 h-6 flex items-center justify-center cursor-pointer z-20 hover:scale-125 ${connectingSourceId === node.id ? 'scale-125' : ''}`}>
-                                                <div className={`w-3.5 h-3.5 bg-white border-2 rounded-full shadow-sm ${connectingSourceId === node.id ? 'border-blue-500 bg-blue-100' : 'border-gray-400 hover:border-blue-500'}`}/>
-                                            </div>
-                                            <div className="absolute -top-2 left-1/2 -translate-x-1/2 w-3.5 h-3.5 bg-white border-2 border-gray-400 rounded-full z-20 pointer-events-none"/>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        </div>
-
-                        {/* 右侧属性面板 */}
-                        {showRightPanel && (
-                            <div className="flex flex-col z-20 shadow-[-4px_0_15px_rgba(0,0,0,0.05)] border-l h-full relative bg-white" style={{ width: rightPanelWidth }}>
-                                <div className="resizer-col" onMouseDown={(e) => { e.preventDefault(); setIsResizingPanel(true); }}></div>
-                                
-                                <div className="flex-1 overflow-y-auto flex flex-col" style={{ height: `calc(100% - ${bottomPanelHeight}px)` }}>
-                                    <div className="p-3 border-b bg-gray-50 flex items-center justify-between sticky top-0 z-10">
-                                        <span className="font-bold text-sm text-slate-700">节点属性配置</span>
-                                        {selectedNode && (
-                                            <div className="flex gap-1">
-                                                <button onClick={handleSavePreset} className="text-teal-600 hover:bg-teal-50 px-2 py-1 rounded border border-teal-200 flex items-center gap-1 text-[10px] font-bold transition">
-                                                    <Icons.Save size={12}/> 保存为预置
-                                                </button>
-                                                <button onClick={() => deleteNode(selectedNode.id)} className="text-red-500 hover:bg-red-50 p-1.5 rounded"><Icons.Trash2 size={16}/></button>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    <div className="p-4">
-                                        {selectedNode ? (
-                                            <div className="space-y-6">
-                                                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-3">
-                                                    {React.createElement(Icons[selectedDef?.icon || 'Activity'], {size: 24, color: selectedDef?.color || '#64748b'})}
-                                                    <div>
-                                                        <div className="font-black text-slate-800">{selectedNode.type}</div>
-                                                        <div className="text-[10px] text-slate-500">{selectedDef?.desc || '自定义节点'}</div>
-                                                    </div>
-                                                </div>
-
-                                                {/* XML 属性编辑 */}
-                                                <div>
-                                                    <div className="flex items-center justify-between mb-2">
-                                                        <label className="text-[11px] font-bold text-indigo-600 uppercase tracking-wider flex items-center gap-1"><Icons.FileCode size={12}/> XML 属性 (Attributes)</label>
-                                                        <button onClick={() => updateNodeAttr(`attr_${Object.keys(selectedNode.data.attributes || {}).length}`, 'value')} className="text-[10px] bg-indigo-50 hover:bg-indigo-100 text-indigo-600 px-2 py-1 rounded font-bold">添加 +</button>
-                                                    </div>
-                                                    <div className="space-y-2 p-3 bg-indigo-50/30 border border-indigo-100 rounded-lg">
-                                                        <div className="flex flex-col bg-white p-2 rounded border border-indigo-200 shadow-sm">
-                                                            <label className="text-[10px] font-bold text-slate-500 mb-1">name (节点显示名称)</label>
-                                                            <input type="text" className="w-full text-sm px-2 py-1 border rounded" value={selectedNode.data.attributes?.name || ''} onChange={(e) => {
-                                                                const val = e.target.value;
-                                                                setNodes(ns => ns.map(n => n.id === selectedNodeId ? { ...n, data: { ...n.data, label: val, attributes: { ...(n.data.attributes || {}), name: val } } } : n));
-                                                            }} />
-                                                        </div>
-                                                        {Object.entries(selectedNode.data.attributes || {}).filter(([k]) => k !== 'name').map(([k, v]) => (
-                                                            <div key={k} className="flex gap-2 items-start bg-white p-2 rounded border border-indigo-200 shadow-sm">
-                                                                <div className="flex-1 space-y-1">
-                                                                    <input type="text" className="w-full text-[10px] font-bold text-indigo-600 bg-transparent border-b border-indigo-200 focus:border-indigo-500 outline-none" placeholder="Key" value={k} onChange={(e) => { const newAttrs={...selectedNode.data.attributes}; newAttrs[e.target.value]=newAttrs[k]; delete newAttrs[k]; setNodes(ns=>ns.map(n=>n.id===selectedNodeId?{...n,data:{...n.data,attributes:newAttrs}}:n)); }} />
-                                                                    <input type="text" list="bb-keys-list" className="w-full text-sm bg-transparent border-b border-transparent focus:border-indigo-300 px-1 py-1 outline-none" placeholder="Value (可下拉检索)" value={v} onChange={(e) => updateNodeAttr(k, e.target.value)} />
-                                                                </div>
-                                                                <button onClick={() => { const newAttrs={...selectedNode.data.attributes}; delete newAttrs[k]; setNodes(ns=>ns.map(n=>n.id===selectedNodeId?{...n,data:{...n.data,attributes:newAttrs}}:n)); }} className="mt-4 text-gray-300 hover:text-red-500"><Icons.Trash2 size={14}/></button>
-                                                            </div>
-                                                        ))}
-                                                    </div>
-                                                </div>
-
-                                                {/* 仿真与逻辑配置 */}
-                                                {(selectedDef?.baseType === 'ACTION' || selectedDef?.baseType === 'CONDITION') && (
-                                                    <div>
-                                                        <div className="flex items-center justify-between mb-2">
-                                                            <label className="text-[11px] font-bold text-emerald-600 uppercase tracking-wider flex items-center gap-1"><Icons.Play size={12}/> 仿真逻辑与通讯设置</label>
-                                                        </div>
-                                                        <div className="p-3 bg-emerald-50/30 border border-emerald-100 rounded-lg space-y-3">
-                                                            
-                                                            {/* ==== 全新可视化的 Condition 多维条件构建器 ==== */}
-                                                            {selectedDef?.baseType === 'CONDITION' && (
-                                                                <div className="bg-white p-2 rounded border border-emerald-200 shadow-sm">
-                                                                    <label className="text-[10px] font-bold text-slate-500 block mb-2 border-b pb-1">多维判断条件列表 (Conditions)</label>
-                                                                    <div className="space-y-2 mb-2">
-                                                                        {(selectedNode.data.conditions || []).map((cond, i) => {
-                                                                            const bbItem = blackboard.find(b => b.key === cond.variable);
-                                                                            const isEnum = bbItem?.type === 'enum';
-                                                                            const isBool = bbItem?.type === 'boolean';
-                                                                            const options = isEnum ? (bbItem.optionsStr || '').split(',').filter(Boolean) : [];
-
-                                                                            return (
-                                                                                <div key={i} className="flex flex-col gap-1 bg-gray-50 p-1.5 rounded border border-gray-200 shadow-sm">
-                                                                                    <div className="flex gap-1 items-center">
-                                                                                        <select className="w-1/3 text-xs border border-gray-300 rounded p-1 outline-none focus:border-emerald-500" value={cond.variable} onChange={(e) => updateConditionRow(i, 'variable', e.target.value)}>
-                                                                                            <option value="">- 变量 -</option>
-                                                                                            {blackboard.map(b => <option key={b.key} value={b.key}>{b.key}</option>)}
-                                                                                        </select>
-                                                                                        <select className="w-12 text-xs border border-gray-300 rounded p-1 font-mono outline-none focus:border-emerald-500 text-center" value={cond.operator} onChange={(e) => updateConditionRow(i, 'operator', e.target.value)}>
-                                                                                            <option value="==">==</option><option value="!=">!=</option>
-                                                                                            <option value=">">&gt;</option><option value="<">&lt;</option>
-                                                                                            <option value=">=">&gt;=</option><option value="<=">&lt;=</option>
-                                                                                        </select>
-                                                                                        {isEnum ? (
-                                                                                            <select className="flex-1 text-xs border border-gray-300 rounded p-1 text-blue-600 font-bold outline-none focus:border-emerald-500" value={cond.value} onChange={(e) => updateConditionRow(i, 'value', e.target.value)}>
-                                                                                                <option value="">- 枚举值 -</option>
-                                                                                                {options.map(o => <option key={o} value={o}>{o}</option>)}
-                                                                                            </select>
-                                                                                        ) : isBool ? (
-                                                                                            <select className="flex-1 text-xs border border-gray-300 rounded p-1 text-blue-600 font-bold outline-none focus:border-emerald-500" value={cond.value} onChange={(e) => updateConditionRow(i, 'value', e.target.value)}>
-                                                                                                <option value="true">true</option><option value="false">false</option>
-                                                                                            </select>
-                                                                                        ) : (
-                                                                                            <input type="text" className="flex-1 text-xs border border-gray-300 rounded p-1 font-mono text-blue-600 outline-none focus:border-emerald-500" placeholder="数值/字符" value={cond.value} onChange={(e) => updateConditionRow(i, 'value', e.target.value)} />
-                                                                                        )}
-                                                                                        <button onClick={() => removeConditionRow(i)} className="text-gray-400 hover:text-red-500 ml-1"><Icons.Trash2 size={14}/></button>
-                                                                                    </div>
-                                                                                    {i < (selectedNode.data.conditions || []).length - 1 && (
-                                                                                        <div className="flex justify-center -mb-2 z-10 relative">
-                                                                                            <select className="text-[10px] bg-white border border-emerald-300 rounded-full px-2 py-0.5 text-emerald-700 font-black shadow-sm outline-none" value={cond.logicLink || '&&'} onChange={(e) => updateConditionRow(i, 'logicLink', e.target.value)}>
-                                                                                                <option value="&&">AND (与)</option>
-                                                                                                <option value="||">OR (或)</option>
-                                                                                            </select>
-                                                                                        </div>
-                                                                                    )}
-                                                                                </div>
-                                                                            );
-                                                                        })}
-                                                                    </div>
-                                                                    <button onClick={addConditionRow} className="w-full py-1.5 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded hover:bg-emerald-100 transition-colors">+ 添加判断规则</button>
-                                                                    <p className="text-[9px] text-gray-400 mt-2 text-center">所有条件将依序串联进行逻辑运算。</p>
-                                                                </div>
-                                                            )}
-
-                                                            {selectedDef?.baseType === 'ACTION' && (
-                                                                <>
-                                                                    <div className="bg-white p-2 rounded border border-emerald-200 shadow-sm flex gap-2">
-                                                                        <div className="flex-1">
-                                                                            <label className="text-[10px] font-bold text-slate-500 block mb-1">执行延时/超时(Ticks)</label>
-                                                                            <input type="number" className="w-full border rounded px-2 py-1 text-xs" value={selectedNode.data.timeout || 0} onChange={(e) => updateNodeData('timeout', e.target.value)} placeholder="0为瞬发" />
-                                                                        </div>
-                                                                    </div>
-                                                                    
-                                                                    <div className="bg-white p-2 rounded border border-emerald-200 shadow-sm">
-                                                                        <label className="text-[10px] font-bold text-blue-600 block mb-2 border-b pb-1">设置黑板变量 (Set Blackboard)</label>
-                                                                        <div className="flex gap-2">
-                                                                            <input type="text" list="bb-keys-list" className="w-1/2 border rounded px-2 py-1 text-xs" placeholder="选择/输入 Key" value={selectedNode.data.setBbKey || ''} onChange={(e) => updateNodeData('setBbKey', e.target.value)} />
-                                                                            <input type="text" className="w-1/2 border rounded px-2 py-1 text-xs" placeholder="Value" value={selectedNode.data.setBbVal || ''} onChange={(e) => updateNodeData('setBbVal', e.target.value)} />
-                                                                        </div>
-                                                                    </div>
-
-                                                                    <div className="bg-white p-2 rounded border border-emerald-200 shadow-sm">
-                                                                        <label className="text-[10px] font-bold text-green-600 block mb-2 border-b pb-1">ROS2 话题发布 (实时检索补全)</label>
-                                                                        <div className="space-y-2">
-                                                                            <input type="text" list="ros-topics-list" className="w-full border rounded px-2 py-1 text-xs" placeholder="Topic Name (支持检索下拉)" value={selectedNode.data.rosTopic || ''} 
-                                                                                onChange={(e) => {
-                                                                                    const topicVal = e.target.value;
-                                                                                    const matched = rosTopics.find(t => t.name === topicVal);
-                                                                                    
-                                                                                    updateNodeDataMulti(selectedNodeId, {
-                                                                                        rosTopic: topicVal, 
-                                                                                        rosMsgType: matched ? matched.type : (selectedNode.data.rosMsgType || '')
-                                                                                    });
-
-                                                                                    if (matched) {
-                                                                                        generateRosPayloadTemplate(matched.type, (template) => {
-                                                                                            updateNodeData('rosPayload', template);
-                                                                                        });
-                                                                                    }
-                                                                                }} 
-                                                                            />
-                                                                            <input type="text" className="w-full border rounded px-2 py-1 text-xs bg-gray-50" placeholder="Msg Type (自动补全)" value={selectedNode.data.rosMsgType || ''} onChange={(e) => updateNodeData('rosMsgType', e.target.value)} />
-                                                                            <textarea className="w-full border rounded px-2 py-1 text-xs font-mono h-24" placeholder='JSON Payload (自动生成模板)' value={selectedNode.data.rosPayload || ''} onChange={(e) => updateNodeData('rosPayload', e.target.value)} />
-                                                                        </div>
-                                                                    </div>
-                                                                </>
-                                                            )}
-                                                        </div>
-                                                    </div>
-                                                )}
-                                            </div>
-                                        ) : (
-                                            <div className="flex flex-col items-center justify-center h-full text-gray-400 mt-20">
-                                                <Icons.Activity size={48} className="mb-3 opacity-20" />
-                                                <p className="text-sm font-medium">在画布中选中节点以编辑属性</p>
-                                            </div>
-                                        )}
-                                    </div>
+                                <div className="canvas-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
+                                    <svg className="canvas-edges" aria-hidden="true">
+                                        {visibleEdges.map(edge => {
+                                            const source = nodesById.get(edge.source);
+                                            const target = nodesById.get(edge.target);
+                                            if (!source || !target) return null;
+                                            const path = edgePath(outputPort(source), inputPort(target));
+                                            return <g key={edge.id}>
+                                                <path d={path} stroke="#8d8d8d" strokeWidth="1.5" fill="none" />
+                                                <path d={path} className="canvas-edge" stroke="transparent" strokeWidth="12" fill="none"
+                                                    onContextMenu={event => { event.preventDefault(); event.stopPropagation(); setEdges(items => items.filter(item => item.id !== edge.id)); }}>
+                                                    <title>右键删除连线</title>
+                                                </path>
+                                            </g>;
+                                        })}
+                                        {connectingNode && <path d={edgePath(outputPort(connectingNode), mousePos)} stroke="#426b96" strokeWidth="1.5" strokeDasharray="4 4" fill="none" />}
+                                    </svg>
+                                    {visibleNodes.map(node => {
+                                        const status = node.data.status;
+                                        const selected = node.id === selectedNodeId;
+                                        const label = node.data.label || node.type;
+                                        const labelParts = label.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[_-])/);
+                                        return <div key={node.id} className="graph-node" data-selected={selected} data-target={Boolean(connectingNode && connectingNode.id !== node.id)}
+                                            style={{ width: NODE_WIDTH, height: NODE_HEIGHT, transform: `translate(${node.x}px, ${node.y}px)` }}
+                                            onMouseDown={event => {
+                                                event.stopPropagation();
+                                                if (event.button === 0 && selectOrConnect(node)) setDraggingNodeId(node.id);
+                                            }}>
+                                            <button type="button" className="graph-node-button" aria-label={label} aria-pressed={selected} title={label}
+                                                onClick={event => { if (event.detail === 0) selectOrConnect(node); }}>
+                                                <Icon name={getDef(node.type).icon} /><span className="graph-node-name">{labelParts.map((part, index) =>
+                                                    <React.Fragment key={index}>{index > 0 && <wbr />}{part}</React.Fragment>)}</span>
+                                            </button>
+                                            {statusIcons[status] && <span className="node-status" data-running={status === 'RUNNING'} title={statuses[status]} role="img" aria-label={statuses[status]}>
+                                                <Icon name={statusIcons[status]} />
+                                            </span>}
+                                            {parents.has(node.id) && <IconButton icon={collapsed.has(node.id) ? 'Add' : 'Minus'} label={`${collapsed.has(node.id) ? '展开' : '收起'} ${label} 的分支`}
+                                                className={`branch-toggle${collapsed.has(node.id) ? '' : ' intent-action'}`} aria-expanded={!collapsed.has(node.id)}
+                                                onMouseDown={event => event.stopPropagation()} onClick={() => toggleBranch(node)} />}
+                                            <button type="button" className="node-port intent-action" aria-label={`从 ${label} 连线`} aria-pressed={connectingSourceId === node.id}
+                                                onMouseDown={event => event.stopPropagation()} onClick={event => {
+                                                    setMousePos(event.detail === 0 ? outputPort(node) : screenToWorld(event.clientX, event.clientY));
+                                                    setConnectingSourceId(id => id === node.id ? null : node.id);
+                                                }} />
+                                        </div>;
+                                    })}
                                 </div>
+                            </div>
+                            <div className="canvas-top">
+                                <div className="cluster canvas-name">
+                                    {xmlFile ? <select aria-label="当前树" title={activeTree} className="tree-picker" value={activeTree} onChange={event => switchTree(event.target.value)}>
+                                        {xmlFile.ids.map(id => <option key={id} value={id}>{id}</option>)}
+                                    </select> : <h2 className="truncate">{activeTree}</h2>}
+                                </div>
+                                <div className="cluster canvas-actions">
+                                    {includes.length > 0 && <IconButton icon="Folder" label="外部依赖" onClick={() => setShowIncludes(true)} />}
+                                    <AddNodeMenu groups={groups} onAdd={addNode} />
+                                </div>
+                            </div>
+                            <div className="canvas-bottom">
+                                <div className="cluster canvas-controls intent-region" aria-label="画布缩放">
+                                    <IconButton icon="Minus" label="缩小" onClick={() => zoomBy(-.1)} />
+                                    <output className="zoom-value" aria-label="缩放比例">{Math.round(view.k * 100)}%</output>
+                                    <IconButton icon="Add" label="放大" onClick={() => zoomBy(.1)} />
+                                </div>
+                                <div className="cluster canvas-controls intent-region" aria-label="画布操作">
+                                    <IconButton icon="RefreshCw" label="自动排版" className="intent-action" onClick={arrangeNodes} />
+                                    <IconButton icon="Crosshair" label="适应画布" onClick={fitCanvas} />
+                                </div>
+                            </div>
+                        </main>
 
-                                {/* 黑板面板 (底部) */}
-                                <div className="bg-slate-50 border-t flex flex-col relative shadow-[0_-4px_10px_rgba(0,0,0,0.02)]" style={{ height: bottomPanelHeight }}>
-                                    <div className="resizer-row" onMouseDown={(e) => { e.preventDefault(); setIsResizingBottom(true); }}></div>
-                                    <div className="p-2 border-b bg-slate-100 flex items-center justify-between shadow-sm z-10">
-                                        <div className="font-bold text-xs text-slate-700 flex items-center gap-1.5"><Icons.Database size={12} className="text-blue-500"/> 全局黑板 (Blackboard)</div>
-                                        <button onClick={() => setBlackboard(p => [...p, { key: `var_${p.length}`, value: '0', type: 'float' }])} className="text-[10px] flex items-center gap-1 bg-white border border-slate-300 px-2 py-1 rounded shadow-sm hover:bg-blue-50 hover:border-blue-300 text-blue-600 font-bold transition"><Icons.Plus size={10} /> 新增变量</button>
-                                    </div>
-                                    <div className="flex-1 overflow-y-auto p-1 relative">
-                                        <table className="w-full text-xs text-left border-collapse">
-                                            <thead className="sticky top-0 bg-slate-50 shadow-sm z-10">
-                                                <tr className="text-slate-500"><th className="py-1.5 pl-2 font-semibold">Key (变量名)</th><th className="py-1.5 font-semibold w-24">Type</th><th className="py-1.5 font-semibold">Current Value</th><th className="py-1.5 w-8"></th></tr>
-                                            </thead>
-                                            <tbody>
-                                                {blackboard.map((item, idx) => (
-                                                    <tr key={idx} className="border-b border-slate-100 last:border-0 hover:bg-white transition-colors group align-top">
-                                                        <td className="p-1 pt-2"><input type="text" className="w-full bg-transparent border-b border-transparent focus:border-blue-400 outline-none px-1 font-medium text-slate-700" value={item.key} onChange={(e) => { const n=[...blackboard]; n[idx].key=e.target.value; setBlackboard(n); }} /></td>
-                                                        <td className="p-1 pt-2">
-                                                            <select className="w-full bg-transparent text-slate-600 font-medium outline-none border border-gray-200 rounded px-1" value={item.type} onChange={(e) => { const n=[...blackboard]; n[idx].type=e.target.value; setBlackboard(n); }}>
-                                                                <option value="int">int</option>
-                                                                <option value="float">float</option>
-                                                                <option value="string">string</option>
-                                                                <option value="boolean">bool</option>
-                                                                <option value="enum">enum</option>
+                        {showDock && <>
+                            <div className="resizer resizer-col" onMouseDown={event => { event.preventDefault(); setIsResizingPanel(true); }} />
+                            <aside className="inspector-panel intent-region" aria-label="属性" onScrollCapture={revealOnScroll}>
+                                <div className="panel-heading"><h2>属性</h2>
+                                    {selectedNode && <div className="cluster">
+                                        <IconButton icon="Save" label="保存为预置" className="intent-action" onClick={handleSavePreset} />
+                                        <IconButton icon="Trash2" label="删除节点" title="删除节点（Delete）" aria-keyshortcuts="Delete"
+                                            className="intent-action" onClick={() => deleteNode(selectedNode.id)} />
+                                    </div>}
+                                </div>
+                                {!selectedNode ? <div className="inspector-empty"><span title="未选中节点" aria-label="未选中节点" role="img"><Icon name="Hierarchy" /></span></div> :
+                                    <div className="panel-scroll inspector-scroll" key={selectedNode.id}>
+                                        <div className="inspector-body">
+                                            <h3 className="cluster"><Icon name={selectedDef.icon} /><span className="truncate" title={selectedNode.type}>{selectedNode.type}</span></h3>
+                                            {selectedNode.type === 'SubTree' && xmlFile && (xmlFile.ids.includes(attrs.ID)
+                                                ? <Button icon="ArrowRight" onClick={() => switchTree(attrs.ID)}>打开子树</Button>
+                                                : <output className="dialog-status">{attrs.ID || '子树'}未解析</output>)}
+                                            <section className="form-section">
+                                                <div className="cluster section-title"><h3>XML 属性</h3><IconButton icon="Add" label="添加属性" className="intent-action" onClick={addAttribute} /></div>
+                                                <label className="form-field">name<input type="text" className="field" value={attrs.name || ''} onChange={event => {
+                                                    const name = event.target.value;
+                                                    updateNodeDataMulti(selectedNodeId, { label: name, attributes: { ...attrs, name } });
+                                                }} /></label>
+                                                {Object.entries(attrs).filter(([key]) => key !== 'name').map(([key, value]) => <div className="attribute-row" key={key}>
+                                                    <input className="field" aria-label={`属性名 ${key}`} defaultValue={key} onBlur={event => setAttributeKey(key, event.target)}
+                                                        onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
+                                                    <input className="field" list="bb-keys-list" aria-label={`${key} 的值`} value={value} onChange={event => updateNodeAttr(key, event.target.value)} />
+                                                    <IconButton icon="Trash2" label={`删除属性 ${key}`} className="intent-action" onClick={() => {
+                                                        const next = { ...attrs }; delete next[key]; setAttributes(next);
+                                                    }} />
+                                                </div>)}
+                                            </section>
+                                            {selectedDef.baseType === 'CONDITION' && <section className="form-section">
+                                                <div className="cluster section-title"><h3>判断规则</h3><IconButton icon="Add" label="添加判断规则" className="intent-action" onClick={addConditionRow} /></div>
+                                                {(selectedNode.data.conditions || []).map((condition, index, conditions) => {
+                                                    const item = blackboard.find(value => value.key === condition.variable);
+                                                    const options = item?.type === 'enum' ? (item.optionsStr || '').split(',').filter(Boolean) : item?.type === 'boolean' ? ['true', 'false'] : null;
+                                                    return <React.Fragment key={index}>
+                                                        <div className="condition-row">
+                                                            <select className="field" aria-label="变量" value={condition.variable} onChange={event => updateConditionRow(index, 'variable', event.target.value)}>
+                                                                <option value="">变量</option>{blackboard.map(variable => <option key={variable.key}>{variable.key}</option>)}
                                                             </select>
-                                                            {item.type === 'enum' && (
-                                                                <div className="mt-1">
-                                                                    <input type="text" className="w-full text-[9px] bg-slate-50 border border-slate-300 rounded px-1 py-0.5 placeholder-gray-400 outline-none focus:border-blue-400" placeholder="枚举项(A,B,C...)" value={item.optionsStr || ''} onChange={(e) => { const n=[...blackboard]; n[idx].optionsStr=e.target.value; setBlackboard(n); }} title="输入枚举选项，以逗号分隔"/>
-                                                                </div>
-                                                            )}
-                                                        </td>
-                                                        <td className="p-1 pt-2">
-                                                            {item.type === 'boolean' ? (
-                                                                <select className="w-full bg-transparent text-blue-600 font-bold outline-none" value={item.value} onChange={(e)=>{ const n=[...blackboard]; n[idx].value=e.target.value; setBlackboard(n); }}><option value="true">true</option><option value="false">false</option></select> 
-                                                            ) : item.type === 'enum' ? (
-                                                                <select className="w-full bg-transparent text-blue-600 font-bold outline-none" value={item.value} onChange={(e)=>{ const n=[...blackboard]; n[idx].value=e.target.value; setBlackboard(n); }}>
-                                                                    {(item.optionsStr || '').split(',').filter(Boolean).map(opt => <option key={opt} value={opt}>{opt}</option>)}
-                                                                </select>
-                                                            ) : (
-                                                                <input type="text" className="w-full bg-transparent border-b border-transparent focus:border-blue-400 outline-none px-1 font-mono text-blue-600 font-bold" value={item.value} onChange={(e) => { const n=[...blackboard]; n[idx].value=e.target.value; setBlackboard(n); }} />
-                                                            )}
-                                                        </td>
-                                                        <td className="p-1 pt-2 text-center">
-                                                            <button onClick={() => setBlackboard(p=>p.filter((_,i)=>i!==idx))} className="text-transparent group-hover:text-red-400 hover:!text-red-600 transition-colors p-1"><Icons.Trash2 size={12} /></button>
-                                                        </td>
-                                                    </tr>
-                                                ))}
-                                            </tbody>
-                                        </table>
-                                    </div>
+                                                            <select className="field" aria-label="运算符" value={condition.operator} onChange={event => updateConditionRow(index, 'operator', event.target.value)}>
+                                                                {['==', '!=', '>', '<', '>=', '<='].map(operator => <option key={operator}>{operator}</option>)}
+                                                            </select>
+                                                            {options ? <select className="field" aria-label="值" value={condition.value} onChange={event => updateConditionRow(index, 'value', event.target.value)}>
+                                                                <option value="">值</option>{options.map(option => <option key={option}>{option}</option>)}
+                                                            </select> : <input className="field" aria-label="值" value={condition.value} onChange={event => updateConditionRow(index, 'value', event.target.value)} />}
+                                                            <IconButton icon="Trash2" label="删除判断规则" className="intent-action" onClick={() => removeConditionRow(index)} />
+                                                        </div>
+                                                        {index < conditions.length - 1 && <select className="field condition-link" aria-label="逻辑连接" value={condition.logicLink || '&&'}
+                                                            onChange={event => updateConditionRow(index, 'logicLink', event.target.value)}><option value="&&">AND</option><option value="||">OR</option></select>}
+                                                    </React.Fragment>;
+                                                })}
+                                            </section>}
+                                            {selectedDef.baseType === 'ACTION' && <>
+                                                <section className="form-section">
+                                                    <h3>仿真</h3>
+                                                    <label className="form-field">延时／超时（Ticks）<input type="number" className="field" value={selectedNode.data.timeout || 0} onChange={event => updateNodeData('timeout', event.target.value)} /></label>
+                                                    <div className="form-pair">
+                                                        <label className="form-field">黑板变量<input className="field" list="bb-keys-list" value={selectedNode.data.setBbKey || ''} onChange={event => updateNodeData('setBbKey', event.target.value)} /></label>
+                                                        <label className="form-field">值<input className="field" value={selectedNode.data.setBbVal || ''} onChange={event => updateNodeData('setBbVal', event.target.value)} /></label>
+                                                    </div>
+                                                </section>
+                                                <section className="form-section">
+                                                    <h3>ROS2 话题</h3>
+                                                    <label className="form-field">话题<input className="field" list="ros-topics-list" value={selectedNode.data.rosTopic || ''} onChange={event => {
+                                                        const topic = event.target.value;
+                                                        const matched = rosTopics.find(item => item.name === topic);
+                                                        updateNodeDataMulti(selectedNodeId, { rosTopic: topic, rosMsgType: matched?.type || selectedNode.data.rosMsgType || '' });
+                                                        if (matched) generateRosPayloadTemplate(matched.type, template => updateNodeData('rosPayload', template));
+                                                    }} /></label>
+                                                    <label className="form-field">消息类型<input className="field" value={selectedNode.data.rosMsgType || ''} onChange={event => updateNodeData('rosMsgType', event.target.value)} /></label>
+                                                    <label className="form-field">JSON<textarea className="field" value={selectedNode.data.rosPayload || ''} onChange={event => updateNodeData('rosPayload', event.target.value)} /></label>
+                                                </section>
+                                            </>}
+                                        </div>
+                                    </div>}
+                            </aside>
+                            <section className="blackboard-panel intent-region" aria-label="黑板" onScrollCapture={revealOnScroll}>
+                                <div className="resizer resizer-row" onMouseDown={event => { event.preventDefault(); setIsResizingBottom(true); }} />
+                                <div className="panel-heading"><h2>黑板</h2><IconButton icon="Add" label="添加黑板变量" className="intent-action"
+                                    onClick={() => setBlackboard(items => [...items, { key: `var_${items.length}`, type: 'string', value: '' }])} /></div>
+                                <div className="panel-scroll blackboard-scroll">
+                                    <table className="blackboard-table">
+                                        <colgroup><col /><col /><col /><col /></colgroup>
+                                        <thead><tr><th>变量</th><th>类型</th><th>值</th><th aria-label="操作" /></tr></thead>
+                                        <tbody>{blackboard.map((item, index) => <React.Fragment key={index}><tr>
+                                            <td><input className="field" aria-label="变量名" title={item.key} value={item.key} onChange={event => changeBlackboard(index, 'key', event.target.value)} /></td>
+                                            <td>
+                                                <select className="field" aria-label={`${item.key} 的类型`} title={item.type} value={item.type} onChange={event => changeBlackboard(index, 'type', event.target.value)}>
+                                                    {['int', 'float', 'string', 'boolean', 'enum'].map(type => <option key={type} value={type}>{type === 'boolean' ? 'bool' : type}</option>)}
+                                                </select>
+                                            </td>
+                                            <td>{item.type === 'boolean' || item.type === 'enum'
+                                                ? <select className="field" aria-label={`${item.key} 的值`} title={item.value} value={item.value} onChange={event => changeBlackboard(index, 'value', event.target.value)}>
+                                                    {(item.type === 'boolean' ? ['true', 'false'] : (item.optionsStr || '').split(',').filter(Boolean)).map(value => <option key={value}>{value}</option>)}
+                                                </select>
+                                                : <input className="field" aria-label={`${item.key} 的值`} value={item.value} onChange={event => changeBlackboard(index, 'value', event.target.value)} />}</td>
+                                            <td><IconButton icon="Trash2" label={`删除变量 ${item.key}`} className="blackboard-delete" onClick={() => setBlackboard(items => items.filter((_, itemIndex) => itemIndex !== index))} /></td>
+                                        </tr>{item.type === 'enum' && <tr><td className="enum-options" colSpan={3}>
+                                            <input className="field" aria-label={`${item.key} 的枚举项`} title={item.optionsStr} placeholder="枚举项" value={item.optionsStr || ''}
+                                                onChange={event => changeBlackboard(index, 'optionsStr', event.target.value)} />
+                                        </td><td /></tr>}</React.Fragment>)}</tbody>
+                                    </table>
                                 </div>
-                            </div>
-                        )}
+                            </section>
+                        </>}
                     </div>
                 </div>
             );

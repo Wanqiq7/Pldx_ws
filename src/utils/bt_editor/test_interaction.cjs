@@ -16,7 +16,7 @@ const pause=()=>new Promise(r=>setTimeout(r,150));
  file.xml='<root main_tree_to_execute="Main"><include path="other.xml"/><BehaviorTree ID="Main"><Sequence name="MainSequence"><SubTree ID="Child"/></Sequence></BehaviorTree><BehaviorTree ID="Child"><AlwaysSuccess name="ChildAction"/></BehaviorTree></root>';
  Object.defineProperty(input,'files',{value:[file]});
  input[Object.keys(input).find(k=>k.startsWith('__reactProps'))].onChange({target:input}); await pause(); await pause();
- const paths=()=>document.querySelectorAll('svg path[stroke="#94a3b8"]');
+ const paths=()=>document.querySelectorAll('.canvas-edge');
  assert.equal(paths().length,1);
  paths()[0].dispatchEvent(new window.MouseEvent('mousedown',{bubbles:true,button:0,clientX:10,clientY:10}));
  paths()[0].dispatchEvent(new window.MouseEvent('mousemove',{bubbles:true,clientX:100,clientY:40}));
