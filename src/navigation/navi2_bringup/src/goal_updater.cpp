@@ -18,12 +18,35 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <behaviortree_cpp/bt_factory.h>
 #include <nav2_behavior_tree/bt_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 namespace navi2 {
+
+class FirstWaypoint : public BT::SyncActionNode
+{
+public:
+  using BT::SyncActionNode::SyncActionNode;
+
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<std::vector<geometry_msgs::msg::PoseStamped>>("goals"),
+      BT::OutputPort<geometry_msgs::msg::PoseStamped>("goal")};
+  }
+
+  BT::NodeStatus tick() override
+  {
+    const auto goals = getInput<std::vector<geometry_msgs::msg::PoseStamped>>("goals");
+    if (!goals || goals->empty()) {
+      return BT::NodeStatus::FAILURE;
+    }
+    setOutput("goal", goals->front());
+    return BT::NodeStatus::SUCCESS;
+  }
+};
 
 // Keep accepted topic updates across ticks; discard a superseded update once.
 class GoalUpdater : public BT::DecoratorNode
@@ -99,4 +122,5 @@ private:
 BT_REGISTER_NODES(factory)
 {
   factory.registerNodeType<navi2::GoalUpdater>("MincoGoalUpdater");
+  factory.registerNodeType<navi2::FirstWaypoint>("MincoFirstWaypoint");
 }

@@ -20,6 +20,9 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   const double body_to_base_x = declare_parameter<double>("body_to_base_x", 0.0);
   const double body_to_base_y = declare_parameter<double>("body_to_base_y", 0.20);
   const double body_to_base_z = declare_parameter<double>("body_to_base_z", 0.0);
+  const double bodyToBaseRoll = declare_parameter<double>("body_to_base_roll", 0.0);
+  const double bodyToBasePitch = declare_parameter<double>("body_to_base_pitch", 0.0);
+  const double bodyToBaseYaw = declare_parameter<double>("body_to_base_yaw", 0.0);
   gimbal_frame_ = declare_parameter<std::string>("gimbal_frame", "vision_gimbal");
   base_to_gimbal_z_ = declare_parameter<double>("base_to_gimbal_z", 0.5);
   const int period_ms = declare_parameter<int>("publish_period_ms", 10);
@@ -35,7 +38,9 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   body_to_base.transform.translation.x = body_to_base_x;
   body_to_base.transform.translation.y = body_to_base_y;
   body_to_base.transform.translation.z = body_to_base_z;
-  body_to_base.transform.rotation.w = 1.0;
+  tf2::Quaternion bodyToBaseRotation;
+  bodyToBaseRotation.setRPY(bodyToBaseRoll, bodyToBasePitch, bodyToBaseYaw);
+  body_to_base.transform.rotation = tf2::toMsg(bodyToBaseRotation);
   static_tf_broadcaster_->sendTransform(body_to_base);
 
   offline_sub_ = create_subscription<ros_interfaces::msg::SentryInfoOffline>("/sentry/offline_info",
@@ -66,16 +71,16 @@ void FakeVelTransform::onOfflineInfo(const ros_interfaces::msg::SentryInfoOfflin
 
 void FakeVelTransform::publishTransforms()
 {
-  geometry_msgs::msg::TransformStamped body_in_odom;
+  geometry_msgs::msg::TransformStamped baseInOdom;
   try {
-    body_in_odom = tf_buffer_->lookupTransform(odom_frame_, body_frame_, tf2::TimePointZero);
+    baseInOdom = tf_buffer_->lookupTransform(odom_frame_, robot_base_frame_, tf2::TimePointZero);
   } catch (const tf2::TransformException &) {
     return;
   }
 
-  const double yaw_base = tf2::getYaw(body_in_odom.transform.rotation);
+  const double yaw_base = tf2::getYaw(baseInOdom.transform.rotation);
   geometry_msgs::msg::TransformStamped fake;
-  fake.header.stamp = body_in_odom.header.stamp;
+  fake.header.stamp = baseInOdom.header.stamp;
   fake.header.frame_id = robot_base_frame_;
   fake.child_frame_id = fake_robot_base_frame_;
   fake.transform.translation.x = 0.0;

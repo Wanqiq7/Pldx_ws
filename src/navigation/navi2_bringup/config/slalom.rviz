@@ -1,0 +1,91 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: waypoint_editor/WaypointEditorPanel
+    Name: Waypoint Editor
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: Slalom map
+      Enabled: true
+      Alpha: 0.8
+      Topic:
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        Value: /map
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Point-LIO live cloud
+      Enabled: true
+      Alpha: 0.75
+      Color: 0; 128; 145
+      Color Transformer: FlatColor
+      Decay Time: 0
+      Position Transformer: XYZ
+      Size (Pixels): 2
+      Style: Points
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Best Effort
+        Value: /cloud_registered_full
+      Use Fixed Frame: true
+    - Class: rviz_default_plugins/Path
+      Name: MINCO trajectory
+      Enabled: true
+      Color: 22; 134; 217
+      Line Style: Billboards
+      Line Width: 0.07
+      Offset: {X: 0, Y: 0, Z: 0.04}
+      Topic:
+        Value: /opt_path_vis
+    - Class: rviz_default_plugins/InteractiveMarkers
+      Name: Editable waypoints
+      Enabled: true
+      Update Topic: /interactive_marker_server/update
+      Interactive Markers Namespace: /interactive_marker_server
+      Show Visual Aids: false
+    - Class: rviz_default_plugins/Marker
+      Name: Waypoint order
+      Enabled: true
+      Topic:
+        Value: /waypoint_line
+    - Class: rviz_default_plugins/Odometry
+      Name: Point-LIO odometry
+      Enabled: true
+      Keep: 400
+      Position Tolerance: 0.12
+      Angle Tolerance: 0.4
+      Shape:
+        Color: 239; 111; 42
+        Alpha: 1
+        Shaft Length: 0.18
+        Shaft Radius: 0.025
+        Head Length: 0.07
+        Head Radius: 0.05
+        Value: Arrow
+      Covariance:
+        Value: false
+      Topic:
+        Value: /aft_mapped_to_init
+  Enabled: true
+  Global Options:
+    Background Color: 36; 39; 43
+    Fixed Frame: map
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: waypoint_editor/WaypointEditorTool
+      Waypoint File: package://navi2/maps/slalom/waypoints.csv
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Course view
+      Angle: 0
+      Scale: 66
+      Target Frame: map
+      X: 5.5
+      Y: 4.0
+Window Geometry:
+  Width: 1200
+  Height: 820

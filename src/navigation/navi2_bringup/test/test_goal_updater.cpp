@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <vector>
 
 #include <behaviortree_cpp/bt_factory.h>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -29,6 +30,30 @@ void countWarnings(const rcutils_log_location_t *,
   if (severity == RCUTILS_LOG_SEVERITY_WARN) {
     ++warnings;
   }
+}
+
+TEST(FirstWaypoint, EmitsOnlyTheLeadingRemainingGoal)
+{
+  auto board = BT::Blackboard::create();
+  BT::BehaviorTreeFactory factory;
+  factory.registerFromPlugin("libminco_goal_updater_bt_node.so");
+  auto tree = factory.createTreeFromText(
+    R"(<root BTCPP_format="4"><BehaviorTree ID="Test">
+    <MincoFirstWaypoint goals="{goals}" goal="{active_goal}"/>
+    </BehaviorTree></root>)",
+    board);
+  geometry_msgs::msg::PoseStamped first;
+  first.pose.position.x = 9.25;
+  geometry_msgs::msg::PoseStamped finish;
+  finish.pose.position.x = 8.0;
+  board->set("goals", std::vector{first, finish});
+  ASSERT_EQ(tree.tickOnce(), BT::NodeStatus::SUCCESS);
+  EXPECT_DOUBLE_EQ(board->get<geometry_msgs::msg::PoseStamped>("active_goal").pose.position.x, 9.25);
+  board->set("goals", std::vector{finish});
+  ASSERT_EQ(tree.tickOnce(), BT::NodeStatus::SUCCESS);
+  EXPECT_DOUBLE_EQ(board->get<geometry_msgs::msg::PoseStamped>("active_goal").pose.position.x, 8.0);
+  board->set("goals", std::vector<geometry_msgs::msg::PoseStamped>{});
+  EXPECT_EQ(tree.tickOnce(), BT::NodeStatus::FAILURE);
 }
 
 TEST(GoalUpdater, ResetsBetweenActionsAndAcceptsUpdatesFromAnotherClock)

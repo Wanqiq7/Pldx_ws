@@ -96,28 +96,19 @@ set(POINT_LIO_MAPPING_SOURCES
   src/runtime_statistics.cpp
 )
 
-add_library(point_lio_component SHARED
-  ${POINT_LIO_MAPPING_SOURCES}
+set(POINT_LIO_ROS_DEPENDENCIES
+  rclcpp rclcpp_components rclpy std_srvs geometry_msgs nav_msgs ros_interfaces
+  sensor_msgs visualization_msgs pcl_ros pcl_conversions tf2_ros livox_ros_driver2
 )
 
-ament_target_dependencies(point_lio_component
-  rclcpp
-  rclcpp_components
-  rclpy
-  std_srvs
-  geometry_msgs
-  nav_msgs
-  ros_interfaces
-  sensor_msgs
-  visualization_msgs
-  pcl_ros
-  pcl_conversions
-  tf2_ros
-  livox_ros_driver2
-)
+function(configure_point_lio_target target)
+  ament_target_dependencies(${target} ${POINT_LIO_ROS_DEPENDENCIES})
+  target_link_libraries(${target} ${PCL_LIBRARIES} Python3::Python)
+  target_include_directories(${target} PRIVATE ${Python3_INCLUDE_DIRS})
+endfunction()
 
-target_link_libraries(point_lio_component ${PCL_LIBRARIES} Python3::Python)
-target_include_directories(point_lio_component PRIVATE ${Python3_INCLUDE_DIRS})
+add_library(point_lio_component SHARED ${POINT_LIO_MAPPING_SOURCES})
+configure_point_lio_target(point_lio_component)
 rclcpp_components_register_nodes(point_lio_component "point_lio::LaserMappingNode")
 
 # Declare a ROS2 executable
@@ -126,24 +117,7 @@ add_executable(pointlio_mapping
 )
 target_compile_definitions(pointlio_mapping PRIVATE POINT_LIO_BUILD_MAIN)
 
-ament_target_dependencies(pointlio_mapping
-  rclcpp
-  rclcpp_components
-  rclpy
-  std_srvs
-  geometry_msgs
-  nav_msgs
-  ros_interfaces
-  sensor_msgs
-  visualization_msgs
-  pcl_ros
-  pcl_conversions
-  tf2_ros
-  livox_ros_driver2
-)
-
-target_link_libraries(pointlio_mapping ${PCL_LIBRARIES} Python3::Python)
-target_include_directories(pointlio_mapping PRIVATE ${Python3_INCLUDE_DIRS})
+configure_point_lio_target(pointlio_mapping)
 
 # Install the executable
 install(TARGETS
@@ -180,11 +154,7 @@ ament_export_dependencies(
 if(BUILD_TESTING)
   add_executable(chassis_output_probe ${POINT_LIO_MAPPING_SOURCES})
   target_compile_definitions(chassis_output_probe PRIVATE POINT_LIO_BUILD_CHASSIS_PROBE)
-  ament_target_dependencies(chassis_output_probe
-    rclcpp rclcpp_components rclpy std_srvs geometry_msgs nav_msgs ros_interfaces
-    sensor_msgs visualization_msgs pcl_ros pcl_conversions tf2_ros livox_ros_driver2)
-  target_link_libraries(chassis_output_probe ${PCL_LIBRARIES} Python3::Python)
-  target_include_directories(chassis_output_probe PRIVATE ${Python3_INCLUDE_DIRS})
+  configure_point_lio_target(chassis_output_probe)
   install(TARGETS chassis_output_probe DESTINATION lib/${PROJECT_NAME})
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   foreach(test_name test_kinematics test_alignment)

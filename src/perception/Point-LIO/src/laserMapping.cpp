@@ -292,6 +292,20 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
         }
       },
       group);
+#ifdef POINT_LIO_BUILD_CHASSIS_PROBE
+    resetService = node.create_service<std_srvs::srv::Trigger>(
+      "/chassis/test/reset",
+      [weak](std_srvs::srv::Trigger::Request::ConstSharedPtr,
+        std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (auto self = weak.lock()) {
+          self->reset();
+          self->synchronizeGeneration();
+          response->success = true;
+        }
+      },
+      rmw_qos_profile_services_default,
+      group);
+#endif
   }
 
   void stop()
@@ -307,7 +321,7 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
     std::lock_guard<std::mutex> lock(queueMutex);
     pending.clear();
     lastLioStamp.reset();
-    generation.fetch_add(1);
+    ++generation;
   }
 
   void enqueue(const nav_msgs::msg::Odometry & message)
@@ -319,7 +333,7 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
     std::lock_guard<std::mutex> lock(queueMutex);
     if (lastLioStamp && stamp < *lastLioStamp - 1000000000LL) {
       pending.clear();
-      generation.fetch_add(1);
+      ++generation;
     }
     lastLioStamp = stamp;
     if (pending.size() == maxPending) {
@@ -330,11 +344,18 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
 
   void synchronizeGeneration()
   {
-    const auto current = generation.load();
-    if (current != outputGeneration) {
+    std::lock_guard<std::mutex> lock(queueMutex);
+    synchronizeGenerationLocked();
+  }
+
+  void synchronizeGenerationLocked()
+  {
+    // Only the output callback group applies this boundary. An in-flight
+    // publication completes first; no old history survives into the new epoch.
+    if (generation != outputGeneration) {
       joints.clear();
       previous.reset();
-      outputGeneration = current;
+      outputGeneration = generation;
     }
   }
 
@@ -352,18 +373,13 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
   void drain()
   {
     for (size_t count = 0; count < maxBatch && !stopped.load(); ++count) {
-      synchronizeGeneration();
       nav_msgs::msg::Odometry message;
       std::optional<JointSample> joint;
-      uint64_t sampleGeneration;
       {
         std::lock_guard<std::mutex> lock(queueMutex);
+        synchronizeGenerationLocked();
         if (pending.empty()) {
           return;
-        }
-        sampleGeneration = generation.load();
-        if (sampleGeneration != outputGeneration) {
-          continue;
         }
         const auto stamp = stampOf(pending.front().header.stamp);
         joint = joints.at(stamp);
@@ -378,13 +394,11 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
         message = std::move(pending.front());
         pending.pop_front();
       }
-      if (sampleGeneration == generation.load()) {
-        publish(message, *joint, sampleGeneration);
-      }
+      publish(message, *joint);
     }
   }
 
-  void publish(const nav_msgs::msg::Odometry & message, JointSample joint, uint64_t sampleGeneration)
+  void publish(const nav_msgs::msg::Odometry & message, JointSample joint)
   {
     if (message.header.frame_id != world || message.child_frame_id != body) {
       RCLCPP_ERROR_THROTTLE(logger, *clock, 5000, "LIO Odometry frames do not match chassis geometry");
@@ -405,7 +419,7 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
     imu.rotation.normalize();
     const auto state = recoverChassisState(geometry, imu, joint.angle, joint.velocity);
     if (!state.position.allFinite() || !state.linear.allFinite() || !state.angular.allFinite() ||
-        sampleGeneration != generation.load() || stopped.load()) {
+        stopped.load()) {
       return;
     }
     nav_msgs::msg::Odometry output;
@@ -450,6 +464,9 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
   rclcpp::CallbackGroup::SharedPtr group;
   rclcpp::TimerBase::SharedPtr timer;
   rclcpp::Subscription<ros_interfaces::msg::YawJointState>::SharedPtr subscription;
+#ifdef POINT_LIO_BUILD_CHASSIS_PROBE
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr resetService;
+#endif
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odomPublisher;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr differencePublisher;
   std::shared_ptr<tf2_ros::TransformBroadcaster> broadcaster;
@@ -457,7 +474,8 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
   std::mutex queueMutex;
   std::deque<nav_msgs::msg::Odometry> pending;
   std::optional<int64_t> lastLioStamp;
-  std::atomic<uint64_t> generation{0};
+  // Retained outside the bounded pending queue, so eviction cannot lose a reset.
+  uint64_t generation{0};  // Protected by queueMutex; applied by the output group.
   uint64_t outputGeneration{0};
   JointBuffer joints;
   std::optional<std::pair<int64_t, RigidBodyState>> previous;
@@ -979,7 +997,7 @@ template <typename T> void set_posestamp(T & out)
 // 发布里程计话题
 void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr & pubOdomAftMapped,
   std::shared_ptr<tf2_ros::TransformBroadcaster> & tf_br,
-  point_lio::ChassisOutput & chassis_output)
+  point_lio::ChassisOutput & chassisOutput)
 {
   static point_lio::SensorTimeRateLimiter odom_rate_limiter;
   const double odom_sensor_time = publish_odometry_without_downsample ? time_current : lidar_end_time;
@@ -1087,12 +1105,12 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
   }
 
   pubOdomAftMapped->publish(odomAftMapped);
-  chassis_output.enqueue(odomAftMapped);
+  chassisOutput.enqueue(odomAftMapped);
   const double publish_time =
     std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
   point_lio::RuntimeStatistics::instance().recordOdomPublish(odom_sensor_time, publish_time);
 
-  if (tf_send_en && !chassis_output.ownsTf()) {
+  if (tf_send_en && !chassisOutput.ownsTf()) {
     geometry_msgs::msg::TransformStamped transform;
     transform.header.frame_id = "camera_init";
     transform.child_frame_id = "body";
@@ -1137,7 +1155,7 @@ public:
   ~LaserMappingNode() override
   {
     stopWorker();
-    chassis_output_.reset();
+    chassisOutput_.reset();
     if (!pcl_wait_save->empty() && pcd_save_en) {
       string file_name = string("scans.pcd");
       string all_points_dir(string(string(ROOT_DIR) + "PCD/") + file_name);
@@ -1253,7 +1271,7 @@ private:
     pub_odom_aft_mapped_ = create_publisher<nav_msgs::msg::Odometry>("aft_mapped_to_init", 20);
     pub_path_ = create_publisher<nav_msgs::msg::Path>("path", 20);
     tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
-    chassis_output_ = std::make_unique<ChassisOutput>(*this, tf_broadcaster_);
+    chassisOutput_ = std::make_unique<ChassisOutput>(*this, tf_broadcaster_);
   }
 
   void startWorker()
@@ -1287,7 +1305,7 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_odom_aft_mapped_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_path_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
-  std::unique_ptr<ChassisOutput> chassis_output_;
+  std::unique_ptr<ChassisOutput> chassisOutput_;
 
   double last_proc_time_{-1.0};
   int startup_frame_cnt_{0};
@@ -1351,7 +1369,7 @@ void LaserMappingNode::processingLoop()
       last_proc_time_ = Measures.lidar_beg_time;
       if (flg_reset) {
         RCLCPP_WARN(LOGGER, "reset when rosbag play back");
-        chassis_output_->reset();
+        chassisOutput_->reset();
         p_imu->Reset();
         feats_undistort.reset(new PointCloudXYZI());
         if (use_imu_as_input) {
@@ -1657,7 +1675,7 @@ void LaserMappingNode::processingLoop()
             if (publish_odometry_without_downsample) {
               /******* Publish odometry *******/
 
-              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassis_output_);
+              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_);
               if (RuntimeStatistics::instance().enabled()) {
                 RuntimeStatistics::instance().recordMat(makeStateLogRecord());
               }
@@ -1840,7 +1858,7 @@ void LaserMappingNode::processingLoop()
             if (publish_odometry_without_downsample) {
               /******* Publish odometry *******/
 
-              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassis_output_);
+              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_);
               if (RuntimeStatistics::instance().enabled()) {
                 RuntimeStatistics::instance().recordMat(makeStateLogRecord());
               }
@@ -1924,7 +1942,7 @@ void LaserMappingNode::processingLoop()
       }
       /******* Publish odometry downsample *******/
       if (!publish_odometry_without_downsample) {
-        publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassis_output_);
+        publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_);
       }
 
       /*** add the feature points to map ***/

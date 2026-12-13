@@ -1,0 +1,14 @@
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <PipelineSequence name="FollowOrderedWaypoints">
+      <RateController hz="10.0">
+        <ReactiveSequence>
+          <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.50"/>
+          <MincoFirstWaypoint goals="{goals}" goal="{active_goal}"/>
+          <ComputePathToPose goal="{active_goal}" path="{path}" planner_id="MincoPlanner"/>
+        </ReactiveSequence>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowPath"/>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

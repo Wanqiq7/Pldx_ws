@@ -259,8 +259,8 @@ Build using the repository wrapper. Tests reuse the migrated files:
 
 ```bash
 BUILD_PROFILE=ci COLCON_PACKAGES=point_lio ./build.bash
-source install-link/setup.bash
-colcon test --build-base build-link --packages-select point_lio --event-handlers console_cohesion+
+source install/setup.bash
+colcon test --build-base build --packages-select point_lio --event-handlers console_cohesion+
 python3 src/perception/Point-LIO/test/test_ros_replay.py
 ```
 
