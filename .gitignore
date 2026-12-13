@@ -39,6 +39,7 @@ Thumbs.db
 
 # Runtime logs, bags, and generated tables
 *.csv
+!/src/navigation/navi2_bringup/maps/slalom/waypoints.csv
 *.db
 *.sqlite
 *.bag
@@ -101,3 +102,9 @@ INSTALL.txt
 [Gg][Ee][Mm][Ii][Nn][Ii].[Mm][Dd]
 ai_refactor_records/
 
+
+# Keep the repository build/install contract under version control.
+!/AGENTS.md
+
+# Local diagnostic captures and generated document artifacts
+/.scratch/

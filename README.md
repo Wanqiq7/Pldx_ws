@@ -171,17 +171,29 @@ git submodule update --init --recursive
 export ROS_DISTRO="${ROS_DISTRO:-jazzy}"
 source "/opt/ros/${ROS_DISTRO}/setup.bash"
 ./build.bash
-source install-link/setup.bash
+source install/setup.bash
 ```
 
-`build.bash` 输出到 `build-link/` 与 `install-link/`（不是 `build/`、`install/`），并行数取 CPU 核数与 `MEM_LIMIT_GB / MEM_PER_WORKER_GB`（默认 14 / 1）中的较小值。`full` 模式默认先串行构建高内存的 `ros2_libxr`（并包含其依赖），再并行构建其余包：
+`build.bash` 统一输出到仓库根目录的 `build/` 与 `install/`。构建、测试和运行只使用这套产物；禁止保留额外的 `build-*`、`install-*` 等目录。测试结束后必须删除临时构建和安装目录，并保留配套的 `build/` 与 `install/`（symlink-install 会引用 build 中的文件）。默认从物理内存中预留 6 GiB，并按每个包 4 GiB 估算内存，最多同时构建 2 个包；每个包内部默认只用 1 个编译 job，避免包并行和 CMake 并行相乘后耗尽内存。当前 16 GiB / 28 线程开发机因此最多运行 2 个编译 job。`full` 模式默认先串行构建高内存的 `ros2_libxr`（并包含其依赖），再构建其余包：
 
 ```bash
-MEM_LIMIT_GB=24 MEM_PER_WORKER_GB=2 ./build.bash   # 调整内存预算
+MEM_RESERVE_GB=6 MEM_PER_WORKER_GB=4 ./build.bash # 调整默认预算和每包估算
+MAX_PARALLEL_WORKERS=1 ./build.bash               # 进一步降低包并行
+BUILD_JOBS_PER_PACKAGE=2 ./build.bash             # 提高每包编译并行（会增加内存占用）
 COLCON_PACKAGES="minco_planner" ./build.bash      # 只构建指定包及其依赖
 BUILD_PROFILE=fast ./build.bash                   # 只构建 src/ 下有改动（含暂存、未跟踪）的包及其依赖
 COLCON_SERIAL_PACKAGES="<pkg> ..." ./build.bash   # 覆盖 full 模式的串行包列表
 ```
+
+构建完成后，在同一套产物上运行测试：
+
+```bash
+source install/setup.bash
+colcon test --build-base build --executor sequential --event-handlers console_cohesion+
+colcon test-result --test-result-base build --verbose
+```
+
+需要全量重建时运行 `./clean.bash all`，确认后再执行 `./build.bash`。清理脚本也会删除旧命名的构建、安装目录。
 
 当前工程不再依赖外部视觉工程的 ROS 接口、USB CDC 共享链路或启动顺序；行为树与 ROS 通信只依赖当前工作区内的消息定义和本地节点。
 
@@ -196,7 +208,7 @@ COLCON_SERIAL_PACKAGES="<pkg> ..." ./build.bash   # 覆盖 full 模式的串行�
 cd /path/to/navi_minco_bit_jazzy
 export ROS_DISTRO="${ROS_DISTRO:-jazzy}"
 source "/opt/ros/${ROS_DISTRO}/setup.bash"
-source install-link/setup.bash
+source install/setup.bash
 ```
 
 
@@ -261,7 +273,8 @@ ros2 launch navi2 navigation2.launch.py map:=/absolute/path/to/map.yaml
 仿真包 `sentry_simulation`（Gazebo Harmonic）位于 git submodule `src/nav-simulation`，首次使用前执行 `git submodule update --init --recursive`。
 
 ```bash
-./start_sim.sh                                              # 默认 world:=rmuc_2026
+./start_sim.sh                                              # 默认 RMUC 2026：可折叠模型 + 己方左洞
+./start_sim.sh world:=rmul_2027_3v3                         # 红、蓝方低洞
 ./start_nav.sh --sim robot_model:=real world:=rmuc_2026       # real 折叠模型 + 导航 + RViz
 ./start_sim.sh world:=rmuc_2024 headless:=true rviz:=false  # 无 GUI
 # 或直接启动（launch 自身默认 world:=rmuc_2026）：
@@ -623,7 +636,7 @@ navi_minco_bit_jazzy/
 │   └── utils/                          # PCD / PGM / ESDF / 高程等工具
 ├── scripts/                            # PTP、诊断、存图辅助脚本
 ├── docs/                               # 设计与迁移记录
-├── build.bash                          # 受内存预算约束的构建，输出 build-link/、install-link/
+├── build.bash                          # 受内存预算约束的构建，输出 build/、install/
 ├── start.bash                          # 实车完整启动入口
 ├── start_nav.sh                        # 实车导航，不启动 bt_manager
 ├── start_sim.sh                        # 仿真 + 导航 + RViz

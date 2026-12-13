@@ -3,6 +3,9 @@
 > Historical design: the active controller has been restored to the qpOASES
 > velocity-input MPC. This document describes the former force-control path
 > and its corresponding firmware, not the current ROS navigation output.
+> The commands below are historical records, not current build instructions.
+> Current repository policy requires only root `build/` and `install/`; use
+> `./build.bash` and `install/setup.bash` as described in the root README.
 
 The actuation path is MINCO `/opt_path` -> force-input MPC -> `/chassis_cmd_mpc`
 -> ros2_libxr world-to-chassis rotation -> USB `nav_data` -> HostDataLink

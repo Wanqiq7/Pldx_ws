@@ -7,7 +7,7 @@ ROS_SETUP="${ROS_SETUP:-/opt/ros/${ROS_DISTRO}/setup.bash}"
 [[ -f "${ROS_SETUP}" ]] || { echo "ROS setup not found: ${ROS_SETUP}" >&2; exit 1; }
 source "${ROS_SETUP}"
 
-NAV_INSTALL_DIR="${NAV_INSTALL_DIR:-${WORKSPACE_DIR}/install-link}"
+NAV_INSTALL_DIR="${NAV_INSTALL_DIR:-${WORKSPACE_DIR}/install}"
 if [[ ! -f "${NAV_INSTALL_DIR}/setup.bash" ]]; then
   echo "Navigation workspace is not built: ${NAV_INSTALL_DIR}/setup.bash" >&2
   echo "Run ./build.bash first." >&2

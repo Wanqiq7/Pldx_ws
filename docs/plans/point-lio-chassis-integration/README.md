@@ -302,13 +302,13 @@ source /opt/ros/jazzy/setup.bash
 BUILD_PROFILE=ci \
 COLCON_PACKAGES='point_lio minco_controller minco_planner ros2_libxr navi2 sentry_simulation' \
 BUILD_JOBS_PER_PACKAGE=1 MAX_PARALLEL_WORKERS=1 ./build.bash
-source install-link/setup.bash
-colcon test --build-base build-link --executor sequential \
+source install/setup.bash
+colcon test --build-base build --executor sequential \
     --packages-select point_lio ros_interfaces minco_controller minco_planner ros2_libxr sentry_simulation \
     --event-handlers console_cohesion+
 python3 src/perception/Point-LIO/test/test_ros_replay.py
-colcon test --build-base build-link --executor sequential --event-handlers console_cohesion+
-colcon test-result --test-result-base build-link --verbose
+colcon test --build-base build --executor sequential --event-handlers console_cohesion+
+colcon test-result --test-result-base build --verbose
 ```
 
 新增 C++ 按仓库 `.clang-format` 格式化。迁移报告列出实际命令、失败与修复、

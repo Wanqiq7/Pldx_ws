@@ -7,7 +7,16 @@ ROS_SETUP="${ROS_SETUP:-/opt/ros/${ROS_DISTRO}/setup.bash}"
 source "${ROS_SETUP}"
 
 workspace_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-colcon_path_args=(--build-base "${workspace_dir}/build-link" --install-base "${workspace_dir}/install-link")
+# One persistent output pair for builds, tests and runtime. Reject stale variants
+# before colcon can accidentally reuse an incompatible overlay.
+for output_dir in "${workspace_dir}"/build[-_0-9]* "${workspace_dir}"/install[-_0-9]*; do
+    if [[ -d "$output_dir" || -L "$output_dir" ]]; then
+        echo "Extra build/install output found: $output_dir" >&2
+        echo "Remove extra outputs with ./clean.bash all; use only build/ and install/." >&2
+        exit 1
+    fi
+done
+colcon_path_args=(--build-base "${workspace_dir}/build" --install-base "${workspace_dir}/install")
 case "${workspace_dir}" in
   *[![:ascii:]]*)
     ascii_workspace_link="/tmp/navi_minco_bit_jazzy_workspace"
@@ -17,8 +26,8 @@ case "${workspace_dir}" in
       --base-paths "${ascii_workspace_link}"
       # Keep build outputs persistent: --symlink-install makes install hooks
       # point into this directory, so a /tmp build tree breaks after cleanup.
-      --build-base "${workspace_dir}/build-link"
-      --install-base "${workspace_dir}/install-link"
+      --build-base "${workspace_dir}/build"
+      --install-base "${workspace_dir}/install"
     )
     ;;
   *)
@@ -30,13 +39,22 @@ set -u
 BUILD_PROFILE="${BUILD_PROFILE:-full}"
 case "$BUILD_PROFILE" in fast|ci|full) ;; *) echo "BUILD_PROFILE must be fast, ci, or full" >&2; exit 2 ;; esac
 
-# Hard memory budget for build process (GB).
-MEM_LIMIT_GB=${MEM_LIMIT_GB:-14}
-# Estimated memory usage per concurrently building package (GB).
-MEM_PER_WORKER_GB=${MEM_PER_WORKER_GB:-1}
+# Keep memory available for the desktop and other running ROS tools.
+total_mem_kb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+total_mem_gb=$(( total_mem_kb / 1024 / 1024 ))
+MEM_RESERVE_GB=${MEM_RESERVE_GB:-6}
+default_mem_limit_gb=$(( total_mem_gb - MEM_RESERVE_GB ))
+if (( default_mem_limit_gb < 1 )); then
+	default_mem_limit_gb=1
+fi
+MEM_LIMIT_GB=${MEM_LIMIT_GB:-$default_mem_limit_gb}
+# Package builds can have high peak memory usage, especially during linking.
+MEM_PER_WORKER_GB=${MEM_PER_WORKER_GB:-4}
+MAX_PARALLEL_WORKERS=${MAX_PARALLEL_WORKERS:-2}
+BUILD_JOBS_PER_PACKAGE=${BUILD_JOBS_PER_PACKAGE:-1}
 
-if (( MEM_PER_WORKER_GB <= 0 )); then
-	echo "MEM_PER_WORKER_GB must be > 0"
+if (( MEM_LIMIT_GB <= 0 || MEM_PER_WORKER_GB <= 0 || MAX_PARALLEL_WORKERS <= 0 || BUILD_JOBS_PER_PACKAGE <= 0 )); then
+	echo "MEM_LIMIT_GB, MEM_PER_WORKER_GB, MAX_PARALLEL_WORKERS, and BUILD_JOBS_PER_PACKAGE must be > 0" >&2
 	exit 1
 fi
 
@@ -50,30 +68,36 @@ parallel_workers=$cpu_workers
 if (( parallel_workers > max_workers_by_mem )); then
 	parallel_workers=$max_workers_by_mem
 fi
+if (( parallel_workers > MAX_PARALLEL_WORKERS )); then
+	parallel_workers=$MAX_PARALLEL_WORKERS
+fi
 
-mem_limit_mb=$(( MEM_LIMIT_GB * 1024 ))
+min_available_mb=$(( MEM_RESERVE_GB * 1024 / 2 ))
+echo "[build] MEM_TOTAL_GB=${total_mem_gb}, MEM_RESERVE_GB=${MEM_RESERVE_GB}, MEM_LIMIT_GB=${MEM_LIMIT_GB}, MEM_PER_WORKER_GB=${MEM_PER_WORKER_GB}"
+echo "[build] CPU_WORKERS=${cpu_workers}, MAX_PARALLEL_WORKERS=${MAX_PARALLEL_WORKERS}, PARALLEL_WORKERS=${parallel_workers}, BUILD_JOBS_PER_PACKAGE=${BUILD_JOBS_PER_PACKAGE}"
 
-echo "[build] MEM_LIMIT_GB=${MEM_LIMIT_GB}, MEM_PER_WORKER_GB=${MEM_PER_WORKER_GB}, CPU_WORKERS=${cpu_workers}, PARALLEL_WORKERS=${parallel_workers}"
+# colcon limits concurrent packages, while CMake's build tool controls jobs
+# inside each package. Bound both so their product stays predictable.
+export MAKEFLAGS="-j${BUILD_JOBS_PER_PACKAGE}"
+export CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS_PER_PACKAGE"
 
 monitor_memory() {
-	local limit_mb="$1"
+	local minimum_available_mb="$1"
 	while true; do
-		local mem_total_kb mem_available_kb mem_used_mb mem_available_mb
-		mem_total_kb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+		local mem_available_kb mem_available_mb
 		mem_available_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
-		mem_used_mb=$(( (mem_total_kb - mem_available_kb) / 1024 ))
 		mem_available_mb=$(( mem_available_kb / 1024 ))
 
-		if (( mem_used_mb > limit_mb )); then
-			echo "[mem] WARNING used=${mem_used_mb}MB > limit=${limit_mb}MB, available=${mem_available_mb}MB"
+		if (( mem_available_mb < minimum_available_mb )); then
+			echo "[mem] WARNING available=${mem_available_mb}MB < reserve=${minimum_available_mb}MB"
 		else
-			echo "[mem] used=${mem_used_mb}MB, limit=${limit_mb}MB, available=${mem_available_mb}MB"
+			echo "[mem] available=${mem_available_mb}MB, reserve=${minimum_available_mb}MB"
 		fi
-		sleep 2
+		sleep 10
 	done
 }
 
-monitor_memory "$mem_limit_mb" &
+monitor_memory "$min_available_mb" &
 monitor_pid=$!
 
 cleanup() {
