@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>先看全貌:七站数据链 · 导航入门</title>
+  <link rel="stylesheet" href="../assets/teaching.css">
+  <script src="../assets/feedback.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div class="meta">第四课 · 约 8 分钟</div>
+    <h1>先看全貌:数据怎样从雷达走到底盘</h1>
+    <p>学完后,你能说出系统的七个环节,每一站的输出叫什么,以及这些输出交给了谁。</p>
+    <nav aria-label="课程导航"><a href="0003-navigation-priority.html">第三课(决策层)</a> · <a href="../reference/system-map.html">系统地图速查</a></nav>
+  </header>
+
+  <section>
+    <h2>一个比喻:无人驾驶出租车</h2>
+    <p>把哨兵当成一辆自己开的出租车。它要先看路(感知),知道自己在哪(定位),把路况记在地图上(建图),想好怎么走(规划),打方向盘(控制),最后由发动机执行(底盘)。有一个调度员(决策)决定去哪个地点。本仓库的每个 <code>src/</code> 子目录,对应其中一环。</p>
+  </section>
+
+  <section>
+    <h2>七站数据链</h2>
+    <p class="flow"><span>1 感知</span>→<span>2 定位</span>→<span>3 地图</span>→<span>4 规划</span>→<span>5 控制</span>→<span>6 底盘桥</span></p>
+    <p class="flow"><span>7 决策(行为树)</span>→ 给第 4 站(经 Nav2)一个目标点</p>
+    <p>README 的项目简介用同一条链描述整个系统:双 MID-360 雷达 → Point-LIO → GICP 重定位 → ROGMap → 全局搜索 / MINCO → 速度 MPC → 底盘,行为树与裁判系统在旁边给出目标。<a href="../README.md">本仓库 README</a></p>
+    <table>
+      <thead><tr><th scope="col">站</th><th scope="col">它做什么</th><th scope="col">代码在哪</th><th scope="col">关键输出</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">1 感知</th><td>读两个雷达,合并成一份点云</td><td><code>src/perception/livox_ros_driver2</code></td><td><code>/livox/lidar</code></td></tr>
+        <tr><th scope="row">2 定位</th><td>Point-LIO 算出车的运动,GICP 对齐到离线地图</td><td><code>src/perception/Point-LIO</code>、<code>icp_relocalization</code></td><td><code>/aft_mapped_to_init</code>,TF <code>map → camera_init</code></td></tr>
+        <tr><th scope="row">3 地图</th><td>ROGMap 记录哪里有障碍,并算出离障碍的距离</td><td><code>src/perception/rog_map</code></td><td>进程内查询(可视化话题 <code>/rog_map/*</code>)</td></tr>
+        <tr><th scope="row">4 规划</th><td>搜出路径,再优化成平滑轨迹</td><td><code>src/navigation/minco_planner</code></td><td><code>/opt_path</code></td></tr>
+        <tr><th scope="row">5 控制</th><td>跟踪轨迹,算出车该用的速度</td><td><code>src/navigation/minco_controller</code></td><td><code>/cmd_vel_mpc</code></td></tr>
+        <tr><th scope="row">6 底盘桥</th><td>把速度经 USB 转给下位机,并收回裁判信息</td><td><code>src/navigation/ros2_libxr</code></td><td><code>/sentry/*</code></td></tr>
+        <tr><th scope="row">7 决策</th><td>行为树选择行为,把目标交给 Nav2</td><td><code>src/decision/bt_manager</code></td><td><code>NavigateToPose</code> 动作,<code>/sentry/behaivor_send</code></td></tr>
+      </tbody>
+    </table>
+    <p class="sources">来源:<a href="../README.md">README 的功能模块表和话题表</a>。第 4、5 站的输出和 <code>/cmd_vel_mpc</code> 转发关系,也写在 README 的"分模块启动"一节。</p>
+    <p>第 7 站你已经走过一遍:第 1 课追的 <code>nav_goal</code>,就是经 Nav2 的 <code>NavigateToPose</code> 动作交给后面几站的。<a href="0001-decision-to-nav2.html">回看第一课</a></p>
+  </section>
+
+  <section>
+    <h2>三个新名词</h2>
+    <ul>
+      <li><strong>话题(topic)</strong>:节点之间单向广播数据的频道,上表"关键输出"里带斜杠的就是话题名。</li>
+      <li><strong>TF</strong>:记录各个坐标系之间位置关系的树。<code>map → camera_init</code> 表示"地图坐标系到雷达里程计起点坐标系"的关系。<a href="https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Tf2.html">ROS 2 TF2 介绍</a></li>
+      <li><strong>Nav2</strong>:ROS 2 的导航框架。本项目把自己的规划器(MINCO)和控制器(MPC)作为插件装进去。README 里这两个包分别标为"Nav2 全局规划插件"和"Nav2 控制器插件"。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>合上表格,试着回答</h2>
+    <fieldset class="question">
+      <legend>1. 底盘最终收到的世界系速度,是哪个话题?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="这是 MINCO 优化出的轨迹(位置、速度、加速度)。它是规划站的输出,控制站再把它变成速度。">/opt_path 轨迹</button>
+        <button type="button" aria-pressed="false" data-feedback="对。MPC 输出世界系速度 /cmd_vel_mpc,ros2_libxr 把它旋转到车体系再经 USB 转发。">/cmd_vel_mpc 速度</button>
+        <button type="button" aria-pressed="false" data-feedback="这是 Point-LIO 的位姿和速度,属于定位站,是控制的输入之一。">/aft_mapped_to_init 位姿</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>2. 车在地图里的位置总是漂移。先怀疑哪一站?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="控制站在位置已知的前提下算速度。位置不准时,先查更上游的站。">控制站的速度算法</button>
+        <button type="button" aria-pressed="false" data-feedback="决策站只选目标点。位置漂移与它无关,除非它读到的位置本身是错的。">决策站的行为树</button>
+        <button type="button" aria-pressed="false" data-feedback="对。map → camera_init 由 GICP 重定位发布,地图里的位置对不准,先查定位站。">定位站的重定位</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>3. 行为树想让车去巡逻点,它把目标交给谁?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="对。行为树通过 NavigateToPose 动作把目标交给 Nav2,Nav2 再调用规划器和控制器。">Nav2 的导航动作</button>
+        <button type="button" aria-pressed="false" data-feedback="速度由控制站的 MPC 产生。行为树只负责选目标,不直接给底盘速度。">直接发布底盘速度</button>
+        <button type="button" aria-pressed="false" data-feedback="占据地图由感知数据更新,行为树不写它。它给的是目标点。">直接修改占据地图</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <details>
+      <summary>核对答案</summary>
+      <p>第一题 <code>/cmd_vel_mpc</code>,第二题定位站,第三题 Nav2 的导航动作。试着不看表格,把七站按顺序默写一遍,再用表格核对。</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>下一步与进一步阅读</h2>
+    <p>下一课建议深入第 2 站,看 Point-LIO 与 GICP 怎样给出 <code>camera_init</code> 和 <code>map</code> 两个坐标系。先读 <a href="../README.md">README 的"项目简介"和"功能模块"</a> 这两节,是本课的主要来源。</p>
+    <p>读不懂的词、想多看一站的细节,直接问我。我是你的老师,可以回答任何不清楚的地方。</p>
+  </section>
+  <footer><a href="0003-navigation-priority.html">第三课</a> · <a href="../reference/system-map.html">系统地图速查</a> · <a href="../reference/decision-map.html">决策层目录地图</a></footer>
+</main>
+</body>
+</html>

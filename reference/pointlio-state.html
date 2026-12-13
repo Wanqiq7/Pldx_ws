@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Point-LIO 状态向量速查 · 导航入门</title>
+  <link rel="stylesheet" href="../assets/teaching.css">
+</head>
+<body>
+<main>
+  <header>
+    <div class="meta">速查 · 来自第六课</div>
+    <h1>Point-LIO 状态向量(output 模型,30 维)</h1>
+  </header>
+  <table>
+    <thead><tr><th scope="col">下标</th><th scope="col">名称</th><th scope="col">含义</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">0–2</th><td><code>pos</code></td><td>位置</td></tr>
+      <tr><th scope="row">3–5</th><td><code>rot</code></td><td>姿态(3 自由度的旋转)</td></tr>
+      <tr><th scope="row">6–8</th><td><code>offset_R_L_I</code></td><td>雷达相对 IMU 的旋转外参</td></tr>
+      <tr><th scope="row">9–11</th><td><code>offset_T_L_I</code></td><td>雷达相对 IMU 的平移外参</td></tr>
+      <tr><th scope="row">12–14</th><td><code>vel</code></td><td>速度</td></tr>
+      <tr><th scope="row">15–17</th><td><code>omg</code></td><td>角速度(output 模型才有)</td></tr>
+      <tr><th scope="row">18–20</th><td><code>acc</code></td><td>加速度(output 模型才有)</td></tr>
+      <tr><th scope="row">21–23</th><td><code>gravity</code></td><td>重力向量</td></tr>
+      <tr><th scope="row">24–26</th><td><code>bg</code></td><td>陀螺仪偏置</td></tr>
+      <tr><th scope="row">27–29</th><td><code>ba</code></td><td>加速度计偏置</td></tr>
+    </tbody>
+  </table>
+  <h2>运动方程</h2>
+  <pre><code>ṗ = v     Ṙ = R·[ω]×     v̇ = R·a + g
+δv̇ = −R[a]×·δθ − R·δb_a + δg
+P ← F P Fᵀ + Q dt²,   F ≈ I + (∂f/∂x)·dt</code></pre>
+  <p class="sources">来源:<a href="../src/perception/Point-LIO/include/common_lib.h">common_lib.h</a>、<a href="../src/perception/Point-LIO/src/Estimator.cpp">Estimator.cpp</a>、<a href="https://arxiv.org/abs/1711.02508">Solà ESKF 教程</a>。24 维 input 模型无 omg、acc 两块,其余下标依次前移。</p>
+</main>
+</body>
+</html>

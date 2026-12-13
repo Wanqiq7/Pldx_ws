@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Point-LIO 的状态与运动模型 · 导航入门</title>
+  <link rel="stylesheet" href="../assets/teaching.css">
+  <script src="../assets/feedback.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div class="meta">第六课 · 原理篇 1/4 · 约 20 分钟</div>
+    <h1>Point-LIO 在估计什么?状态与运动模型</h1>
+    <p>学完后,你能说出状态向量里每一块代表什么,推出"速度怎样随姿态误差变化"这个关键雅可比,并在 <code>Estimator.cpp</code> 里找到对应的每一行代码。</p>
+    <nav aria-label="课程导航"><a href="0005-perception-localization-map.html">第五课</a> · <a href="../reference/pointlio-state.html">状态向量速查</a></nav>
+  </header>
+
+  <section>
+    <h2>先说明资料来源</h2>
+    <p>Point-LIO 的论文是 <em>Point-LIO: Robust High-Bandwidth Light Detection and Ranging Inertial Odometry</em>,发表在 Advanced Intelligent Systems,DOI <a href="https://doi.org/10.1002/aisy.202200459">10.1002/aisy.202200459</a>。该链接由项目 <a href="https://github.com/hku-mars/Point-LIO">GitHub README</a> 给出。我这次访问论文页面被拒绝(HTTP 403),没有读到论文正文。所以这节课的公式来自两处:本仓库的源码,和 Solà 的教程 <a href="https://arxiv.org/abs/1711.02508">Quaternion kinematics for the error-state Kalman filter</a>(arXiv 1711.02508,我已核对标题和作者)。凡是"论文为什么这样设计"的说法,我只引用 README 和代码本身能证明的部分。建议你有机会时自己读论文原文,再对照这几节课。</p>
+  </section>
+
+  <section>
+    <h2>1. 先想清楚:要估计哪些量</h2>
+    <p>回到第五课的比喻:你想知道车"在哪、多快、朝哪"。物理上这需要:位置 <code>p</code>、姿态 <code>R</code>(用 3×3 旋转矩阵表示朝向)、速度 <code>v</code>。IMU 测的是加速度和角速度,它们都有偏置(bias,传感器自带的缓慢漂移的常数误差),偏置不估计出来,积分几秒就会漂走。重力方向 <code>g</code> 也要估计,因为 IMU 加速度里混着重力。另外雷达与 IMU 不在同一点,有外参。</p>
+    <p>代码里状态在 <code>include/common_lib.h</code> 用宏定义。当前配置用的是 <code>state_output</code>:</p>
+    <pre><code>pos(3)  rot(3)  offset_R_L_I(3)  offset_T_L_I(3)  vel(3)
+omg(3)  acc(3)  gravity(3)       bg(3)             ba(3)      → 共 30 维</code></pre>
+    <p>这里"3"表示自由度。旋转矩阵有 9 个数,但只有 3 个自由度(绕三个轴转),所以按 3 维计。<a href="../src/perception/Point-LIO/include/common_lib.h">common_lib.h</a>。配置里 <code>use_imu_as_input: False</code>(<a href="../src/perception/Point-LIO/config/mid360.yaml">mid360.yaml</a>),所以走 30 维的 output 版本。24 维的 input 版本没有 <code>omg</code> 和 <code>acc</code> 两块。后面第 4 节解释这两块为什么存在。</p>
+  </section>
+
+  <section>
+    <h2>2. 运动方程:牛顿定律的矩阵版</h2>
+    <p>用 IMU 的测量值 <code>a_m</code>(加速度计读数)和 <code>ω_m</code>(陀螺仪读数),扣掉偏置,得到真实量:</p>
+    <pre><code>ω = ω_m − b_g
+a = a_m − b_a            (车体坐标系下)
+
+ṗ = v                      位置的变化率是速度
+Ṙ = R · [ω]×               姿态按角速度转动
+v̇ = R·a + g               世界系加速度 = 把 a 转到世界系,再加重力</code></pre>
+    <p><code>[ω]×</code> 是"叉乘矩阵":把向量 <code>(x,y,z)</code> 写成 3×3 反对称矩阵,使 <code>[ω]× · u = ω × u</code>。这是后面一切推导的工具。</p>
+    <p>对照代码 <code>get_f_input</code>(<a href="../src/perception/Point-LIO/src/Estimator.cpp">Estimator.cpp</a> 第 238 行起)。<code>res(i) = s.vel[i]</code> 是 <code>ṗ = v</code>,<code>res(i+3) = omega[i]</code> 是姿态的角速度,<code>res(i+12) = a_inertial[i] + s.gravity[i]</code> 是 <code>v̇ = R·a + g</code>,其中 <code>a_inertial = s.rot * (in.acc - s.ba)</code>。公式和代码一一对应。</p>
+    <p><strong>离散化</strong>:预测一步就是 <code>x ← x ⊕ f(x)·dt</code>。<code>esekfom.hpp</code> 里 <code>predict</code> 的 <code>x_.oplus(f_, dt)</code> 就是这一步。旋转的 ⊕ 是 <code>R ← R · Exp(ω·dt)</code>,<code>Exp</code> 把"绕轴转多少"变成旋转矩阵。其余量直接 <code>x ← x + f·dt</code>。<a href="../src/perception/Point-LIO/include/IKFoM/IKFoM_toolkit/esekfom/esekfom.hpp">esekfom.hpp</a></p>
+  </section>
+
+  <section>
+    <h2>3. 推导:为什么需要雅可比 −R[a]×</h2>
+    <p>卡尔曼滤波要知道"状态的小误差怎样传播"。我们不直接对 <code>R</code> 求导,而是把真实姿态写成估计姿态加一个小旋转(这就是"误差状态"EKF 的含义,见 <a href="https://arxiv.org/abs/1711.02508">Solà</a>):</p>
+    <pre><code>R_真 = R · Exp(δθ) ≈ R · (I + [δθ]×)        δθ 很小时的一阶近似</code></pre>
+    <p>把它代入速度方程,逐步展开(下面设 <code>â</code> 是扣完偏置的估计加速度,<code>δb_a</code> 是偏置误差):</p>
+    <pre><code>v̇_真 = R(I + [δθ]×)(â − δb_a) + g
+      ≈ R·â + R·[δθ]×·â − R·δb_a + g                 丢掉二阶小量 [δθ]×δb_a
+      = (R·â + g)  −  R·[â]×·δθ  −  R·δb_a            用 [δθ]×â = −[â]×δθ
+
+所以  δv̇ = −R·[â]× · δθ  −  R · δb_a  +  δg</code></pre>
+    <p>第二步用到叉乘反交换:<code>δθ × â = −â × δθ</code>。每一项的系数,就是雅可比矩阵 <code>∂v̇/∂(·)</code> 的一块。到代码里找:</p>
+    <pre><code>cov.block&lt;3,3&gt;(12, 3)  = -s.rot * MTK::hat(acc_);   // ∂v̇/∂θ  = −R[a]×
+cov.block&lt;3,3&gt;(12, 18) = -s.rot;                    // ∂v̇/∂b_a = −R
+cov.block&lt;3,3&gt;(12, 21) = Eigen::Matrix3d::Identity();// ∂v̇/∂g   = I
+cov.block&lt;3,3&gt;(3, 15)  = -Eigen::Matrix3d::Identity();// ∂θ̇/∂b_g = −I
+cov.block&lt;3,3&gt;(0, 12)  = Eigen::Matrix3d::Identity();// ∂ṗ/∂v   = I</code></pre>
+    <p>以上摘自 <code>df_dx_input</code>(<a href="../src/perception/Point-LIO/src/Estimator.cpp">Estimator.cpp</a>)。<code>MTK::hat</code> 就是 <code>[·]×</code>。括号里的两个数是"行起点、列起点",与状态向量的下标对应(速度在 12 到 14,姿态在 3 到 5)。</p>
+    <p><strong>协方差传播</strong>:滤波器还要维护"我有多不确定",即协方差 <code>P</code>。预测一步:</p>
+    <pre><code>F ≈ I + (∂f/∂x)·dt          旋转块用 Exp(−ω·dt) 代替 I − [ω]×dt
+P ← F · P · Fᵀ + Q · dt²</code></pre>
+    <p>对应 <code>esekfom.hpp</code> 的 <code>predict</code>:<code>F_x1 += f_x_final * dt;</code> 与 <code>P_ = F_x1 * P_ * (F_x1).transpose() + Q * (dt * dt);</code>。旋转块里 <code>seg_SO3(i) = -1 * f_(dim + i) * dt</code> 与 <code>SO3::exp(seg_SO3)</code> 就是 <code>Exp(−ω·dt)</code>。<code>Q</code> 是过程噪声矩阵,来自 yaml 里的 <code>acc_cov_*</code>、<code>gyr_cov_*</code>、<code>b_gyr_cov</code> 等。直观理解:<code>Q</code> 大,表示"我不信这段预测",滤波器会更依赖雷达测量。</p>
+  </section>
+
+  <section>
+    <h2>4. Point-LIO 的特别之处:IMU 可以当"测量"</h2>
+    <p>常规做法(<code>state_input</code>,24 维):IMU 读数 <code>a_m, ω_m</code> 直接代入 <code>f</code> 当输入,上面第 2 节就是这样写的。它的弱点是,IMU 一旦饱和(读数被量程截断),预测就是错的,而没有别的东西能纠正它。</p>
+    <p>本项目用的 <code>state_output</code>(30 维)换了思路:把角速度 <code>ω</code> 和加速度 <code>a</code> 也放进状态里,运动方程变成:</p>
+    <pre><code>ṗ = v          Ṙ = R[ω]×          v̇ = R·a + g
+(ω、a 本身在状态里,随机游走,由噪声 vel_cov / gyr_cov_output / acc_cov_output 驱动)</code></pre>
+    <p>对应 <code>get_f_output</code>:<code>a_inertial = s.rot * s.acc</code>,直接用状态里的 <code>acc</code>。IMU 读数此时只是"测量":</p>
+    <pre><code>z_ω = ω_m − ω − b_g          z_a = a_m·(g/‖a_m‖) − a − b_a      → 残差应为 0</code></pre>
+    <p>这是 <code>h_model_IMU_output</code>(<a href="../src/perception/Point-LIO/src/Estimator.cpp">Estimator.cpp</a> 第 578 行起)里的 <code>z_IMU</code>。注意加速度读数先缩放到重力大小(<code>acc_avr * G_m_s2 / acc_norm</code>)。代码接着有一个饱和检查:若某轴读数达到量程的 99%,就把这一轴的残差设为 0,并标记 <code>satu_check</code>,让它不参与更新。因为 <code>ω</code> 和 <code>a</code> 在状态里,饱和时滤波器能靠雷达点继续估计它们。这就是 README 所说"IMU 饱和时仍能工作"在代码里的体现。这也解释了为什么小陀螺高速自转的哨兵适合这种模型。</p>
+    <p>雷达点云的测量模型(<code>h_model_output</code>)是下一课的内容。</p>
+  </section>
+
+  <section>
+    <h2>动手:一道手算题(5 分钟)</h2>
+    <p>车静止,<code>R = I</code>,偏置为 0,<code>g = (0, 0, −9.81)</code>,加速度计读数 <code>a_m = (0, 0, 9.81)</code>。</p>
+    <ol>
+      <li>代入 <code>v̇ = R·a + g</code>,求世界系加速度。</li>
+      <li>现在姿态估计有误差 <code>δθ = (0.01, 0, 0)</code> rad(绕 x 轴)。用 <code>δv̇ = −R[a]×δθ = δθ × a</code> 求速度误差的变化率。提示:叉乘 <code>(u × w) = (u_y·w_z − u_z·w_y, u_z·w_x − u_x·w_z, u_x·w_y − u_y·w_x)</code>。</li>
+      <li>若不被雷达修正,1 s 后的位置误差约多大?(提示:匀加速 <code>½·a·t²</code>)</li>
+    </ol>
+    <details>
+      <summary>核对答案</summary>
+      <p>1. <code>(0,0,9.81) + (0,0,−9.81) = (0,0,0)</code>,静止车的世界系加速度为零,符合预期。</p>
+      <p>2. <code>δθ × a = (0.01,0,0) × (0,0,9.81) = (0·9.81 − 0·0, 0·0 − 0.01·9.81, 0) = (0, −0.0981, 0)</code> m/s²。</p>
+      <p>3. <code>½ × 0.0981 × 1² ≈ 0.049 m</code>,约 5 cm。结论:0.01 rad(约 0.57°)的姿态误差,纯 IMU 积分 1 秒就漂 5 cm。这就是 LIO 要用雷达点持续修正姿态的原因。</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>合上页面,回答</h2>
+    <fieldset class="question">
+      <legend>1. 当前配置 <code>use_imu_as_input: False</code>,IMU 读数在滤波器里扮演什么角色?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="这是 True 时的 24 维 input 模型。当前配置是 False,走 30 维 output 模型。">代入运动方程的输入</button>
+        <button type="button" aria-pressed="false" data-feedback="雷达点的残差是另一类测量。IMU 读数在 output 模型里有自己的测量方程 h_model_IMU_output。">只用于初始化外参</button>
+        <button type="button" aria-pressed="false" data-feedback="对。ω 和 a 在状态里,IMU 读数是它们的测量,饱和时这一轴残差置 0 并跳过。">状态量的一种测量</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>2. 雅可比 ∂v̇/∂θ 等于 −R[a]× 的根本原因是?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="对。姿态小误差会把加速度向量转偏一点点,偏差是 δθ × a,换成矩阵形式就是 −R[a]×。">姿态误差转歪了加速度</button>
+        <button type="button" aria-pressed="false" data-feedback="偏置误差对应的是 −R 那一块,不含 [a]×。">加速度计偏置的漂移</button>
+        <button type="button" aria-pressed="false" data-feedback="重力误差对应的是单位阵 I 那一块,不含 [a]×。">重力方向估计不准</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>3. 预测步里协方差更新 P ← F P Fᵀ + Q dt² 中,增大 Q 会怎样?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="Q 大意味着预测更不可信,不确定性增长更快,于是更信测量。">更依赖运动预测</button>
+        <button type="button" aria-pressed="false" data-feedback="对。Q 大则 P 增长快,卡尔曼增益变大,滤波器更相信雷达测量。">更依赖雷达测量</button>
+        <button type="button" aria-pressed="false" data-feedback="Q 不改变状态本身,只改变不确定度。里程计输出不会因此变得更平滑或更粗糙,是权重变了。">状态变得更平滑</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <details>
+      <summary>核对答案</summary>
+      <p>第一题:状态量的一种测量。第二题:姿态误差转歪了加速度。第三题:更依赖雷达测量。第三题的"卡尔曼增益"下一课会推导,先记住结论。</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>下一步与进一步阅读</h2>
+    <p>主要阅读:<a href="https://arxiv.org/abs/1711.02508">Solà 的 ESKF 教程</a>,先读"误差状态运动学"和"IMU 的误差状态公式"两部分,本课的推导与它同一路线。下一课(第七课)讲雷达点怎样变成测量方程:点到平面残差和迭代更新,会用到 Point-LIO 的 iVox 局部地图。</p>
+    <p>推导里哪一步没跟上,把那一行发给我,我拆得更细。</p>
+  </section>
+  <footer><a href="0005-perception-localization-map.html">第五课</a> · <a href="../reference/pointlio-state.html">状态向量速查</a></footer>
+</main>
+</body>
+</html>

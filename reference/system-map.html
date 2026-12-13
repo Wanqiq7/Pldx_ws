@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>系统地图速查 · 导航入门</title>
+  <link rel="stylesheet" href="../assets/teaching.css">
+</head>
+<body>
+<main>
+  <header>
+    <div class="meta">速查 · 来自第四课</div>
+    <h1>系统地图:七站数据链</h1>
+    <p class="flow"><span>感知</span>→<span>定位</span>→<span>地图</span>→<span>规划</span>→<span>控制</span>→<span>底盘桥</span>,决策在旁边给目标。</p>
+  </header>
+  <table>
+    <thead><tr><th scope="col">站</th><th scope="col">代码</th><th scope="col">输出</th><th scope="col">配置</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">感知</th><td><code>src/perception/livox_ros_driver2</code></td><td><code>/livox/lidar</code></td><td><code>config/mixed_MID360_*</code></td></tr>
+      <tr><th scope="row">定位</th><td><code>Point-LIO</code>、<code>icp_relocalization</code></td><td><code>/aft_mapped_to_init</code>、TF <code>map → camera_init</code></td><td><code>Point-LIO/config/mid360.yaml</code></td></tr>
+      <tr><th scope="row">地图</th><td><code>src/perception/rog_map</code></td><td>进程内查询、<code>/rog_map/*</code></td><td><code>navi2_bringup/params/sentry1.yaml</code></td></tr>
+      <tr><th scope="row">规划</th><td><code>src/navigation/minco_planner</code></td><td><code>/opt_path</code></td><td>同上</td></tr>
+      <tr><th scope="row">控制</th><td><code>src/navigation/minco_controller</code></td><td><code>/cmd_vel_mpc</code></td><td>同上</td></tr>
+      <tr><th scope="row">底盘桥</th><td><code>src/navigation/ros2_libxr</code></td><td><code>/sentry/*</code></td><td>该包 README</td></tr>
+      <tr><th scope="row">决策</th><td><code>src/decision/bt_manager</code></td><td><code>NavigateToPose</code>、<code>/sentry/behaivor_send</code></td><td><code>tree/*.xml</code></td></tr>
+    </tbody>
+  </table>
+  <p class="sources">来源:<a href="../README.md">本仓库 README</a> 的功能模块表、话题表和配置文件表。决策层细节见 <a href="decision-map.html">决策层目录地图</a>。</p>
+</main>
+</body>
+</html>

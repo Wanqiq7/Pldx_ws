@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>感知到地图速查 · 导航入门</title>
+  <link rel="stylesheet" href="../assets/teaching.css">
+</head>
+<body>
+<main>
+  <header>
+    <div class="meta">速查 · 来自第五课</div>
+    <h1>感知 → 定位 → 地图</h1>
+    <p class="flow"><span>Livox 驱动</span>→<span>Point-LIO</span>→<span>GICP</span>→<span>ROGMap</span></p>
+  </header>
+  <table>
+    <thead><tr><th scope="col">节点</th><th scope="col">输入</th><th scope="col">输出</th><th scope="col">要查的文件</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Livox 驱动</th><td>两台 MID-360 的 UDP 数据</td><td><code>livox/lidar</code>、<code>livox/imu_&lt;ip&gt;</code></td><td><code>livox_ros_driver2/config/mixed_MID360_*</code></td></tr>
+      <tr><th scope="row">Point-LIO</th><td><code>livox/lidar</code>、主雷达 IMU</td><td><code>/aft_mapped_to_init</code>、<code>/cloud_registered_full</code>、TF <code>camera_init → body</code></td><td><code>Point-LIO/launch/*.py</code>,再 <code>config/mid360.yaml</code></td></tr>
+      <tr><th scope="row">GICP 重定位</th><td><code>/cloud_registered_full</code>、地图 PCD</td><td>TF <code>map → camera_init</code></td><td><code>icp_relocalization/config/gicp_relocalization.yaml</code></td></tr>
+      <tr><th scope="row">ROGMap</th><td><code>/cloud_registered_full</code>、<code>/aft_mapped_to_init</code></td><td>进程内查询;<code>/rog_map/*</code> 仅可视化</td><td><code>navi2_bringup/params/sentry1.yaml</code> 的 <code>MincoPlanner.rog_map</code></td></tr>
+    </tbody>
+  </table>
+  <h2>坐标系</h2>
+  <table>
+    <thead><tr><th scope="col">名称</th><th scope="col">含义</th></tr></thead>
+    <tbody>
+      <tr><th scope="row"><code>map</code></th><td>场地地图坐标系,GICP 对齐的目标</td></tr>
+      <tr><th scope="row"><code>camera_init</code></th><td>Point-LIO 开机时的起点坐标系</td></tr>
+      <tr><th scope="row"><code>body</code></th><td>雷达内置 IMU 所在的机体坐标系</td></tr>
+      <tr><th scope="row"><code>livox_frame</code></th><td>雷达原始点云所在坐标系</td></tr>
+    </tbody>
+  </table>
+  <p class="sources">来源:<a href="../src/perception/livox_ros_driver2/README.md">Livox 驱动</a>、<a href="../src/perception/Point-LIO/README.md">Point-LIO</a>、<a href="../src/perception/icp_relocalization/README.md">icp_relocalization</a>、<a href="../src/perception/rog_map/README.md">ROGMap</a> 的 README。查实际行为时,以 launch 与 yaml 为准。</p>
+</main>
+</body>
+</html>

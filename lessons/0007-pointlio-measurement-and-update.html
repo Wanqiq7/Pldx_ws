@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Point-LIO 的测量模型与更新 · 导航入门</title>
+  <link rel="stylesheet" href="../assets/teaching.css">
+  <script src="../assets/feedback.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div class="meta">第七课 · 原理篇 2/4 · 约 25 分钟</div>
+    <h1>雷达点怎样纠正位姿:点到平面与卡尔曼更新</h1>
+    <p>学完后,你能写出一个雷达点产生的残差和雅可比,算一次一维卡尔曼更新,并在 <code>h_model_output</code> 与 <code>esekfom.hpp</code> 里找到对应代码。</p>
+    <nav aria-label="课程导航"><a href="0006-pointlio-state-and-motion-model.html">第六课</a> · <a href="../reference/pointlio-state.html">状态向量速查</a></nav>
+  </header>
+
+  <section>
+    <h2>回顾与本课目标</h2>
+    <p>第六课得到"预测":用 IMU 把状态往前推一小步,协方差 <code>P</code> 变大。本课讲"更新":雷达点到来,把预测拉回来。整个思路是,<strong>一个雷达点打在墙上,这个点应当落在地图里那面墙的平面上</strong>。如果按当前位姿算出的世界系坐标离平面有距离,就说明位姿有误差,这个距离就是纠正位姿的线索。资料来源同第六课:本仓库源码和 <a href="https://arxiv.org/abs/1711.02508">Solà 教程</a>,论文正文我没能读到,<a href="0006-pointlio-state-and-motion-model.html">原因见第六课</a>。</p>
+  </section>
+
+  <section>
+    <h2>1. 从最近的 5 个点拟合一个平面</h2>
+    <p>当前点先按当前位姿转到世界系(<code>pointBodyToWorld</code>:<code>p_w = R(R_LI·p_L + t_LI) + p</code>,其中 <code>R_LI, t_LI</code> 是雷达到 IMU 的外参)。然后到 iVox 局部地图里取离它最近的 5 个地图点(<code>NUM_MATCH_POINTS = 5</code>),拟合平面 <code>n·p + d = 0</code>,其中 <code>n</code> 是单位法向量,<code>d</code> 是平面到原点的有向距离。</p>
+    <p><strong>怎么拟合</strong>(<code>esti_plane</code>,<a href="../src/perception/Point-LIO/include/common_lib.h">common_lib.h</a>):假设平面是 <code>n'·p + 1 = 0</code>,即 <code>n'·p = −1</code>。5 个点各给一条方程,堆成线性最小二乘 <code>A·n' = b</code>,<code>A</code> 的每一行是一个点的坐标,<code>b</code> 全是 −1。解出 <code>n'</code> 后归一化:</p>
+    <pre><code>n = n' / ‖n'‖,     d = 1 / ‖n'‖</code></pre>
+    <p>这是因为 <code>n'·p + 1 = 0</code> 两边同除 <code>‖n'‖</code>。代码里 <code>pca_result(3) = 1.0 / n</code> 就是 <code>d</code>。这个写法要求平面不过坐标原点,否则 <code>b = −1</code> 没有解(这是我从数学形式得出的推论,代码没有对这点做说明)。</p>
+    <p>然后检查"平面是否可信":5 个点到这个平面的距离都要小于 <code>plane_thr</code>(当前 0.1 m),否则这块不够平,<code>esti_plane</code> 返回失败,这个点不参与更新。</p>
+    <p>接着还有一道筛选(<code>h_model_output</code>):设点到平面的距离为 <code>pd</code>,只有 <code>‖p_body‖ &gt; match_s · pd²</code>(<code>match_s = 81</code>)的点才保留。也就是 <code>pd &lt; √(‖p‖/81)</code>:离雷达越远的点,允许的残差越大。直觉是,远处的点本身误差更大,角度小误差在远处会放大成大距离。</p>
+  </section>
+
+  <section>
+    <h2>2. 残差与雅可比:推导</h2>
+    <p>对一个保留的点,定义残差(点到平面的有向距离):</p>
+    <pre><code>r(x) = n · p_w + d,        p_w = R · p_I + p,        p_I = R_LI · p_L + t_LI   (IMU 坐标系下的点)</code></pre>
+    <p>如果位姿完全准确,<code>r = 0</code>。滤波器的"新息"(innovation,测量与预测的差)就是 <code>z = 0 − r = −r</code>。代码里 <code>ekfom_data.z(m) = −n·p_w − d</code> 正是它。</p>
+    <p>现在对位姿加小扰动,算 <code>r</code> 的变化,得到观测雅可比 <code>H = ∂r/∂x</code>。因为 <code>extrinsic_est_en = false</code>,外参不估计,只需对位置和姿态求导:</p>
+    <pre><code>位置:   p → p + δp          r 变化 = nᵀ δp                   →  H_p = nᵀ
+
+姿态:   R → R·Exp(δθ) ≈ R(I + [δθ]×)
+        p_w 变化 = R [δθ]× p_I = −R [p_I]× δθ
+        r 变化 = −nᵀ R [p_I]× δθ
+               = −( [p_I]×ᵀ Rᵀ n )ᵀ δθ        转置规则 (aᵀB)ᵀ = Bᵀa
+               利用 [p_I]×ᵀ = −[p_I]×(反对称矩阵)
+               = ( [p_I]× Rᵀ n )ᵀ δθ                    →  H_θ = ( [p_I]× · Rᵀ n )ᵀ</code></pre>
+    <p>对到代码(<code>h_model_output</code>,固定外参分支):</p>
+    <pre><code>V3D C(s.rot.transpose() * norm_vec);          // C = Rᵀ n
+V3D A(point_crossmat * C);                    // A = [p_I]× · C
+h_x.block&lt;1,12&gt;(m,0) &lt;&lt; n(0), n(1), n(2), A(0), A(1), A(2), 0,0,0,0,0,0;</code></pre>
+    <p><code>point_crossmat</code> 在 <code>laserMapping.cpp</code> 里由 <code>Lidar_R_wrt_IMU * point + Lidar_T_wrt_IMU</code> 算出再取叉乘矩阵,即 <code>[p_I]×</code>。一行 12 个数,前 3 个对应位置,接着 3 个对应姿态,后 6 个(外参)为 0。公式与代码完全对上。几何意义:H 的位置部分就是法向量。点沿法向量方向挪动,残差变化最大;沿平面内挪动,残差不变。一面墙只能约束垂直墙的方向,多面不同朝向的墙合在一起才能约束全部方向。</p>
+  </section>
+
+  <section>
+    <h2>3. 卡尔曼更新:先看一维</h2>
+    <p>先用一维例子推出公式。你对一个量的预测是 <code>x</code>,方差 <code>P</code>(越大越不确定)。测量是 <code>z</code>,方差 <code>R</code>。更新后的估计取预测和测量的加权:<code>x⁺ = x + K(z − x)</code>。问题是,K 取多少最好?取使更新后方差最小的 K:</p>
+    <pre><code>x⁺ 的方差 = (1−K)²·P + K²·R          (预测误差和测量误差互相独立)
+对 K 求导并令其为 0:  −2(1−K)P + 2K R = 0
+                        K = P / (P + R)</code></pre>
+    <p>此时更新后的方差是 <code>(1−K)·P</code>。读法:预测很不准(P 大)而测量很准(R 小),K 趋近 1,几乎全信测量;反过来 K 趋近 0。</p>
+    <p>多维时,同样的推导给出 <code>K = P·Hᵀ(H·P·Hᵀ + R)⁻¹</code>,<code>δx = K·z</code>,<code>P ← P − K·H·P</code>(这里 <code>z</code> 是上面的新息)。对到 <code>esekfom.hpp</code> 的 <code>update_iterated_dyn_share_modified</code>:</p>
+    <pre><code>PHT  = P.block&lt;n,12&gt;(0,0) * h_xᵀ;                  // P Hᵀ,H 只有前 12 列非零
+HPHT = h_x * PHT.topRows(12);  HPHT(m,m) += m_noise;  // H P Hᵀ + R,R = lidar_meas_cov · I
+K_   = PHT * HPHT.inverse();
+dx_  = K_ * z;   x_.boxplus(dx_);                  // 状态更新,旋转用 ⊞ 而不是加法
+P_   = P_ - K_ * h_x * P_.block&lt;12,n&gt;(0,0);</code></pre>
+    <p><code>m_noise</code> 来自配置里的 <code>lidar_meas_cov</code>(当前 0.01)。<code>R = lidar_meas_cov</code> 越小,表示越相信雷达,K 越大。注意函数名带 "iterated",但 <code>maximum_iter</code> 在 <code>init_dyn_share_modified_3h</code> 里被设为 1,所以本项目每次更新只做一轮,相当于普通扩展卡尔曼滤波的一次更新。</p>
+    <p>代码里还有一个分支(<code>n ≤ dof_Measurement</code> 时),用信息形式 <code>(P⁻¹ + HᵀH·m_noise)⁻¹</code> 计算。这里 <code>m_noise</code> 直接乘在 <code>HᵀH</code> 上,与上面分支把它当作方差加在对角线的写法看起来不同。我还没有核实这个分支的约定,也不确定实际是否会走到,所以不把它当结论。你可以读完后告诉我你怎么理解。</p>
+  </section>
+
+  <section>
+    <h2>动手(10 分钟)</h2>
+    <ol>
+      <li><strong>一维更新</strong>:预测 <code>x = 10</code>,<code>P = 4</code>;测量 <code>z = 12</code>,<code>R = 1</code>。求 K、更新后的 <code>x⁺</code> 和 <code>P⁺</code>。</li>
+      <li><strong>点筛选</strong>:<code>match_s = 81</code>。一个点离雷达 9 m,拟合平面后算得点到平面距离 0.4 m,它会被保留吗?</li>
+      <li><strong>找代码</strong>:在 <code>esekfom.hpp</code> 里确认 <code>maximum_iter</code> 的值;在 <code>mid360.yaml</code> 里找 <code>lidar_meas_cov</code>。运行 <code>grep -n "maximum_iter = " src/perception/Point-LIO/include/IKFoM/IKFoM_toolkit/esekfom/esekfom.hpp</code>。</li>
+    </ol>
+    <details>
+      <summary>核对答案</summary>
+      <p>1. <code>K = 4/(4+1) = 0.8</code>;<code>x⁺ = 10 + 0.8×(12−10) = 11.6</code>;<code>P⁺ = (1−0.8)×4 = 0.8</code>。预测比测量更不准,所以结果靠近测量。</p>
+      <p>2. 阈值 <code>√(9/81) = 1/3 m</code>。0.4 m &gt; 0.333 m,条件 <code>‖p‖ &gt; 81·pd²</code> 即 <code>9 &gt; 81×0.16 = 12.96</code> 不成立,该点被丢弃。</p>
+      <p>3. 两个初始化函数里都是 <code>maximum_iter = 1;</code>。<code>lidar_meas_cov: 0.01</code>。</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>合上页面,回答</h2>
+    <fieldset class="question">
+      <legend>1. 一面墙上的雷达点,对位姿的哪个方向约束最强?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="平行墙面的移动不改变点到平面的距离,H 的位置部分是法向量 n,所以平行方向几乎没有约束。">沿墙面平行移动</button>
+        <button type="button" aria-pressed="false" data-feedback="对。H 的位置部分就是 nᵀ,点沿法向量方向移动时残差变化最大,约束最强。">沿墙面法向移动</button>
+        <button type="button" aria-pressed="false" data-feedback="绕法向的旋转让点沿平面内移动,残差基本不变,不能被这面墙约束。">绕墙面法向旋转</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>2. 把 lidar_meas_cov 调小,会发生什么?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="对。R 小表示雷达测量更可信,K 变大,状态更靠近雷达点给出的位姿。">更相信雷达点</button>
+        <button type="button" aria-pressed="false" data-feedback="R 小时 K 变大,偏向测量,不是偏向 IMU 预测。方向反了。">更相信 IMU 预测</button>
+        <button type="button" aria-pressed="false" data-feedback="R 影响的是增益 K,不改变预测步的 Q,也不改变平面拟合。">更多点参与拟合</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>3. 为什么新息是 z = −r,而不是 z = r?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="新息是测量减预测。点应落在平面上,测量值是 0,预测值是 r,所以 z = 0 − r。">测量值 0 减预测 r</button>
+        <button type="button" aria-pressed="false" data-feedback="符号与旋转无关。这里是测量(应有的残差 0)减预测(算出的残差 r)。">因为旋转用左乘</button>
+        <button type="button" aria-pressed="false" data-feedback="符号与单位化无关。关键是新息的定义:测量减预测。">因为法向量单位化</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <details>
+      <summary>核对答案</summary>
+      <p>第一题沿墙面法向移动。第二题更相信雷达点。第三题新息是测量(0)减预测(r)。</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>下一步与进一步阅读</h2>
+    <p>主要阅读:Solà 教程里"误差状态卡尔曼滤波"的更新与"注入、重置"两部分,对应本课的 <code>boxplus</code> 和 <code>P</code> 更新。第八课讲数据怎样进入这个更新:iVox 局部地图如何存点和查最近邻,以及 <code>pose_update_time_bin_ms</code> 怎样把一个雷达帧拆成按时间分组的小批(<code>time_seq</code>),这也是 Point-LIO"逐点更新"思想在本项目里的落地方式。</p>
+    <p>"信息形式"那个分支你怎么看,或者任何一步没跟上,直接告诉我。</p>
+  </section>
+  <footer><a href="0006-pointlio-state-and-motion-model.html">第六课</a> · <a href="../reference/pointlio-state.html">状态向量速查</a></footer>
+</main>
+</body>
+</html>

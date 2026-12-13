@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>感知、定位、地图 · 导航入门</title>
+  <link rel="stylesheet" href="../assets/teaching.css">
+  <script src="../assets/feedback.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div class="meta">第五课 · 约 12 分钟</div>
+    <h1>感知 → 定位 → 地图:一帧点云的旅程</h1>
+    <p>学完后,你能沿话题名追一帧雷达数据走过前三站,说清每一站的输入、输出和坐标系,并知道出问题时先翻哪个配置文件。</p>
+    <nav aria-label="课程导航"><a href="0004-whole-system-map.html">第四课(全貌)</a> · <a href="../reference/perception-chain.html">本链路速查</a> · <a href="../reference/system-map.html">系统地图</a></nav>
+  </header>
+
+  <section>
+    <h2>先建立直觉:两个"我在哪"</h2>
+    <p>想象你蒙着眼走进一个陌生大厅,手里有计步器和一个会摸墙的手杖。你能说出"我从入口往前走了 12 步,右拐了一次"(相对起点的位置),但说不出"我在大厅平面图的哪个格子"。要回答后一个问题,你需要把摸到的墙形和平面图对上。</p>
+    <p>前三站正是这样分工。<strong>感知</strong>负责摸墙(读雷达)。<strong>定位</strong>分两步:先数步子(相对起点),再对平面图(相对整张地图)。<strong>地图</strong>把摸到的东西记成"哪里能走、哪里有障碍"。</p>
+    <p class="flow"><span>感知:两个雷达 → 一份点云</span>→<span>定位 A:Point-LIO 数步子</span>→<span>定位 B:GICP 对平面图</span>→<span>地图:ROGMap 记障碍</span></p>
+  </section>
+
+  <section>
+    <h2>第 1 站 · 感知:合并两个雷达</h2>
+    <p>车上有前、后两个 Livox MID-360。驱动按设备 IP 区分它们,在 <code>merge_max_interval_ms</code>(当前 5 ms)的时间窗内把两帧配成一对,把后雷达的点用 <code>back → front</code> 外参变换到前雷达坐标系,发布成一份 <code>livox/lidar</code>。同时,每个雷达的 IMU(测加速度和角速度的传感器)单独发布成 <code>livox/imu_&lt;ip&gt;</code>。驱动不做去畸变、状态估计,也不转世界系。<a href="../src/perception/livox_ros_driver2/README.md">Livox 驱动 README</a> · <a href="../src/perception/livox_ros_driver2/config/mixed_MID360_component.yaml">融合参数文件</a></p>
+    <p>"去畸变"指:雷达扫一圈需要时间,车在动,同一帧里的点其实是在不同位置测到的,要按运动把它们补回同一时刻。这件事留给下一站。</p>
+  </section>
+
+  <section>
+    <h2>第 2 站 · 定位 A:Point-LIO 数步子</h2>
+    <p>Point-LIO 是"激光 + IMU 里程计"。它订阅 <code>livox/lidar</code> 和主雷达 IMU,用 IMU 预测车怎么动,再用点云里的局部平面去修正。输出两样东西:</p>
+    <ul>
+      <li><code>/aft_mapped_to_init</code>:车的位姿和速度,坐标系关系是 <code>camera_init → body</code>。</li>
+      <li><code>/cloud_registered_full</code>:去畸变后的稠密点云,放在 <code>camera_init</code> 坐标系里,是地图站的主输入。</li>
+    </ul>
+    <p>关键概念:<code>camera_init</code> 就是 Point-LIO 开机那一刻的起点。它只知道"我离起点多远",不知道起点在场地的哪里。这就是"数步子"。<a href="../src/perception/Point-LIO/README.md">Point-LIO README 的"ROS 接口"</a></p>
+    <p>README 与代码出现过不一致的例子,值得养成核对的习惯。Point-LIO 的 README 写盲区 <code>blind: 0.35</code>,但 <code>config/mid360.yaml</code> 里当前是 <code>blind: 0.60</code>,<code>blind_center</code> 也不同。另一个例子是 IMU 话题:yaml 写 <code>livox/imu</code>,而 launch 在加载 yaml 之后又传入 <code>{"common.imu_topic": ...}</code>,默认值是 <code>livox/imu_192_168_1_135</code>,后者生效。结论:查实际行为,先看 launch,再看 yaml,README 仅作入口。<a href="../src/perception/Point-LIO/launch/livox_pointlio_intra_process.launch.py">launch 文件</a> · <a href="../src/perception/Point-LIO/config/mid360.yaml">mid360.yaml</a></p>
+  </section>
+
+  <section>
+    <h2>第 2 站 · 定位 B:GICP 对平面图</h2>
+    <p>GICP 重定位节点离线加载整场地图的 PCD 文件,运行时订阅 <code>/cloud_registered_full</code>,累积 <code>accumulate_frames</code> 帧(默认 5)后,把当前点云和地图做配准,算出 <code>camera_init</code> 相对 <code>map</code> 的位置,发布 TF <code>map → camera_init</code>。至少三个独立点云窗口的结果在 XY 和 yaw 上足够一致,才算确认。<a href="../src/perception/icp_relocalization/README.md">icp_relocalization README</a></p>
+    <p>确认后,节点取消配准定时器并停止订阅点云,只继续周期发布这个 TF。所以它是"开机对一次图",不是持续纠偏。重新触发要通过服务。(README 第 3.3 节)</p>
+    <p>两个坐标系现在能接起来:车相对起点的位姿(<code>camera_init → body</code>)加上起点相对地图的位姿(<code>map → camera_init</code>),就是车在地图里的位置。第二课里"查询方向"的概念在这里用到。<a href="0002-odometry-to-blackboard.html">回看第二课</a></p>
+    <p>当前配置 <code>mode</code> 是 <code>initial_guess</code>(用给定初始位姿),目标 PCD 是 <code>src/perception/Point-LIO/PCD/output.pcd</code>。<a href="../src/perception/icp_relocalization/config/gicp_relocalization.yaml">配置文件</a></p>
+  </section>
+
+  <section>
+    <h2>第 3 站 · 地图:ROGMap 记障碍</h2>
+    <p>ROGMap 同时订阅 <code>/cloud_registered_full</code> 和 <code>/aft_mapped_to_init</code>。它维护一个跟着车滑动的三维栅格:当前分辨率 0.05 m,窗口 10 × 10 × 1.5 m(见 <code>sentry1.yaml</code> 的 <code>map_size</code>)。每个格子记"被打中 / 被穿过"的概率,所以能表达占据、空闲、未知三种状态。随后把三维结果压成二维层(<code>FREE / PASSABLE / OCCUPIED / UNKNOWN</code>),再算"到最近障碍的有符号距离"(ESDF),供规划器用。<a href="../src/perception/rog_map/README.md">ROGMap README</a></p>
+    <p>注意两点。第一,ROGMap 不是独立节点,而是 <code>MincoPlanner</code> 插件创建的实例,规划器通过进程内的 <code>MapQueryInterface</code> 直接查内存,不走话题。第二,<code>/rog_map/*</code> 话题只用于可视化。排查"规划器看到了什么",应该看规划器的地图状态,而这些话题只是它的投影。</p>
+  </section>
+
+  <section>
+    <h2>动手:到源码里找答案(约 3 分钟)</h2>
+    <p>在仓库根目录运行,每条命令找一个值:</p>
+    <pre><code>grep -n "merge_max_interval_ms" src/perception/livox_ros_driver2/config/mixed_MID360_component.yaml
+grep -n "target_pcd_file" src/perception/icp_relocalization/config/gicp_relocalization.yaml
+grep -n "map_size" src/navigation/navi2_bringup/params/sentry1.yaml
+grep -n "imu_topic" src/perception/Point-LIO/launch/*.py</code></pre>
+    <details>
+      <summary>核对答案</summary>
+      <p>融合时间窗是 5.0 ms。GICP 地图是 <code>src/perception/Point-LIO/PCD/output.pcd</code>。ROGMap 窗口 <code>[10.0, 10.0, 1.5]</code>。launch 把 <code>common.imu_topic</code> 设为 <code>livox/imu_192_168_1_135</code>。第三条会命中不止一行,取 <code>MincoPlanner.rog_map</code> 下的那条。</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>合上页面,回答</h2>
+    <fieldset class="question">
+      <legend>1. <code>/aft_mapped_to_init</code> 回答的是哪个问题?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="这是 GICP 的工作。地图系位置要靠 map → camera_init 接上去,里程计自己不知道地图。">车在场地地图的格子</button>
+        <button type="button" aria-pressed="false" data-feedback="对。里程计的参考是 camera_init,即 Point-LIO 的起点,所以它回答的是相对起点的位姿。">车相对开机起点的位姿</button>
+        <button type="button" aria-pressed="false" data-feedback="距离障碍多远是 ROGMap 的 ESDF 回答的问题,与里程计无关。">车离最近障碍多远</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>2. 哪个 TF 由 GICP 重定位节点发布?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="对。GICP 发布 map_frame → camera_init,把起点系接到地图系上。">map → camera_init 变换</button>
+        <button type="button" aria-pressed="false" data-feedback="camera_init → body 是 Point-LIO 的里程计输出,是 GICP 的上游输入之一。">camera_init → body 变换</button>
+        <button type="button" aria-pressed="false" data-feedback="这类底盘相关静态 TF 由 fake_vel_transform 发布,与重定位无关。">body → base_link 变换</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>3. 后雷达的点在哪一站被变换到前雷达坐标系?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="Point-LIO 只消费已合并的点云,不负责雷达之间的外参。">第二站 Point-LIO 内部</button>
+        <button type="button" aria-pressed="false" data-feedback="ROGMap 在更下游,收到的已经是世界系点云。">第三站 ROGMap 内部</button>
+        <button type="button" aria-pressed="false" data-feedback="对。驱动内的 merger 按 back → front 外参完成变换,再发布 livox/lidar。">第一站 Livox 驱动</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <fieldset class="question">
+      <legend>4. 规划器怎样读取 ROGMap 的障碍信息?</legend>
+      <div class="options">
+        <button type="button" aria-pressed="false" data-feedback="/rog_map/* 话题只用于可视化,规划器不依赖它们做决策。">订阅 rog_map 话题</button>
+        <button type="button" aria-pressed="false" data-feedback="对。ROGMap 是 MincoPlanner 创建的实例,规划器通过进程内 MapQueryInterface 查内存。">进程内接口直接查</button>
+        <button type="button" aria-pressed="false" data-feedback="ROGMap 不是独立的服务节点,没有对外的查询服务。">调用地图查询服务</button>
+      </div>
+      <output aria-live="polite"></output>
+    </fieldset>
+    <details>
+      <summary>核对答案</summary>
+      <p>第一题相对开机起点的位姿,第二题 <code>map → camera_init</code>,第三题 Livox 驱动,第四题进程内接口。错了的题,回到对应小节找原句。</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>下一步与进一步阅读</h2>
+    <p>主要来源是三个包自己的 README(链接见上文各小节),其中 <a href="../src/perception/icp_relocalization/README.md">icp_relocalization README</a> 的算法流程图最值得先读。下一课建议进入第 4 站规划:MINCO 如何用 ROGMap 的距离场把路径变成平滑轨迹。</p>
+    <p>有不懂的词(ESIKF、GICP、体素、TF),或想看某个话题在源码里被谁发布,直接问我。</p>
+  </section>
+  <footer><a href="0004-whole-system-map.html">第四课</a> · <a href="../reference/perception-chain.html">本链路速查</a> · <a href="../reference/system-map.html">系统地图</a></footer>
+</main>
+</body>
+</html>
