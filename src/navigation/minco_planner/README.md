@@ -273,8 +273,8 @@ ROG 点云订阅及其原始雷达 odometry 保持原语义。
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-source install-link/setup.bash
-ROS_DOMAIN_ID=218 colcon test --build-base build-link \
+source install/setup.bash
+ROS_DOMAIN_ID=218 colcon test --build-base build \
     --packages-select ros_interfaces minco_planner minco_controller \
     --executor sequential --event-handlers console_direct+
 ```
@@ -285,3 +285,18 @@ ROS_DOMAIN_ID=218 colcon test --build-base build-link \
 零 yaw 与物理 yaw 不同、干扰原始雷达 odometry、child twist 世界旋转、0.1 s 延迟
 补偿，以及旧非零雷达偏移参数不导致二次补偿。
 `ros_interfaces/test_chassis_odometry` 另外验证三维倾斜、角速度与平面航向导数。
+
+
+## 局部轨迹末速度
+
+末速度计算与配套时间分配恢复为参考工程 `navi_minco_bit` 的规则：
+
+- 本段稀疏路径的二维折线长度决定加速可达速度 `sqrt(v_start² + 2 * a_max * L_local)`。
+- 局部终点到全局目标的直线距离仅用于筛选是否需要检查制动距离；进入满速制动范围后，按该局部终点之后的全局路径弧长计算上限 `sqrt(2 * a_max * L_remaining)`。
+- `PTAllocation` 使用同一个轨迹末速度，逐段制动上限为 `sqrt(v_terminal² + 2 * a_max * L_after)`；不再人为追加满速制动距离或使用末段特殊停车时间。
+
+生产规划调用的 `buildSeed` 保留全局路径起始索引，并在 ROG 边界裁剪后按实际保留的路径点数恢复局部终点索引。该索引不适用于含有额外投影点的 `buildSeedFromHandoff`；后者当前不参与生产规划流程，保持原有路径构造行为。
+
+这次恢复覆盖末速度与时间分配，不改变现有热启动状态选择、从当前位姿重生成轨迹的流程，也不恢复参考工程的旧轨迹移位初值复用。现有终端位姿规划仍按 `README.terminal_pose.md` 执行。
+
+回归用例位于 `test/test_planning_budget.cpp`，覆盖近目标绕行、真实终点停车、短局部路径加速上限、剩余弧长制动、热启动末速度、时间分配以及裁剪/重复点索引。

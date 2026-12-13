@@ -80,6 +80,17 @@ public:
     p.solver_ = std::make_unique<MpcSolver>(p.mpc_config_);
     receiveTerminalPose(p);
   }
+  static void enableAccelerationConstraints(MincoMpcController & p, double deadzone = 0.15)
+  {
+    p.mpc_config_.use_acc_constraints = true;
+    p.mpc_config_.dt = 0.05;
+    p.mpc_config_.ax_min = p.mpc_config_.ay_min = -2.0;
+    p.mpc_config_.ax_max = p.mpc_config_.ay_max = 2.0;
+    p.deadzone_speed_threshold_ = deadzone;
+    p.use_small_gyro_mode_ = false;
+    p.solver_ = std::make_unique<MpcSolver>(p.mpc_config_);
+  }
+  static Eigen::Vector3d qpControl(const MincoMpcController & p) { return p.solver_->getLastControl(); }
   static void refreshReference(MincoMpcController & p)
   {
     auto reference = std::make_shared<ros_interfaces::msg::MpcPositionCommand>(*p.latest_opt_path_);
@@ -225,6 +236,54 @@ TEST_F(ControllerFreshnessTest, FreshInputProducesMotion)
   const auto cmd = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
   EXPECT_GT(cmd.twist.linear.x, 0.0);
   EXPECT_DOUBLE_EQ(cmd.twist.angular.z, 1.0);
+}
+
+TEST_F(ControllerFreshnessTest, QpHistoryAdvancesThroughOutputDeadzone)
+{
+  MincoMpcControllerTestPeer::enableAccelerationConstraints(controller);
+  const auto first = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
+  const auto first_qp = MincoMpcControllerTestPeer::qpControl(controller);
+  EXPECT_DOUBLE_EQ(first.twist.linear.x, 0.0);
+  ASSERT_NEAR(first_qp.x(), 0.1, 1e-6);
+
+  const auto second = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
+  const auto second_qp = MincoMpcControllerTestPeer::qpControl(controller);
+  EXPECT_NEAR(second_qp.x() - first_qp.x(), 0.1, 1e-6);
+  EXPECT_GT(second.twist.linear.x, 0.15);
+}
+
+TEST_F(ControllerFreshnessTest, TunnelOutputScalingDoesNotChangeQpHistory)
+{
+  MincoMpcController normal_controller;
+  MincoMpcControllerTestPeer::initialize(normal_controller, node);
+  MincoMpcControllerTestPeer::receive(normal_controller);
+  MincoMpcControllerTestPeer::enableAccelerationConstraints(normal_controller, 0.0);
+  MincoMpcControllerTestPeer::enableAccelerationConstraints(controller, 0.0);
+  MincoMpcControllerTestPeer::receiveBehavior(controller, true, false);
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    const auto normal =
+      normal_controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
+    const auto tunnel = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
+    EXPECT_NEAR(MincoMpcControllerTestPeer::qpControl(controller).x(),
+      MincoMpcControllerTestPeer::qpControl(normal_controller).x(),
+      1e-6);
+    EXPECT_NEAR(tunnel.twist.linear.x, 0.15 * normal.twist.linear.x, 1e-6);
+  }
+}
+
+TEST_F(ControllerFreshnessTest, CancelAndRestartClearsQpHistory)
+{
+  MincoMpcControllerTestPeer::enableAccelerationConstraints(controller);
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
+  }
+  ASSERT_GT(MincoMpcControllerTestPeer::qpControl(controller).x(), 0.2);
+  ASSERT_TRUE(controller.cancel());
+  expectStopped();
+  MincoMpcControllerTestPeer::restart(controller);
+  const auto restarted = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
+  EXPECT_NEAR(MincoMpcControllerTestPeer::qpControl(controller).x(), 0.1, 1e-6);
+  EXPECT_DOUBLE_EQ(restarted.twist.linear.x, 0.0);
 }
 
 TEST_F(ControllerFreshnessTest, PausedSimulationDoesNotExpireInputsByWallReceiptAge)

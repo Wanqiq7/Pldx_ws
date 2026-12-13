@@ -312,6 +312,7 @@ void MincoMpcController::reset()
 
 void MincoMpcController::publishZeroCommand()
 {
+  last_qp_control_.setZero();
   applied_control_.setZero();
   if (cmd_vel_mpc_pub_) {
     cmd_vel_mpc_pub_->publish(geometry_msgs::msg::Twist{});
@@ -791,6 +792,8 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   bool terminal_pose;
   double speed_limit;
   bool speed_limit_percentage;
+  Eigen::Vector3d last_qp_control;
+  Eigen::Vector3d qp_control = Eigen::Vector3d::Zero();
   Eigen::Vector3d applied_control;
   {
     std::lock_guard<std::mutex> lk(data_mtx_);
@@ -802,6 +805,7 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
     terminal_pose = latest_opt_path_ && latest_opt_path_->terminal_pose;
     speed_limit = speed_limit_;
     speed_limit_percentage = speed_limit_percentage_;
+    last_qp_control = last_qp_control_;
     applied_control = applied_control_;
   }
   if (planning_failed) {
@@ -829,6 +833,9 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
       }
       if (success) {
         applyTunnelCommandPolicy(out_cmd.twist);
+        last_qp_control_ = qp_control;
+      } else {
+        last_qp_control_.setZero();
       }
       applied_control_ =
         Eigen::Vector3d(out_cmd.twist.linear.x, out_cmd.twist.linear.y, out_cmd.twist.angular.z);
@@ -969,8 +976,11 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
 #ifdef MINCO_DEBUG
   auto t_start = std::chrono::high_resolution_clock::now();
 #endif
-  solver_->setLastControl(applied_control);
+  solver_->setLastControl(last_qp_control);
   bool success = solver_->solve(curr, ref, u_global, &pred_states);
+  if (success) {
+    qp_control = Eigen::Vector3d(u_global.vx, u_global.vy, u_global.omega);
+  }
   if (perf) {
     perf->solve_time_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - solve_start).count();

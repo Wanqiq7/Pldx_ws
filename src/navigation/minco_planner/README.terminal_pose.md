@@ -33,7 +33,7 @@ Foxglove 可以观察 `/opt_path.terminal_pose`，并对比终端参考中的 `c
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-source install-link/setup.bash
+source install/setup.bash
 python3 scripts/check_sim_terminal_pose.py log/terminal_pose_regression
 ```
 

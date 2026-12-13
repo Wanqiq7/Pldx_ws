@@ -112,6 +112,8 @@ private:
   bool execution_enabled_{false};
   bool planning_failed_{false};
   uint64_t reference_version_{0};
+  // First-step QP baseline, before deadzone, speed limits and tunnel policy.
+  Eigen::Vector3d last_qp_control_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d applied_control_{Eigen::Vector3d::Zero()};
   std::chrono::steady_clock::time_point reference_received_at_;
   std::chrono::steady_clock::time_point odom_received_at_;

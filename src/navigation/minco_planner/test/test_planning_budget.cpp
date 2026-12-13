@@ -301,6 +301,32 @@ public:
     return p.candidate_->position;
   }
 
+  static traj_opt::Trajectory optimizePath(MincoPlanner & p,
+    const std::shared_ptr<rog_map::MapQueryInterface> & query,
+    double lookahead,
+    const std::vector<geometry_msgs::msg::PoseStamped> & path)
+  {
+    configureOptimization(p, query, lookahead);
+    p.latest_global_path_ = path;
+    if (p.ReplanLocal(path.front()) != MincoPlanner::PlanOutcome::COMMITTED || !p.candidate_) {
+      return {};
+    }
+    return p.candidate_->position;
+  }
+
+  static double allocateSingleSegment(MincoPlanner & p, double terminal_speed)
+  {
+    p.minco_config.max_vel = 3.0;
+    p.minco_config.max_acc = 2.0;
+    Eigen::Matrix3d start = Eigen::Matrix3d::Zero();
+    start(0, 1) = 1.0;
+    vec_Vec3f points;
+    VecDf times, limits;
+    p.PTAllocation(
+      {Eigen::Vector3d::Zero(), Eigen::Vector3d(2, 0, 0)}, start, terminal_speed, points, times, limits);
+    return times(0);
+  }
+
   static traj_opt::Trajectory optimizeYawFromCachedState(MincoPlanner & p,
     const nav2_util::LifecycleNode::SharedPtr & node,
     const traj_opt::Trajectory & position,
@@ -564,6 +590,26 @@ TEST_F(PlanningBudgetTest, HandoffSeedRejectsBlockedConnectionToRoute)
     costmap.setCost(mx, y, nav2_costmap_2d::LETHAL_OBSTACLE);
   }
   EXPECT_FALSE(processor.buildSeedFromHandoff(path, robot, handoff, mode).valid);
+}
+
+TEST_F(PlanningBudgetTest, LocalEndIndexTracksClippingAndRepeatedCoordinates)
+{
+  nav2_costmap_2d::Costmap2D costmap(45, 30, 0.1, 0.0, 0.0);
+  auto query = std::make_shared<Nav2CostmapQuery>(&costmap);
+  PlannerModeParams params;
+  params.planner_mode = "EXPLORATION";
+  params.rog_frame = "map";
+  params.exploration_boundary_margin = 0.0;
+  PlannerModeContext mode;
+  mode.configure(params, query, nullptr, nullptr, rclcpp::get_logger("index_test"));
+  LocalPathProcessor processor;
+  processor.configure(20.0, 3.0, 2.0, 0.3, rclcpp::get_logger("index_test"));
+  const auto path = makePath({{1, 1}, {2, 1}, {3, 1}, {2, 1}, {4, 1}, {5, 1}, {6, 1}});
+  const auto seed = processor.buildSeed(path, path.front(), mode);
+  ASSERT_TRUE(seed.valid);
+  EXPECT_EQ(seed.global_end_index, 4U);
+  EXPECT_NEAR(seed.dense_path.back().x(), 4.0, 1e-9);
+  EXPECT_NEAR(seed.sparse_waypoints.back().x(), 4.0, 1e-9);
 }
 
 TEST_F(PlanningBudgetTest, SafeTrajectoryReplansEverySecond)
@@ -881,20 +927,95 @@ TEST_F(PlanningBudgetTest, ShortTrajectoryReplansWhenExpiredBeforePeriodicTrigge
   EXPECT_EQ(MincoPlannerTestPeer::requestedGlobalSearch(p), std::optional<bool>(false));
 }
 
-TEST_F(PlanningBudgetTest, LocalEndpointWithinOneMeterOfGoalUsesZeroTerminalVelocity)
+TEST_F(PlanningBudgetTest, LocalEndpointBrakesUsingRemainingArcLength)
 {
   setTime(10.0);
   nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
   auto query = std::make_shared<ClearanceQuery>(&costmap);
-  for (double lookahead : {4.5, 4.8}) {
+  for (double lookahead : {3.5, 4.0, 4.5, 4.8}) {
     MincoPlanner p;
     MincoPlannerTestPeer::initialize(p, node, false);
     const auto trajectory = MincoPlannerTestPeer::optimizeStraightSegment(p, query, lookahead);
     ASSERT_FALSE(trajectory.empty());
     const double duration = trajectory.getTotalDuration();
     EXPECT_LT(trajectory.getPos(duration).x(), 6.0);
-    EXPECT_LT(trajectory.getVel(duration).norm(), 1e-6);
+    const double remaining = 6.0 - trajectory.getPos(duration).x();
+    EXPECT_NEAR(trajectory.getVel(duration).norm(), std::sqrt(4.0 * remaining), 1e-6);
   }
+}
+
+TEST_F(PlanningBudgetTest, DetourNearGoalKeepsNonzeroTerminalSpeedEvenOnHotStart)
+{
+  setTime(10.0);
+  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  auto query = std::make_shared<ClearanceQuery>(&costmap);
+  const auto path = makePath({{1, 1}, {2, 1}, {3, 1}, {4, 1}, {4, 4}, {3, 4}, {3, 1.8}});
+  for (bool hot_start : {false, true}) {
+    MincoPlanner p;
+    MincoPlannerTestPeer::initialize(p, node, false);
+    if (hot_start) {
+      MincoPlannerTestPeer::readyCandidate(p, false, 5.0, 0.8, 0.0, 1.0);
+      ASSERT_EQ(p.planAsync(geometry_msgs::msg::PoseStamped{}, geometry_msgs::msg::PoseStamped{}, false),
+        std::optional(MincoPlanner::PlanOutcome::COMMITTED));
+    }
+    const auto trajectory = MincoPlannerTestPeer::optimizePath(p, query, 2.0, path);
+    ASSERT_FALSE(trajectory.empty());
+    const double duration = trajectory.getTotalDuration();
+    EXPECT_NEAR(trajectory.getPos(duration).x(), 3.0, 1e-6);
+    EXPECT_NEAR(trajectory.getPos(duration).y(), 1.0, 1e-6);
+    const double start_speed = hot_start ? 0.8 : 1.0;
+    EXPECT_NEAR(trajectory.getVel(0.0).x(), start_speed, 1e-6);
+    EXPECT_NEAR(trajectory.getVel(duration).x(), std::sqrt(start_speed * start_speed + 8.0), 1e-6);
+  }
+}
+
+TEST_F(PlanningBudgetTest, ShortLocalPathLimitsReachableTerminalSpeed)
+{
+  setTime(10.0);
+  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  MincoPlanner p;
+  MincoPlannerTestPeer::initialize(p, node, false);
+  const auto trajectory = MincoPlannerTestPeer::optimizePath(
+    p, std::make_shared<ClearanceQuery>(&costmap), 0.5, makePath({{1, 1}, {1.5, 1}, {10, 1}}));
+  ASSERT_FALSE(trajectory.empty());
+  EXPECT_NEAR(trajectory.getVel(trajectory.getTotalDuration()).x(), std::sqrt(3.0), 1e-6);
+}
+
+TEST_F(PlanningBudgetTest, TurningLocalEndpointRespectsLastSegmentSpeedLimit)
+{
+  setTime(10.0);
+  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  MincoPlanner p;
+  MincoPlannerTestPeer::initialize(p, node, false);
+  const auto path = makePath({{1, 1},
+    {2, 1},
+    {3, 1},
+    {4, 1},
+    {4, 2},
+    {4, 3},
+    {4, 4},
+    {5, 4},
+    {6, 4},
+    {7, 4},
+    {8, 4},
+    {9, 4},
+    {10, 4}});
+  const auto trajectory =
+    MincoPlannerTestPeer::optimizePath(p, std::make_shared<ClearanceQuery>(&costmap), 6.5, path);
+  ASSERT_FALSE(trajectory.empty());
+  const double end_speed = trajectory.getVel(trajectory.getTotalDuration()).norm();
+  EXPECT_GT(end_speed, 0.1);
+  EXPECT_LT(end_speed, 2.99);
+}
+
+TEST_F(PlanningBudgetTest, TimeAllocationUsesTheRequestedTerminalSpeed)
+{
+  MincoPlanner p;
+  // L=2, v_start=1, a=2, v_end=3: uniform acceleration takes 1 s.
+  EXPECT_NEAR(MincoPlannerTestPeer::allocateSingleSegment(p, 3.0), 1.0, 1e-9);
+  EXPECT_GT(MincoPlannerTestPeer::allocateSingleSegment(p, 0.0), 1.0);
+  EXPECT_DOUBLE_EQ(utils::ComputeNextSpeed(1.0, 2.0, 0.0, 2.0, 3.0, 0.5), 0.5);
+  EXPECT_DOUBLE_EQ(utils::ComputeNextSpeed(1.0, 2.0, 0.0, 2.0, 3.0, 0.0), 0.0);
 }
 
 TEST_F(PlanningBudgetTest, FinalGoalUsesZeroTerminalVelocity)

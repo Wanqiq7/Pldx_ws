@@ -64,7 +64,13 @@ LocalPathSeed LocalPathProcessor::buildSeed(
   Eigen::Vector3d global_goal(global_path.back().pose.position.x, global_path.back().pose.position.y, 0.0);
   Eigen::Vector3d cur_pos(current_pose.pose.position.x, current_pose.pose.position.y, 0.0);
 
-  return finishSeed(extractLocalPath(global_path, cur_pos), global_goal, mode_context);
+  size_t global_start_index = 0U;
+  auto path = extractLocalPath(global_path, cur_pos, global_start_index);
+  auto seed = finishSeed(std::move(path), global_goal, mode_context);
+  if (seed.valid) {
+    seed.global_end_index = global_start_index + seed.dense_path.size() - 1U;
+  }
+  return seed;
 }
 
 LocalPathSeed LocalPathProcessor::buildSeedFromHandoff(
@@ -229,9 +235,12 @@ LocalPathSeed LocalPathProcessor::finishSeed(std::vector<Eigen::Vector3d> path,
 }
 
 std::vector<Eigen::Vector3d> LocalPathProcessor::extractLocalPath(
-  const std::vector<geometry_msgs::msg::PoseStamped> & global_path, const Eigen::Vector3d & cur_pos) const
+  const std::vector<geometry_msgs::msg::PoseStamped> & global_path,
+  const Eigen::Vector3d & cur_pos,
+  size_t & global_start_index) const
 {
   std::vector<Eigen::Vector3d> local_segment;
+  global_start_index = 0U;
   if (global_path.empty()) {
     return local_segment;
   }
@@ -249,6 +258,7 @@ std::vector<Eigen::Vector3d> LocalPathProcessor::extractLocalPath(
     }
   }
 
+  global_start_index = start_idx;
   double accum_dist = 0.0;
   local_segment.push_back(
     Eigen::Vector3d(global_path[start_idx].pose.position.x, global_path[start_idx].pose.position.y, 0.0));
