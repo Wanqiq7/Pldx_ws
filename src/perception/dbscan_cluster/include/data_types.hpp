@@ -8,6 +8,8 @@ namespace DBSCANCluster {
 struct Detected_Obj
 {
   int track_id = -1;
+  int point_count = 0;
+  Eigen::Matrix2f covariance = Eigen::Matrix2f::Identity();
   Eigen::Vector3f centroid = Eigen::Vector3f::Zero();
   Eigen::Vector3f size = Eigen::Vector3f::Zero();
   Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
@@ -16,7 +18,6 @@ struct Detected_Obj
   float vy = 0.0f;
   float speed = 0.0f;
   bool dynamic_confirmed = false;
-
 };
 
 }  // namespace DBSCANCluster

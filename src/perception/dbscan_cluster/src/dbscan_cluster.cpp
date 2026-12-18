@@ -247,6 +247,7 @@ void DBSCANClusterAlg::clusterSegment(const pcl::PointCloud<pcl::PointXYZ>::Ptr 
     const float height = std::max(0.01f, max_z - min_z);
 
     Detected_Obj obj;
+    obj.point_count = static_cast<int>(cluster->size());
     obj.centroid = Eigen::Vector3f(center_xy.x(), center_xy.y(), 0.5f * (min_z + max_z));
     obj.size = Eigen::Vector3f(std::max(0.01f, length), std::max(0.01f, width), height);
     obj.orientation = Eigen::Quaternionf(basis);

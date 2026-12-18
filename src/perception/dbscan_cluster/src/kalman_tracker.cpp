@@ -44,10 +44,12 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
   Eigen::Matrix<float, 6, 6> F = Eigen::Matrix<float, 6, 6>::Identity();
   F(0, 2) = dt;
   F(1, 3) = dt;
-  F(0, 4) = dt2_half;
-  F(1, 5) = dt2_half;
-  F(2, 4) = dt;
-  F(3, 5) = dt;
+  if (!config_.constant_velocity) {
+    F(0, 4) = dt2_half;
+    F(1, 5) = dt2_half;
+    F(2, 4) = dt;
+    F(3, 5) = dt;
+  }
 
   Eigen::Matrix<float, 2, 6> H;
   H.setZero();
@@ -160,6 +162,8 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
     obj.centroid.x() = track.position.x();
     obj.centroid.y() = track.position.y();
     obj.track_id = track.id;
+    track.z = obj.centroid.z();
+    obj.covariance = track.covariance.topLeftCorner<2, 2>();
     obj.vx = track.state(2);
     obj.vy = track.state(3);
     obj.speed = std::sqrt(obj.vx * obj.vx + obj.vy * obj.vy);
@@ -229,6 +233,7 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
 
     TrackedObject new_track;
     new_track.id = next_track_id_++;
+    new_track.z = current_objects[obj_idx].centroid.z();
     new_track.state << current_objects[obj_idx].centroid.x(), current_objects[obj_idx].centroid.y(), 0.0f,
       0.0f, 0.0f, 0.0f;
     new_track.position = new_track.state.head<2>();
@@ -254,6 +259,8 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
   for (size_t trk_idx = 0; trk_idx < prev_track_count; ++trk_idx) {
     if (!track_assigned[trk_idx]) {
       tracked_objects_[trk_idx].missed_frames++;
+      if (config_.constant_velocity)
+        continue;
       // Dampen kinematics during temporary miss to avoid over-leading predictions.
       tracked_objects_[trk_idx].state(2) *= 0.7f;
       tracked_objects_[trk_idx].state(3) *= 0.7f;
@@ -273,7 +280,7 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
 
     Detected_Obj predicted_obj;
     predicted_obj.track_id = track.id;
-    predicted_obj.centroid = Eigen::Vector3f(track.state(0), track.state(1), 0.2f);
+    predicted_obj.centroid = Eigen::Vector3f(track.state(0), track.state(1), track.z);
     predicted_obj.size = track.size;
     predicted_obj.orientation = track.orientation;
     predicted_obj.vx = track.state(2);
