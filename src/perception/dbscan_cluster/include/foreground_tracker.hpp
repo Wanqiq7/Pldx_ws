@@ -1,20 +1,23 @@
 #pragma once
 #include <Eigen/Geometry>
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace DBSCANCluster {
 struct Track
 {
   int id{};
-  double hit_stamp{};
+  double hitStamp{};
   Eigen::Vector3d position;
   Eigen::Vector2d velocity;
   Eigen::Vector3d size;
   Eigen::Quaterniond orientation;
   Eigen::Matrix2d covariance;
   bool confirmed{};
+  double firstHit{};
 };
 
 struct TrackSnapshot
@@ -23,6 +26,9 @@ struct TrackSnapshot
   double stamp{};
   bool valid{};
   std::vector<Track> tracks;
+  uint64_t instance{}, epoch{}, mapSequence{};
+  std::string frame;
+  std::array<float, 72> coverage{};
 };
 
 // One writer. Tracks always refer to the last measured box, never a synthetic hit.

@@ -16,7 +16,7 @@ struct ForegroundTracker::Impl
     config.r_pos_x = config.r_pos_y = 0.016f;
     config.q_pos_x = config.q_pos_y = 0.0002f;
     config.q_vel_x = config.q_vel_y = 0.0003f;
-    config.constant_velocity = true;
+    config.constantVelocity = true;
     config.dt_default = 0.2f;
     filter.configure(config);
   }
@@ -46,7 +46,11 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
     impl_->last.sequence = sequence;
     return update(generation, stamp, origin, hits);
   }
-  TrackSnapshot result{generation, prev.sequence + 1, stamp, true, {}};
+  TrackSnapshot result;
+  result.generation = generation;
+  result.sequence = prev.sequence + 1;
+  result.stamp = stamp;
+  result.valid = true;
   auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
   cloud->reserve(hits.size());
   for (const auto & p : hits) {
@@ -72,7 +76,7 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
                   objects.end(),
                   [&](auto & obj) {
                     const float distance = obj.centroid.template head<2>().norm();
-                    return obj.point_count < (distance < 2.f ? 8 : 4);
+                    return obj.pointCount < (distance < 2.f ? 8 : 4);
                   }),
     objects.end());
   for (auto & obj : objects)
@@ -88,10 +92,14 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
       obj.size.cast<double>(),
       obj.orientation.cast<double>(),
       obj.covariance.cast<double>(),
-      obj.dynamic_confirmed});
+      obj.dynamic_confirmed,
+      stamp});
+    for (const auto & prior : prev.tracks)
+      if (prior.id == obj.track_id && stamp - prior.hitStamp <= .30)
+        result.tracks.back().firstHit = prior.firstHit;
   }
   for (const auto & old : prev.tracks) {
-    if (stamp - old.hit_stamp <= 0.50 &&
+    if (stamp - old.hitStamp <= 0.50 &&
         std::none_of(result.tracks.begin(), result.tracks.end(), [&](const auto & track) {
           return track.id == old.id;
         }))

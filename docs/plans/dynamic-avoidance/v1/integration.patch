@@ -1,5 +1,5 @@
 diff --git a/src/navigation/minco_controller/include/minco_controller/minco_mpc_controller.hpp b/src/navigation/minco_controller/include/minco_controller/minco_mpc_controller.hpp
-index 3f1304bb..f5e9239e 100644
+index 3f1304bb..d5e95d5b 100644
 --- a/src/navigation/minco_controller/include/minco_controller/minco_mpc_controller.hpp
 +++ b/src/navigation/minco_controller/include/minco_controller/minco_mpc_controller.hpp
 @@ -18,6 +18,7 @@
@@ -18,33 +18,37 @@ index 3f1304bb..f5e9239e 100644
    bool getLatestOdom(nav_msgs::msg::Odometry & out) const;
 
  private:
-@@ -110,6 +112,9 @@ private:
+@@ -110,6 +112,10 @@ private:
    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr mpc_real_path_pub_;
    rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_mpc_pub_;
    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr execution_pub_;
 +  std::shared_ptr<ros_interfaces::DynamicExecution> guard_;
-+  rclcpp::TimerBase::SharedPtr guard_watchdog_;
-+  double last_control_stamp_{0.};
++  rclcpp::TimerBase::SharedPtr guardWatchdog_;
++  double lastControlStamp_{0.};
++  bool guardTrace_{false};
    bool execution_enabled_{false};
    bool planning_failed_{false};
    uint64_t reference_version_{0};
 diff --git a/src/navigation/minco_controller/src/minco_mpc_controller.cpp b/src/navigation/minco_controller/src/minco_mpc_controller.cpp
-index aa537c1c..cd125884 100644
+index aa537c1c..8631b5fb 100644
 --- a/src/navigation/minco_controller/src/minco_mpc_controller.cpp
 +++ b/src/navigation/minco_controller/src/minco_mpc_controller.cpp
-@@ -126,6 +126,21 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
+@@ -126,6 +126,24 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
 
    auto node = parent.lock();
    logger_ = node->get_logger();
 +  guard_ = ros_interfaces::DynamicExecution::forNode(node, false);
 +  if (guard_) {
++    std::string prefix;
++    node->get_parameter_or("planner_prefix", prefix, std::string("planner"));
++    node->get_parameter_or(prefix + ".dynamic_avoidance.trace", guardTrace_, false);
 +    // A missing pose can prevent the executor from invoking the control loop.
-+    guard_watchdog_ = node->create_wall_timer(std::chrono::milliseconds(20), [this] {
++    guardWatchdog_ = node->create_wall_timer(std::chrono::milliseconds(20), [this] {
 +      auto owner = node_.lock();
 +      std::lock_guard<std::mutex> lock(data_mtx_);
 +      if (!owner || !execution_enabled_)
 +        return;
-+      const double gap = owner->now().seconds() - last_control_stamp_;
++      const double gap = owner->now().seconds() - lastControlStamp_;
 +      if (gap < 0. || gap > .06) {
 +        guard_->revoke();
 +        publishZeroCommand();
@@ -54,16 +58,16 @@ index aa537c1c..cd125884 100644
 
    global_frame_ = global_frame.empty() ? "camera_init" : std::move(global_frame);
    base_frame_ = base_frame.empty() ? "base_link_fake" : std::move(base_frame);
-@@ -267,6 +282,8 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
+@@ -267,6 +285,8 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
  void MincoMpcController::cleanup()
  {
    reset();
-+  guard_watchdog_.reset();
++  guardWatchdog_.reset();
 +  guard_.reset();
    execution_pub_.reset();
    mpc_perf_monitor_.close();
    opt_path_sub_.reset();
-@@ -305,6 +322,15 @@ bool MincoMpcController::cancel()
+@@ -305,6 +325,15 @@ bool MincoMpcController::cancel()
  bool MincoMpcController::getLatestOdom(nav_msgs::msg::Odometry & out) const
  {
    std::lock_guard<std::mutex> lk(data_mtx_);
@@ -79,7 +83,7 @@ index aa537c1c..cd125884 100644
    if (!latest_odom_) {
      return false;
    }
-@@ -312,9 +338,20 @@ bool MincoMpcController::getLatestOdom(nav_msgs::msg::Odometry & out) const
+@@ -312,9 +341,20 @@ bool MincoMpcController::getLatestOdom(nav_msgs::msg::Odometry & out) const
    return true;
  }
 
@@ -100,7 +104,7 @@ index aa537c1c..cd125884 100644
    execution_enabled_ = false;
    planning_failed_ = false;
    ++reference_version_;
-@@ -653,6 +690,14 @@ bool MincoMpcController::buildReferenceFromOptPath(
+@@ -653,6 +693,14 @@ bool MincoMpcController::buildReferenceFromOptPath(
    const bool stationary = std::all_of(cmds.begin(), cmds.end(), [&](const auto & cmd) {
      return std::hypot(cmd.position.x - first.x, cmd.position.y - first.y) < 1e-3;
    });
@@ -115,14 +119,23 @@ index aa537c1c..cd125884 100644
    if (opt->terminal_pose) {
      current_idx_float = 0.0;
    }
-@@ -849,17 +894,33 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
+@@ -832,6 +880,8 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
+     throw NoValidControl("MincoPlanner gave up on the current goal");
+   }
+   auto finish = [&](geometry_msgs::msg::TwistStamped out_cmd, bool success, const std::string &) {
++    uint32_t publishedId{};
++    double publishedReference{}, publishedTime{}, publishedProgress{};
+     // Serialize the final output with cancel()/BLOCK and reference replacement.
+     // A cancellation during solve cannot be followed by an old nonzero command.
+     {
+@@ -849,19 +899,51 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
          out_cmd.twist = geometry_msgs::msg::Twist{};
          success = false;
        }
 -      if (success) {
 +      if (success)
          applyTunnelCommandPolicy(out_cmd.twist);
-+      last_control_stamp_ = finish_now.seconds();
++      lastControlStamp_ = finish_now.seconds();
 +      const auto publish = [&](bool permitted) {
 +        if (!permitted) {
 +          success = false;
@@ -140,11 +153,17 @@ index aa537c1c..cd125884 100644
 +        const auto id = latest_opt_path_->cmds.front().trajectory_id;
 +        guard_->publish(id,
 +          rclcpp::Time(latest_opt_path_->header.stamp).seconds(),
-+          last_control_stamp_,
++          lastControlStamp_,
 +          tracked_ref_idx_ / mpc_config_.planner_freq,
 +          out_cmd.twist.linear.x,
 +          out_cmd.twist.linear.y,
 +          publish);
++        if (guardTrace_ && success) {
++          publishedId = id;
++          publishedReference = rclcpp::Time(latest_opt_path_->header.stamp).seconds();
++          publishedTime = lastControlStamp_;
++          publishedProgress = tracked_ref_idx_ / mpc_config_.planner_freq;
++        }
        } else {
 -        last_qp_control_.setZero();
 -      }
@@ -156,7 +175,19 @@ index aa537c1c..cd125884 100644
 +        publish(success && !guard_);
        }
      }
++    if (publishedId)
++      RCLCPP_INFO(logger_,
++        "[GuardCommand] t=%.6f id=%u reference=%.6f progress=%.6f vx=%.8f vy=%.8f wz=%.8f",
++        publishedTime,
++        publishedId,
++        publishedReference,
++        publishedProgress,
++        out_cmd.twist.linear.x,
++        out_cmd.twist.linear.y,
++        out_cmd.twist.angular.z);
      if (perf) {
+       perf->success = success;
+       perf->cycle_time_ms =
 diff --git a/src/navigation/minco_planner/CMakeLists.txt b/src/navigation/minco_planner/CMakeLists.txt
 index ed09846c..baee7d9f 100755
 --- a/src/navigation/minco_planner/CMakeLists.txt
@@ -227,7 +258,7 @@ index a9594779..f480461a 100644
    bool checkTrajectory(const traj_opt::Trajectory & traj, double start_time = 0.0) const;
    double getDistance(const Eigen::Vector3d & pos) const;
 diff --git a/src/navigation/minco_planner/include/minco_core/minco_fsm.hpp b/src/navigation/minco_planner/include/minco_core/minco_fsm.hpp
-index 828edbd4..36982bc8 100644
+index 828edbd4..e1aa50c1 100644
 --- a/src/navigation/minco_planner/include/minco_core/minco_fsm.hpp
 +++ b/src/navigation/minco_planner/include/minco_core/minco_fsm.hpp
 @@ -18,6 +18,8 @@ public:
@@ -239,18 +270,20 @@ index 828edbd4..36982bc8 100644
      RECOVERING,
      FAILED,  // Recovery attempts exhausted; waits for a new goal or cancellation.
    };
-@@ -68,6 +70,9 @@ private:
+@@ -68,6 +70,11 @@ private:
    bool stop_published_{false};
    bool goal_stop_published_{false};
    double emer_stop_start_time_{0.0};
-+  double stop_since_{-1.0};
-+  double last_stop_sample_{-1.0};
-+  double hold_retry_{0.0};
++  double stopSince_{-1.0};
++  double lastStopSample_{-1.0};
++  double holdRetry_{0.0};
++  unsigned holdAttempts_{};
++  bool globalRetried_{};
    Eigen::Vector2d current_escape_vel_{0.0, 0.0};
    // Reset by a new goal, cancellation or a committed reference only, never by
    // RecoverServer::reset(), so repeated escape cycles stay bounded.
 diff --git a/src/navigation/minco_planner/include/minco_core/minco_planner.hpp b/src/navigation/minco_planner/include/minco_core/minco_planner.hpp
-index 26c9dcb1..f027ae6a 100644
+index 26c9dcb1..2bce5cd5 100644
 --- a/src/navigation/minco_planner/include/minco_core/minco_planner.hpp
 +++ b/src/navigation/minco_planner/include/minco_core/minco_planner.hpp
 @@ -20,6 +20,7 @@ namespace minco_planner {
@@ -267,8 +300,8 @@ index 26c9dcb1..f027ae6a 100644
    // Accessors for FSM
 +  bool guarding() const;
 +  bool mayAdvanceWaypoint() const;
-+  bool guardBlocked() const { return guard_blocked_; }
-+  bool shouldRefreshGuard() const { return guard_refresh_; }
++  bool guardBlocked() const { return guardBlocked_; }
++  bool shouldRefreshGuard() const { return guardRefresh_; }
 +  bool stoppedSample(double & stamp, double previous) const;
 +  double holdTimeout() const;
 +  void beginBraking();
@@ -283,10 +316,10 @@ index 26c9dcb1..f027ae6a 100644
 +    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, const std::string & prefix, double collision);
 +  bool checkGuard(const traj_opt::Trajectory & traj, uint32_t id, double stamp, bool candidate);
 +  std::shared_ptr<DynamicGuard> dynamic_guard_;
-+  bool guard_blocked_{false}, guard_refresh_{false};
-+  uint64_t request_generation_{0}, active_generation_{0};
-+  uint64_t clear_generation_{0}, clear_sequence_{0};
-+  bool guard_trace_{false};
++  bool guardBlocked_{false}, guardRefresh_{false};
++  uint64_t requestGeneration_{0}, activeGeneration_{0};
++  uint64_t clearGeneration_{0}, clearSequence_{0};
++  bool guardTrace_{false};
    bool getChassisState(ros_interfaces::ChassisWorldState & state) const;
    bool PlanGlobalPath(
      const geometry_msgs::msg::PoseStamped & start, const geometry_msgs::msg::PoseStamped & goal);
@@ -304,7 +337,7 @@ index 5ea043a1..54e601b9 100755
    <test_depend>ament_cmake_gtest</test_depend>
 
 diff --git a/src/navigation/minco_planner/src/minco_core/components/trajectory_safety_checker.cpp b/src/navigation/minco_planner/src/minco_core/components/trajectory_safety_checker.cpp
-index ae5fee33..4469c32d 100644
+index ae5fee33..1e382eba 100644
 --- a/src/navigation/minco_planner/src/minco_core/components/trajectory_safety_checker.cpp
 +++ b/src/navigation/minco_planner/src/minco_core/components/trajectory_safety_checker.cpp
 @@ -1,4 +1,5 @@
@@ -327,7 +360,7 @@ index ae5fee33..4469c32d 100644
 +  if (!(duration > 0 && std::isfinite(duration) && progress >= 0 && progress <= duration + .05 &&
 +        horizon > 0 && horizon <= view.remaining() + 1e-6))
 +    return false;
-+  if (view.snapshot.tracks.empty())
++  if (view.snapshot.tracks.empty() && view.occluded.empty())
 +    return true;
 +  const double slack = view.config.delay;
 +  auto sweep = [&](auto && self, const Curve & curve, double begin, double end) -> bool {
@@ -377,10 +410,10 @@ index ae5fee33..4469c32d 100644
  {
    if (!pos.allFinite() || !ensureQueryAvailable()) {
 diff --git a/src/navigation/minco_planner/src/minco_core/minco_fsm.cpp b/src/navigation/minco_planner/src/minco_core/minco_fsm.cpp
-index 36faa65e..50c5fa15 100644
+index 36faa65e..210187f7 100644
 --- a/src/navigation/minco_planner/src/minco_core/minco_fsm.cpp
 +++ b/src/navigation/minco_planner/src/minco_core/minco_fsm.cpp
-@@ -59,6 +59,14 @@ void MincoFsm::callMainFsmOnce()
+@@ -59,6 +59,16 @@ void MincoFsm::callMainFsmOnce()
    geometry_msgs::msg::PoseStamped current_pose;
    const bool has_odom = planner_->getRobotPose(current_pose);
 
@@ -388,14 +421,16 @@ index 36faa65e..50c5fa15 100644
 +      state_ != State::HOLDING && (planner_->guardBlocked() || !has_odom)) {
 +    planner_->beginBraking();
 +    emer_stop_start_time_ = planner_->nowSeconds();
-+    stop_since_ = last_stop_sample_ = -1.;
++    holdAttempts_ = 0;
++    globalRetried_ = false;
++    stopSince_ = lastStopSample_ = -1.;
 +    changeState("DYNAMIC_GUARD", State::BRAKING);
 +  }
 +
    switch (state_) {
    case State::INIT: {
      if (!has_odom) {
-@@ -118,6 +126,10 @@ void MincoFsm::callMainFsmOnce()
+@@ -118,6 +128,10 @@ void MincoFsm::callMainFsmOnce()
        return;
      }
      if (*result == MincoPlanner::PlanOutcome::INFEASIBLE || *result == MincoPlanner::PlanOutcome::UNSAFE) {
@@ -406,7 +441,7 @@ index 36faa65e..50c5fa15 100644
        handle_generate_replan_failure("GEN_STUCK_TRIGGER_RECOVERING", "GENERATE_RECOVERY_FAIL");
        return;
      }
-@@ -156,6 +168,10 @@ void MincoFsm::callMainFsmOnce()
+@@ -156,6 +170,10 @@ void MincoFsm::callMainFsmOnce()
        last_replan_time_ = now_s;
      }
 
@@ -417,7 +452,7 @@ index 36faa65e..50c5fa15 100644
      if (!need_replan) {
        return;
      }
-@@ -174,6 +190,11 @@ void MincoFsm::callMainFsmOnce()
+@@ -174,6 +192,11 @@ void MincoFsm::callMainFsmOnce()
          return;
        }
 
@@ -429,7 +464,7 @@ index 36faa65e..50c5fa15 100644
        if (!can_follow_old_trajectory) {
          planner_->invalidateTrajectory();
        }
-@@ -238,6 +259,53 @@ void MincoFsm::callMainFsmOnce()
+@@ -238,6 +261,63 @@ void MincoFsm::callMainFsmOnce()
      return;
    }
 
@@ -443,30 +478,40 @@ index 36faa65e..50c5fa15 100644
 +    // A timer tick is not an odometry sample. A gap, motion or a clock reset
 +    // breaks the entire stationary interval, including while a plan is pending.
 +    double sample = 0.;
-+    if (!has_odom || !planner_->stoppedSample(sample, last_stop_sample_) || sample < last_stop_sample_) {
-+      stop_since_ = last_stop_sample_ = -1.;
++    if (!has_odom || !planner_->stoppedSample(sample, lastStopSample_) || sample < lastStopSample_) {
++      stopSince_ = lastStopSample_ = -1.;
 +      if (state_ == State::HOLDING) {
 +        planner_->invalidateTrajectory();
 +        changeState("CHASSIS_CHANGED", State::BRAKING);
 +      }
 +      return;
 +    }
-+    if (sample == last_stop_sample_)
++    if (sample == lastStopSample_)
 +      return;
-+    last_stop_sample_ = sample;
-+    if (stop_since_ < 0.)
-+      stop_since_ = sample;
-+    if (sample - stop_since_ < .20)
++    lastStopSample_ = sample;
++    if (stopSince_ < 0.)
++      stopSince_ = sample;
++    if (sample - stopSince_ < .20)
 +      return;
 +    if (state_ == State::BRAKING) {
 +      changeState("MEASURED_STOP", State::HOLDING);
-+      hold_retry_ = now;
++      holdRetry_ = now;
 +    }
-+    if (now < hold_retry_)
++    if (now < holdRetry_)
 +      return;
-+    const auto result = planner_->planAsync(current_pose, goal_, true);
++    if (holdAttempts_ >= 32) {
++      failGoal("DYNAMIC_RETRY_LIMIT");
++      return;
++    }
++    // Try a local restart first. Escalate once, then reuse that guide.
++    const bool global = !globalRetried_ && now - emer_stop_start_time_ >= 1.;
++    const auto result = planner_->planAsync(current_pose, goal_, global);
 +    if (!result)
 +      return;
++    if (*result != MincoPlanner::PlanOutcome::TIMEOUT) {
++      ++holdAttempts_;
++      globalRetried_ |= global;
++    }
 +    if (*result == MincoPlanner::PlanOutcome::COMMITTED) {
 +      recovery_server_->onReplanSuccess();
 +      recovery_attempts_ = 0;
@@ -475,7 +520,7 @@ index 36faa65e..50c5fa15 100644
 +      last_replan_time_ = now - 1.;
 +      changeState("DYNAMIC_CLEAR", State::FOLLOW_TRAJ);
 +    } else {
-+      hold_retry_ = now + .20;
++      holdRetry_ = now + .20;
 +    }
 +    return;
 +  }
@@ -483,7 +528,7 @@ index 36faa65e..50c5fa15 100644
    case State::RECOVERING: {
      if (!has_odom) {
        return;
-@@ -352,6 +420,10 @@ namespace {
+@@ -352,6 +432,10 @@ namespace {
      return "GENERATE_TRAJ";
    case MincoFsm::State::FOLLOW_TRAJ:
      return "FOLLOW_TRAJ";
@@ -494,7 +539,7 @@ index 36faa65e..50c5fa15 100644
    case MincoFsm::State::RECOVERING:
      return "RECOVERING";
    case MincoFsm::State::FAILED:
-@@ -383,7 +455,8 @@ void MincoFsm::failGoal(const char * caller)
+@@ -383,7 +467,8 @@ void MincoFsm::failGoal(const char * caller)
    changeState(caller, State::FAILED);
    planner_->invalidateTrajectory(true);
    std::cerr << "[MincoFSM] [" << (caller ? caller : "?") << "] goal failed after "
@@ -504,7 +549,7 @@ index 36faa65e..50c5fa15 100644
  }
 
  void MincoFsm::changeState(const char * caller, State new_state, bool reference_revoked)
-@@ -403,7 +476,10 @@ void MincoFsm::changeState(const char * caller, State new_state, bool reference_
+@@ -403,7 +488,10 @@ void MincoFsm::changeState(const char * caller, State new_state, bool reference_
      planner_->clearRecoveryDebugVisualization();
    }
 
@@ -517,7 +562,7 @@ index 36faa65e..50c5fa15 100644
    // std::cout << "[MincoFSM] [" << (caller ? caller : "?") << "] change state from ["
    //           << StateToString(state_) << "] to [" << StateToString(new_state) << "]" << std::endl;
 diff --git a/src/navigation/minco_planner/src/minco_core/minco_planner.cpp b/src/navigation/minco_planner/src/minco_core/minco_planner.cpp
-index e4be5bf2..af20b3d2 100644
+index e4be5bf2..fd2a487a 100644
 --- a/src/navigation/minco_planner/src/minco_core/minco_planner.cpp
 +++ b/src/navigation/minco_planner/src/minco_core/minco_planner.cpp
 @@ -1,5 +1,6 @@
@@ -633,7 +678,7 @@ index e4be5bf2..af20b3d2 100644
 -    ++planning_version_;
 +    if (guarding()) {
 +      invalidateTrajectory();
-+      guard_blocked_ = guard_refresh_ = false;
++      guardBlocked_ = guardRefresh_ = false;
 +    } else {
 +      ++planning_version_;
 +    }
@@ -645,7 +690,7 @@ index e4be5bf2..af20b3d2 100644
      outcome = PlanOutcome::UNSAFE;
    }
 +  const auto stamp = node_.lock()->now();
-+  if (outcome == PlanOutcome::COMMITTED &&
++  if (outcome == PlanOutcome::COMMITTED && guarding() &&
 +      !checkGuard(candidate_->position, opt_trajectory_id_ + 1, stamp.seconds(), true)) {
 +    outcome = PlanOutcome::UNSAFE;
 +  }
@@ -667,7 +712,7 @@ index e4be5bf2..af20b3d2 100644
    auto candidate = std::move(*candidate_);
    candidate_.reset();
 -  const auto stamp = node_.lock()->now();
-+  guard_blocked_ = false;
++  guardBlocked_ = false;
    candidate.command.header.stamp = stamp;
    const uint32_t id = ++opt_trajectory_id_;
    for (auto & cmd : candidate.command.cmds) {
@@ -676,7 +721,7 @@ index e4be5bf2..af20b3d2 100644
      PlanningDeadline::Clock::now() + std::chrono::duration_cast<PlanningDeadline::Clock::duration>(
                                         std::chrono::duration<double>(planning_budget_sec_));
 +  if (dynamic_guard_)
-+    request_generation_ = dynamic_guard_->generation();
++    requestGeneration_ = dynamic_guard_->generation();
    pending_planning_request_ = PlanningRequest{current_pose, goal, global_search, version, deadline};
    planning_cv_.notify_one();
  }
@@ -686,11 +731,11 @@ index e4be5bf2..af20b3d2 100644
    // time alone cannot prove that an earlier interval is behind the robot.
 -  return safety_checker_->checkTrajectory(traj_snapshot);
 +  return safety_checker_->checkTrajectory(traj_snapshot) &&
-+         checkGuard(traj_snapshot, opt_trajectory_id_, traj_snapshot.start_WT, false);
++         (!guarding() || checkGuard(traj_snapshot, opt_trajectory_id_, traj_snapshot.start_WT, false));
  }
 
  bool MincoPlanner::checkCollision(const traj_opt::Trajectory & traj)
-@@ -2254,7 +2310,10 @@ void MincoPlanner::safetyTimerCallback()
+@@ -2254,14 +2310,25 @@ void MincoPlanner::safetyTimerCallback()
    }
    if (!safe) {
      // Do not wait for the next optimization attempt to stop an unsafe reference.
@@ -702,7 +747,24 @@ index e4be5bf2..af20b3d2 100644
      return;
    }
    // A missing trajectory is not a new safety certificate.
-@@ -2358,6 +2417,8 @@ void MincoPlanner::invalidateTrajectory(bool planning_failed)
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  if (has_last_traj_) {
++  traj_opt::Trajectory diagnostic;
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!has_last_traj_)
++      return;
+     is_traj_safe_.store(true);
++    if (!dynamic_guard_ || guarding())
++      return;
++    diagnostic = last_traj_;
+   }
++  // Shadow work is deliberately outside both release and safety deadlines.
++  checkGuard(diagnostic, opt_trajectory_id_, diagnostic.start_WT, false);
+ }
+
+ void MincoPlanner::publishEmergencyStop(const geometry_msgs::msg::PoseStamped & current_pose)
+@@ -2358,6 +2425,8 @@ void MincoPlanner::invalidateTrajectory(bool planning_failed)
  {
    std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
    ++planning_version_;
@@ -712,7 +774,7 @@ index e4be5bf2..af20b3d2 100644
    // worker's path copy. A restart/new goal always requests a fresh global search.
    std::lock_guard<std::mutex> lk(mutex_);
 diff --git a/src/navigation/navi2_bringup/src/nav_executor_node.cpp b/src/navigation/navi2_bringup/src/nav_executor_node.cpp
-index eabd755d..9289a632 100644
+index eabd755d..3bc33726 100644
 --- a/src/navigation/navi2_bringup/src/nav_executor_node.cpp
 +++ b/src/navigation/navi2_bringup/src/nav_executor_node.cpp
 @@ -989,19 +989,31 @@ void NavExecutorNode::controlLoopTick()
@@ -726,8 +788,8 @@ index eabd755d..9289a632 100644
    geometry_msgs::msg::PoseStamped robot_pose;
 -  if (!lookupRobotPose(robot_pose)) {
 +  nav_msgs::msg::Odometry odom;
-+  const bool have_odom = controller_->getLatestOdom(odom);
-+  if (!lookupRobotPose(robot_pose) || (planner_->guarding() && !have_odom)) {
++  const bool haveOdom = controller_->getLatestOdom(odom);
++  if (!lookupRobotPose(robot_pose) || (planner_->guarding() && !haveOdom)) {
 +    if (planner_->guarding()) {
 +      controller_->stopForMissingState();
 +      if (publish_cmd_vel_nav_ && cmd_vel_nav_pub_) {
@@ -740,7 +802,7 @@ index eabd755d..9289a632 100644
 -  nav_msgs::msg::Odometry odom;
    geometry_msgs::msg::Twist chassis_twist;
 -  if (controller_->getLatestOdom(odom)) {
-+  if (have_odom) {
++  if (haveOdom) {
      chassis_twist = odom.twist.twist;
    }
 +  const bool advance = planner_->mayAdvanceWaypoint();
@@ -802,10 +864,18 @@ index dd577cd0..2580840b 100755
          target_link_libraries(test_field_centres ${library_name})
          ament_add_gtest(test_rog_map_visualization test/test_rog_map_visualization.cpp)
 diff --git a/src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp b/src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp
-index 9ea9a9cb..9a593db9 100644
+index 9ea9a9cb..21d5aea5 100644
 --- a/src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp
 +++ b/src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp
-@@ -46,6 +46,7 @@
+@@ -23,6 +23,7 @@
+
+ #include <cstddef>
+ #include <cstdint>
++#include <deque>
+ #include <vector>
+
+ #ifndef ROG_MAP_ROS_HPP
+@@ -46,6 +47,7 @@
  #include <rog_map/rog_map.h>
  #include <rog_map/rog_map_visualizer.hpp>
  #include <rog_map_ros/cloud_registered_crop_filter.hpp>
@@ -813,87 +883,128 @@ index 9ea9a9cb..9a593db9 100644
  #include <super_utils/color_msg_utils.hpp>
 
  #include <algorithm>
-@@ -162,6 +163,11 @@ class ROGMapROS : public ROGMap
+@@ -162,6 +164,13 @@ class ROGMapROS : public ROGMap
 
    ROGMapVisualizer::Publishers vm_;
 
-+  std::function<void(ForegroundObservation)> foreground_observer_;
-+  std::mutex stamped_pose_mutex_;
-+  double last_pose_stamp_{}, pc_pose_stamp_{};
-+  bool pc_frame_valid_{false};
++  std::function<void(ForegroundObservation)> foregroundObserver_;
++  std::mutex stampedPoseMutex_;
++  double pcPoseStamp_{};
++  std::deque<std::pair<double, Pose>> poseHistory_;
++  bool pcFrameValid_{false};
++  Vec3f pcSensor_{Vec3f::Zero()};
 +
    struct ROSCallback
    {
      rclcpp::CallbackGroup::SharedPtr odom_me_cbk_group, cloud_me_cbk_group, update_cbk_group,
-@@ -238,6 +244,9 @@ class ROGMapROS : public ROGMap
+@@ -238,6 +247,11 @@ class ROGMapROS : public ROGMap
      rc_.snapshot_stamp = rclcpp::Time(0, 0, RCL_ROS_TIME);
      rc_.viz_available = true;
      rc_.viz_pending = false;
-+    if (foreground_observer_) {
-+      foreground_observer_({});
++    if (foregroundObserver_) {
++      foregroundObserver_({});
 +    }
++    std::lock_guard<std::mutex> poseLock(stampedPoseMutex_);
++    poseHistory_.clear();
      resetForFrontendEpoch(Vec3f::Zero());
    }
 
-@@ -259,6 +268,9 @@ class ROGMapROS : public ROGMap
+@@ -259,12 +273,19 @@ class ROGMapROS : public ROGMap
      if (performance_monitor_) {
        performance_monitor_->recordOdom(now().seconds());
      }
-+    std::lock_guard<std::mutex> pose_lock(stamped_pose_mutex_);
-+    last_pose_stamp_ =
-+      odom_msg->header.frame_id == cfg_.frame_id ? rclcpp::Time(odom_msg->header.stamp).seconds() : 0.;
-     updateRobotState(std::make_pair(
-       Vec3f(odom_msg->pose.pose.position.x, odom_msg->pose.pose.position.y, odom_msg->pose.pose.position.z),
-       Quatf(odom_msg->pose.pose.orientation.w,
-@@ -286,7 +298,10 @@ class ROGMapROS : public ROGMap
+-    updateRobotState(std::make_pair(
+-      Vec3f(odom_msg->pose.pose.position.x, odom_msg->pose.pose.position.y, odom_msg->pose.pose.position.z),
+-      Quatf(odom_msg->pose.pose.orientation.w,
+-        odom_msg->pose.pose.orientation.x,
+-        odom_msg->pose.pose.orientation.y,
+-        odom_msg->pose.pose.orientation.z)));
++    std::lock_guard<std::mutex> poseLock(stampedPoseMutex_);
++    const auto & p = odom_msg->pose.pose;
++    Pose sample{Vec3f(p.position.x, p.position.y, p.position.z),
++      Quatf(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z)};
++    if (foregroundObserver_ && odom_msg->header.frame_id == cfg_.frame_id) {
++      double stamp = rclcpp::Time(odom_msg->header.stamp).seconds();
++      if (stamp > 0 && (poseHistory_.empty() || stamp > poseHistory_.back().first)) {
++        poseHistory_.emplace_back(stamp, sample);
++        if (poseHistory_.size() > 64)
++          poseHistory_.pop_front();
++      }
++    }
++    updateRobotState(sample);
+   }
+
+   void cloudCallback(sensor_msgs::msg::PointCloud2::UniquePtr cloud_msg)
+@@ -286,7 +307,28 @@ class ROGMapROS : public ROGMap
        }
        return;
      }
-+    std::unique_lock<std::mutex> pose_lock(stamped_pose_mutex_);
++    std::unique_lock<std::mutex> poseLock(stampedPoseMutex_);
      const RobotState robot_state = getRobotState();
-+    const double pose_stamp = last_pose_stamp_;
-+    pose_lock.unlock();
++    double poseStamp = 0.;
++    Vec3f sensor = robot_state.p;
++    if (!poseHistory_.empty()) {
++      const auto after = std::lower_bound(
++        poseHistory_.begin(), poseHistory_.end(), msg_stamp, [](const auto & p, double time) {
++          return p.first < time;
++        });
++      const auto & nearest = after == poseHistory_.end() ? poseHistory_.back() : *after;
++      sensor = nearest.second.first;
++      poseStamp = nearest.first;
++      if (after != poseHistory_.begin() && after != poseHistory_.end()) {
++        const auto & before = *std::prev(after);
++        if (after->first - before.first <= .08) {
++          const double u = (msg_stamp - before.first) / (after->first - before.first);
++          sensor = before.second.first + u * (after->second.first - before.second.first);
++          poseStamp = msg_stamp;
++        }
++      }
++    }
++    poseLock.unlock();
      if (!robot_state.rcv) {
        if (performance_monitor_) {
          performance_monitor_->recordCloudDropNoOdom();
-@@ -328,6 +343,8 @@ class ROGMapROS : public ROGMap
+@@ -328,6 +370,9 @@ class ROGMapROS : public ROGMap
      std::swap(rc_.pc, temp_pc);
      rc_.pc_pose = std::make_pair(robot_state.p, robot_state.q);
      rc_.pc_stamp = cloud_msg->header.stamp;
-+    pc_pose_stamp_ = pose_stamp;
-+    pc_frame_valid_ = cloud_msg->header.frame_id == cfg_.frame_id;
++    pcPoseStamp_ = poseStamp;
++    pcSensor_ = sensor;
++    pcFrameValid_ = cloud_msg->header.frame_id == cfg_.frame_id;
      rc_.pc_odom_age_ms = std::max(0.0, cbk_t - robot_state.rcv_time) * 1000.0;
      rc_.received_cloud = true;
      rc_.unfinished_frame_cnt++;
-@@ -338,7 +355,8 @@ class ROGMapROS : public ROGMap
+@@ -338,7 +383,9 @@ class ROGMapROS : public ROGMap
      PointCloud cloud;
      Pose pose;
      builtin_interfaces::msg::Time stamp;
 -    double odom_age_ms;
-+    double odom_age_ms, pose_stamp;
-+    bool frame_valid;
++    Vec3f sensor;
++    double odom_age_ms, poseStamp;
++    bool frameValid;
      {
        std::lock_guard<std::mutex> lock(rc_.updete_lock);
        if (!rc_.received_cloud) {
-@@ -358,6 +376,8 @@ class ROGMapROS : public ROGMap
+@@ -358,6 +405,9 @@ class ROGMapROS : public ROGMap
        std::swap(cloud, rc_.pc);
        pose = rc_.pc_pose;
        stamp = rc_.pc_stamp;
-+      pose_stamp = pc_pose_stamp_;
-+      frame_valid = pc_frame_valid_;
++      poseStamp = pcPoseStamp_;
++      sensor = pcSensor_;
++      frameValid = pcFrameValid_;
        odom_age_ms = rc_.pc_odom_age_ms;
        rc_.unfinished_frame_cnt = 0;
      }
-@@ -369,7 +389,38 @@ class ROGMapROS : public ROGMap
+@@ -369,7 +419,39 @@ class ROGMapROS : public ROGMap
      if (performance_monitor_) {
        performance_monitor_->recordValidCloud(odom_age_ms);
      }
-+    const auto previous = foreground_observer_ ? query_->snapshot() : nullptr;
++    const auto previous = foregroundObserver_ ? query_->snapshot() : nullptr;
      updateMapInternal(cloud, pose);
-+    if (foreground_observer_) {
++    if (foregroundObserver_) {
 +      ForegroundObservation obs;
 +      auto field = query_->snapshot();
-+      if (frame_valid && field && field != previous && !field->field_stale && layer_) {
++      if (frameValid && field && field != previous && !field->field_stale && layer_) {
 +        std::vector<Eigen::Vector3f> points;
 +        points.reserve(cloud.size());
 +        for (const auto & point : cloud) {
@@ -907,23 +1018,24 @@ index 9ea9a9cb..9a593db9 100644
 +          layer_->resolution(),
 +          cfg_.foreground_min_height_above_ground,
 +          cfg_.foreground_max_height_above_ground,
-+          pose.first.cast<float>());
-+        obs.map_sequence = field->snapshot_sequence;
++          sensor.cast<float>());
++        obs.frame = cfg_.frame_id;
++        obs.mapSequence = field->snapshot_sequence;
 +      }
 +      obs.stamp = rclcpp::Time(stamp).seconds();
-+      obs.odom_stamp = pose_stamp;
++      obs.odomStamp = poseStamp;
 +      {
 +        std::lock_guard<std::mutex> lock(rc_.session_lock);
 +        obs.instance = rc_.session_instance_id;
 +        obs.epoch = rc_.session_epoch;
 +        obs.valid = obs.valid && rc_.has_session;
 +      }
-+      foreground_observer_(std::move(obs));
++      foregroundObserver_(std::move(obs));
 +    }
      // The map and its measurement time become visible together, even on repeated draws.
      rc_.snapshot_stamp = rclcpp::Time(stamp).nanoseconds() > 0 ? rclcpp::Time(stamp) : now();
      if (cfg_.visualization_en && cfg_.visualization_rate > 0.0) {
-@@ -938,6 +989,13 @@ class ROGMapROS : public ROGMap
+@@ -938,6 +1020,13 @@ class ROGMapROS : public ROGMap
  public:
    typedef shared_ptr<ROGMapROS> Ptr;
 
@@ -931,18 +1043,18 @@ index 9ea9a9cb..9a593db9 100644
 +  void setForegroundObserver(std::function<void(ForegroundObservation)> observer)
 +  {
 +    std::lock_guard<std::mutex> lock(rc_.map_rw_mutex);
-+    foreground_observer_ = std::move(observer);
++    foregroundObserver_ = std::move(observer);
 +  }
 +
    ROGMapROS(const rclcpp_lifecycle::LifecycleNode::SharedPtr nh,
      const rog_map::Config & cfg,
      const std::shared_ptr<tf2_ros::Buffer> & tf = nullptr,
-@@ -967,6 +1025,9 @@ public:
+@@ -967,6 +1056,9 @@ public:
    void replacePriorMap(PriorMapData prior)
    {
      std::lock_guard<std::mutex> lock(rc_.map_rw_mutex);
-+    if (foreground_observer_) {
-+      foreground_observer_({});
++    if (foregroundObserver_) {
++      foregroundObserver_({});
 +    }
      prior_map_ = std::move(prior);
      invalidatePriorMapTransform(prior_map_);

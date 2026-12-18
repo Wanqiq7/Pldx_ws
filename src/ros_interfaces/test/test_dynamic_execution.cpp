@@ -4,8 +4,8 @@
 TEST(DynamicExecution, OnlyCurrentReferenceCanMoveInsidePermitLifetime)
 {
   ros_interfaces::DynamicExecution gate;
-  gate.grant(12, 1., 1., 1.09, [](auto vx, auto) {
-    return vx >= 0;
+  gate.grant(12, 1., 1., 1.09, [](const auto & command) {
+    return command.vx >= 0;
   });
   auto run = [&](uint32_t id, double now, double vx) {
     bool allowed = false;
@@ -17,13 +17,13 @@ TEST(DynamicExecution, OnlyCurrentReferenceCanMoveInsidePermitLifetime)
   EXPECT_FALSE(run(11, 1.05, 1.));
 
   EXPECT_TRUE(run(12, 1.05, 1.));
-  EXPECT_DOUBLE_EQ(gate.progress(12).second, .2);
+  EXPECT_DOUBLE_EQ(gate.progress(12).progress, .2);
   EXPECT_FALSE(run(12, 1.1, 1.));
   EXPECT_TRUE(gate.denied());
   EXPECT_FALSE(run(12, 1.05, 1.));
   gate.revoke();
-  gate.grant(12, 1., 1., 1.09, [](auto vx, auto) {
-    return vx >= 0;
+  gate.grant(12, 1., 1., 1.09, [](const auto & command) {
+    return command.vx >= 0;
   });
   EXPECT_FALSE(run(12, 1.05, -1.));
   gate.revoke();
@@ -33,7 +33,7 @@ TEST(DynamicExecution, OnlyCurrentReferenceCanMoveInsidePermitLifetime)
 TEST(DynamicExecution, DelayedRenewalCannotReviveARevokedReference)
 {
   ros_interfaces::DynamicExecution gate;
-  const auto allow = [](double, double) {
+  const auto allow = [](const auto &) {
     return true;
   };
   gate.grant(4, 1., 1., 1.09, allow);
@@ -54,7 +54,7 @@ TEST(DynamicExecution, DelayedRenewalCannotReviveARevokedReference)
 TEST(DynamicExecution, ReorderedGrantCannotReplaceANewerTrajectory)
 {
   ros_interfaces::DynamicExecution gate;
-  const auto allow = [](double, double) {
+  const auto allow = [](const auto &) {
     return true;
   };
   ASSERT_TRUE(gate.grant(8, 1., 1., 1.09, allow));

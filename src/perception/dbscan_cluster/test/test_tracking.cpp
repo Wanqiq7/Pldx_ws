@@ -22,7 +22,7 @@ TEST(ForegroundTracker, MeasuresTranslatedCloudInLocalFrameAndRetainsLastRealHit
   auto missed = tracker.update(1, 1.9, {10, 0, 2}, {});
   ASSERT_EQ(missed.tracks.size(), 1u);
   EXPECT_EQ(missed.tracks[0].id, hit.id);
-  EXPECT_DOUBLE_EQ(missed.tracks[0].hit_stamp, 1.8);
+  EXPECT_DOUBLE_EQ(missed.tracks[0].hitStamp, 1.8);
   EXPECT_NEAR(missed.tracks[0].position.z(), hit.position.z(), 1e-4);
   EXPECT_FALSE(tracker.update(1, 1.85, {10, 0, 2}, {}).valid);
   EXPECT_TRUE(tracker.update(2, 1., {10, 0, 2}, {}).tracks.empty());

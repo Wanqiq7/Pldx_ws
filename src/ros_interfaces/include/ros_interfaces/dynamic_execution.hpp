@@ -13,7 +13,11 @@ namespace ros_interfaces {
 class DynamicExecution
 {
 public:
-  using Check = std::function<bool(double, double)>;
+  struct Feedback
+  {
+    double stamp{}, progress{}, vx{}, vy{};
+  };
+  using Check = std::function<bool(const Feedback &)>;
   template <class Node>
   static std::shared_ptr<DynamicExecution> forNode(const std::shared_ptr<Node> & node, bool create)
   {
@@ -74,27 +78,28 @@ public:
     check_ = {};
     progress_ = {};
   }
-  std::pair<double, double> progress(uint32_t id) const
+  Feedback progress(uint32_t id) const
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    return id == id_ ? progress_ : std::pair<double, double>{};
+    return id == id_ ? progress_ : Feedback{};
   }
 
   // Serialize the last check AND publication with revocation. check must be
   // bounded and use only immutable data, never a planner/map mutex.
   template <class Publish>
   void publish(
-    uint32_t id, double reference, double now, double offset, double vx, double vy, Publish publish_command)
+    uint32_t id, double reference, double now, double offset, double vx, double vy, Publish publishCommand)
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    const Feedback command{now, offset, vx, vy};
     bool ok = !denied_ && check_ && id_ == id && reference == reference_ && now >= issued_ &&
               now < until_ && std::isfinite(offset) && offset >= 0 && std::isfinite(vx) &&
-              std::isfinite(vy) && check_(vx, vy);
+              std::isfinite(vy) && check_(command);
     if (ok)
-      progress_ = {now, offset};
+      progress_ = command;
     else if (check_ && id == id_ && reference == reference_)
       denied_ = true;
-    publish_command(ok);
+    publishCommand(ok);
   }
 
 private:
@@ -108,6 +113,6 @@ private:
   double reference_{}, issued_{}, until_{};
   Check check_;
   bool initialized_{false}, denied_{false};
-  std::pair<double, double> progress_{};
+  Feedback progress_{};
 };
 }  // namespace ros_interfaces

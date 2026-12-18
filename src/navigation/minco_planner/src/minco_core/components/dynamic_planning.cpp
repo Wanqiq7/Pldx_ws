@@ -1,6 +1,7 @@
 #include "minco_core/components/dynamic_guard.hpp"
 #include "minco_core/components/map_query_adapters.hpp"
 #include "minco_core/minco_planner.hpp"
+#include "minco_core/planning_deadline.hpp"
 #include <yaml-cpp/yaml.h>
 
 namespace minco_planner {
@@ -17,7 +18,7 @@ void MincoPlanner::configureGuard(
     throw std::invalid_argument("Invalid dynamic mode or missing ROGMap");
   if (!node->has_parameter(key + "trace"))
     node->declare_parameter(key + "trace", false);
-  guard_trace_ = node->get_parameter(key + "trace").as_bool();
+  guardTrace_ = node->get_parameter(key + "trace").as_bool();
   GuardConfig c;
   c.enforce = mode == "guard";
   auto value = [&](std::string name, double fallback) {
@@ -31,19 +32,25 @@ void MincoPlanner::configureGuard(
   c.delay = value("response_sec", c.enforce ? 0. : .2);
   c.braking = value("deceleration", c.enforce ? 0. : 2.);
   c.speed = value("speed_limit", c.enforce ? 0. : 1.5);
-  c.visibility = value("visible_range", c.enforce ? 0. : 3.5);
+  c.visibility = value("visible_range", c.enforce ? 0. : 3.);
   c.horizon = value("horizon_sec", c.enforce ? 0. : 1.5);
-  c.target_radius = value("target_radius", c.enforce ? 0. : .36);
+  c.targetRadius = value("target_radius", c.enforce ? 0. : .36);
   c.timeout = value("observation_timeout_sec", .2);
   c.skew = value("max_skew_sec", .08);
-  c.hold_timeout = value("hold_timeout_sec", 8.);
+  c.holdTimeout = value("hold_timeout_sec", 8.);
   double padding = 0.;
   node->get_parameter_or("prior_map.footprint_padding", padding, 0.);
   double radius = 0.;
   node->get_parameter_or("prior_map.robot_radius", radius, collision);
   std::string footprint;
   node->get_parameter_or("prior_map.footprint", footprint, std::string{});
+  c.selfRadius = radius;
   if (!footprint.empty()) {
+    // No heading is committed for emergency rotation. The outer sweep uses all
+    // vertices. Never remove measured returns inside that outer sweep.
+    c.selfRadius = 0.;
+    if (c.enforce)
+      throw std::invalid_argument("No dynamic guard calibration for a polygon footprint");
     auto vertices = YAML::Load(footprint);
     if (!vertices.IsSequence() || vertices.size() < 3)
       throw std::invalid_argument("Missing footprint vertices");
@@ -62,8 +69,16 @@ void MincoPlanner::configureGuard(
       node->get_parameter("odom_frame").as_string() != rog_frame_)
     throw std::invalid_argument("Dynamic guard requires chassis commands in the ROGMap frame");
   c.validate();
+  if (c.enforce) {
+    if (std::abs(c.selfRadius - .321) > 1.e-6)
+      throw std::invalid_argument("No calibration for this chassis radius");
+    if (!node->has_parameter(key + "calibration_profile"))
+      node->declare_parameter(key + "calibration_profile", "");
+    c.validateProfile(node->get_parameter(key + "calibration_profile").as_string(),
+      node->get_parameter("use_sim_time").as_bool());
+  }
   DynamicGuard::Trace trace;
-  if (guard_trace_) {
+  if (guardTrace_) {
     trace = [owner = node_, logger = logger_](const auto & snapshot) {
       const auto node = owner.lock();
       if (!node)
@@ -74,7 +89,7 @@ void MincoPlanner::configureGuard(
           "[Track] t=%.3f scan=%.3f hit=%.3f seq=%lu gen=%lu id=%d xy=%.3f,%.3f v=%.3f,%.3f confirmed=%d",
           now,
           snapshot.stamp,
-          track.hit_stamp,
+          track.hitStamp,
           snapshot.sequence,
           snapshot.generation,
           track.id,
@@ -97,7 +112,7 @@ bool MincoPlanner::guarding() const
 }
 double MincoPlanner::holdTimeout() const
 {
-  return dynamic_guard_->config.hold_timeout;
+  return dynamic_guard_->config.holdTimeout;
 }
 
 bool MincoPlanner::mayAdvanceWaypoint() const
@@ -105,7 +120,7 @@ bool MincoPlanner::mayAdvanceWaypoint() const
   if (!guarding())
     return true;
   std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-  return !guard_blocked_ && isTrajSafe() && !dynamic_guard_->gate->denied();
+  return !guardBlocked_ && isTrajSafe() && !dynamic_guard_->gate->denied();
 }
 
 bool MincoPlanner::stoppedSample(double & stamp, double previous) const
@@ -122,12 +137,12 @@ bool MincoPlanner::stoppedSample(double & stamp, double previous) const
 
 void MincoPlanner::beginBraking()
 {
-  if (!guard_blocked_) {
-    clear_sequence_ = 0;
+  if (!guardBlocked_) {
+    clearSequence_ = 0;
     invalidateTrajectory();
   }
-  guard_blocked_ = true;
-  guard_refresh_ = false;
+  guardBlocked_ = true;
+  guardRefresh_ = false;
 }
 
 bool MincoPlanner::checkGuard(const traj_opt::Trajectory & traj, uint32_t id, double stamp, bool candidate)
@@ -142,7 +157,7 @@ bool MincoPlanner::checkGuard(const traj_opt::Trajectory & traj, uint32_t id, do
     // Diagnostics run without a control deadline or access to execution permits.
     // The worker owns the copies, including the pinned frame and observation.
     const double progress = candidate ? 0. : std::max(0., now - stamp);
-    guard.diagnose([query, view, traj, progress, now, id, logger = logger_, trace = guard_trace_] {
+    guard.diagnose([query, view, traj, progress, now, id, logger = logger_, trace = guardTrace_] {
       TrajectorySafetyChecker checker;
       bool clear = false;
       if (view) {
@@ -163,29 +178,38 @@ bool MincoPlanner::checkGuard(const traj_opt::Trajectory & traj, uint32_t id, do
   }
   bool clear = false, caution = false;
   double progress = 0;
-  if (view) {
+  const char * reason = "missing";
+  for (int attempt = 0; view && attempt < 2; ++attempt) {
+    PlanningDeadline::check();
+    caution = false;
     if (!candidate) {
       const auto feedback = guard.gate->progress(id);
-      progress = feedback.second;
-      if (now - std::max(stamp, feedback.first) > guard.config.delay)
+      progress = feedback.progress;
+      if (now - std::max(stamp, feedback.stamp) > guard.config.delay)
         return false;
     }
+    view->progress = progress;
     const double bound = view->remaining();
     const double brake = guard.config.delay + view->velocity.norm() / guard.config.braking;
-    const double horizon = guard_blocked_ ? bound : std::min(bound, brake + .45);
-    const bool moving_ok = view->admits(view->velocity.x(), view->velocity.y());
+    const double horizon = guardBlocked_ ? bound : std::min(bound, brake + .45);
+    const bool movingOk = view->admits(view->velocity.x(), view->velocity.y());
     const bool current = candidate
-                           ? request_generation_ == view->snapshot.generation
-                           : (active_generation_ == view->snapshot.generation && !guard.gate->denied());
+                           ? requestGeneration_ == view->snapshot.generation
+                           : (activeGeneration_ == view->snapshot.generation && !guard.gate->denied());
     const double t = std::clamp(progress, 0., traj.getTotalDuration());
     const Eigen::Vector2d predicted = (query.toField * traj.getPos(t)).head<2>();
     const bool aligned =
       (predicted - view->position).norm() <= guard.config.radius + guard.config.speed * guard.config.delay;
-    clear = current && aligned && moving_ok &&
-            safety_checker_->checkMoving(traj, query, *view, progress, horizon);
-    if (clear && horizon < bound && !view->snapshot.tracks.empty())
+    clear =
+      current && aligned && movingOk && safety_checker_->checkMoving(traj, query, *view, progress, horizon);
+    reason = !current    ? "reference"
+             : !aligned  ? "alignment"
+             : !movingOk ? "braking"
+             : !clear    ? "trajectory"
+                         : "ok";
+    if (clear && horizon < bound && (!view->snapshot.tracks.empty() || !view->occluded.empty()))
       caution = !safety_checker_->checkMoving(traj, query, *view, progress, bound);
-    if (guard_blocked_ && clear) {
+    if (guardBlocked_ && clear) {
       // Never restart through the last measured position merely because
       // extrapolation says the target will have moved by our arrival.
       auto observed = *view;
@@ -201,39 +225,57 @@ bool MincoPlanner::checkGuard(const traj_opt::Trajectory & traj, uint32_t id, do
         clear = view->admits(v.x(), v.y());
       }
       if (!clear)
-        clear_sequence_ = 0;
-      if (clear && (clear_sequence_ == 0 || clear_generation_ != view->snapshot.generation)) {
-        clear_generation_ = view->snapshot.generation;
-        clear_sequence_ = view->snapshot.sequence;
+        clearSequence_ = 0;
+      if (clear && (clearSequence_ == 0 || clearGeneration_ != view->snapshot.generation)) {
+        clearGeneration_ = view->snapshot.generation;
+        clearSequence_ = view->snapshot.sequence;
       }
-      clear = clear && view->snapshot.sequence > clear_sequence_;
+      clear = clear && view->snapshot.sequence > clearSequence_;
+      if (!clear)
+        reason = "waiting";
     } else if (!clear) {
-      clear_sequence_ = 0;
+      clearSequence_ = 0;
     }
     if (clear) {
-      guard_refresh_ = caution;
+      guardRefresh_ = caution;
       clear = guard.grant(view, id, stamp);
-      if (clear)
-        active_generation_ = view->snapshot.generation;
+      if (clear) {
+        activeGeneration_ = view->snapshot.generation;
+        break;
+      }
+      reason = "permit";
+      // The worker can finish a scan between capture and grant. Retry only
+      // that race, in the original deadline and the original generation.
+      if (!attempt) {
+        query = PlanningQuery::capture(map_);
+        auto newer = guard.capture(now, query.field);
+        if (newer && newer->snapshot.generation == view->snapshot.generation &&
+            newer->snapshot.sequence > view->snapshot.sequence) {
+          view = std::move(newer);
+          continue;
+        }
+      }
     }
+    break;
   }
   if (auto node = node_.lock()) {
     RCLCPP_INFO_THROTTLE(logger_,
       *node->get_clock(),
-      guard_trace_ ? 0 : 250,
+      guardTrace_ ? 0 : 250,
       "[Guard] mode=%s t=%.3f id=%u scan=%.3f sequence=%lu map=%lu tracks=%zu dropped=%lu clear=%d "
-      "caution=%d progress=%.3f",
+      "caution=%d progress=%.3f reason=%s",
       "guard",
       now,
       id,
       view ? view->snapshot.stamp : 0.,
       view ? view->snapshot.sequence : 0ul,
-      view ? view->observation.map_sequence : 0ul,
+      view ? view->observation.mapSequence : 0ul,
       view ? view->snapshot.tracks.size() : 0ul,
       guard.dropped(),
       clear,
       caution,
-      progress);
+      progress,
+      reason);
   }
   return clear;
 }

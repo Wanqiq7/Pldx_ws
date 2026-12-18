@@ -44,7 +44,7 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
   Eigen::Matrix<float, 6, 6> F = Eigen::Matrix<float, 6, 6>::Identity();
   F(0, 2) = dt;
   F(1, 3) = dt;
-  if (!config_.constant_velocity) {
+  if (!config_.constantVelocity) {
     F(0, 4) = dt2_half;
     F(1, 5) = dt2_half;
     F(2, 4) = dt;
@@ -259,7 +259,7 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
   for (size_t trk_idx = 0; trk_idx < prev_track_count; ++trk_idx) {
     if (!track_assigned[trk_idx]) {
       tracked_objects_[trk_idx].missed_frames++;
-      if (config_.constant_velocity)
+      if (config_.constantVelocity)
         continue;
       // Dampen kinematics during temporary miss to avoid over-leading predictions.
       tracked_objects_[trk_idx].state(2) *= 0.7f;

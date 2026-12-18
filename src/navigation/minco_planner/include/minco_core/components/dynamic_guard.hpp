@@ -15,23 +15,50 @@ struct MapSnapshot;
 namespace minco_planner {
 struct GuardConfig
 {
-  double radius{}, target_radius{}, delay{}, braking{}, speed{}, horizon{}, visibility{};
-  double timeout{.20}, skew{.08}, hold_timeout{8.};
+  double radius{}, targetRadius{}, delay{}, braking{}, speed{}, horizon{}, visibility{};
+  double timeout{.20}, skew{.08}, holdTimeout{8.};
   bool enforce{};
+  double selfRadius{};
+  void validateProfile(const std::string & profile, bool simulation) const;
   void validate() const;
 };
 
 struct GuardView
 {
   GuardConfig config;
-  double now{};
+  double now{}, chassisStamp{}, progress{};
+  struct Region
+  {
+    Eigen::Vector2d center;
+    double radius;
+  };
+  std::vector<Region> occluded;
   Eigen::Vector2d position, velocity;
   rog_map::ForegroundObservation observation;
   DBSCANCluster::TrackSnapshot snapshot;
   std::shared_ptr<const rog_map::MapSnapshot> field;
   bool clearBox(const Eigen::Vector2d & low, const Eigen::Vector2d & high, double start, double end) const;
-  bool admits(double vx, double vy) const;
+  bool admits(double vx, double vy, double time, double offset) const;
+  bool admits(double vx, double vy) const { return admits(vx, vy, now, progress); }
   double remaining() const;
+};
+
+// An expired association is not free-space evidence. Keep its last measured
+// footprint until the original angular interval is visible on two scans.
+class OcclusionMemory
+{
+  struct Entry
+  {
+    int id;
+    uint64_t generation;
+    GuardView::Region region;
+    unsigned clearScans;
+  };
+  std::vector<Entry> entries_;
+  double stamp_{};
+
+public:
+  void update(GuardView & view);
 };
 
 // Only sensor callbacks and the worker touch the input queue. The controller
@@ -74,8 +101,9 @@ private:
   std::function<void()> diagnostic_;
   std::deque<Chassis> chassis_;
   std::shared_ptr<const GuardView> latest_;
+  OcclusionMemory occlusions_;
   uint64_t generation_{1}, instance_{}, epoch_{}, dropped_{};
-  double last_stamp_{}, last_time_{};
+  double lastStamp_{}, lastTime_{};
   bool stop_{false};
   void invalidateLocked();
   void run();

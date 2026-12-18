@@ -28,7 +28,7 @@ struct TrackerConfig
   float association_spatial_weight = 0.7f;
   float association_shape_weight = 0.3f;
   float association_gate_scale = 1.5f;
-  bool constant_velocity = false;
+  bool constantVelocity = false;
 };
 
 class KalmanTracker
