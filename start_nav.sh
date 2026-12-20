@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Real-vehicle navigation bringup without bt_manager.
-# Use this to verify RViz Nav2 Goal -> Nav2 -> MINCO -> /cmd_vel_mpc -> MCU.
+# Use this to verify RViz 2D Goal Pose -> nav_executor -> MINCO -> /cmd_vel_mpc -> MCU.
 # A default DEFEND behavior heartbeat is published so the chassis accepts speed.
-# Simulation: ./start_nav.sh --sim robot_model:=real world:=rmuc_2026
+# Simulation (default: /home/wanqiq/Mujoco): ./start_nav.sh --sim --scene rmuc-2026 --gui --rviz
 set -eo pipefail
 
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

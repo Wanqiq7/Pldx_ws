@@ -3,7 +3,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
-#include <nav2_msgs/action/navigate_through_poses.hpp>
+#include <ros_interfaces/action/navigate_through_poses.hpp>
 #include <rviz_default_plugins/tools/pose/pose_tool.hpp>
 #include <interactive_markers/interactive_marker_server.hpp>
 #include <visualization_msgs/msg/interactive_marker.hpp>
@@ -50,7 +50,7 @@ public:
     void publishLastWpsDist();
 
 private:
-    using NavigateThroughPoses = nav2_msgs::action::NavigateThroughPoses;
+    using NavigateThroughPoses = ros_interfaces::action::NavigateThroughPoses;
     using GoalHandle = rclcpp_action::ClientGoalHandle<NavigateThroughPoses>;
     using Trigger = std_srvs::srv::Trigger;
 

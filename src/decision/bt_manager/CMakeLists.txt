@@ -24,9 +24,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(behaviortree_cpp REQUIRED)
-find_package(nav2_msgs REQUIRED)
 find_package(ament_index_cpp REQUIRED)
-find_package(nav2_behavior_tree REQUIRED)
 find_package(rclcpp_action REQUIRED)
 include_directories(
   include
@@ -55,9 +53,7 @@ ament_target_dependencies(bt_manager_node
   tf2_ros
   tf2_geometry_msgs
   behaviortree_cpp
-  nav2_msgs
   ament_index_cpp
-  nav2_behavior_tree
 )
 
 install(TARGETS
@@ -78,21 +74,23 @@ if(BUILD_TESTING)
   set_tests_properties(test_tunnel_behavior PROPERTIES ENVIRONMENT "ROS_DOMAIN_ID=228")
   ament_target_dependencies(test_tunnel_behavior
     rclcpp std_msgs geometry_msgs nav_msgs visualization_msgs ros_interfaces
-    tf2 tf2_ros tf2_geometry_msgs behaviortree_cpp nav2_msgs ament_index_cpp nav2_behavior_tree)
+    tf2 tf2_ros tf2_geometry_msgs behaviortree_cpp ament_index_cpp)
   ament_add_gtest(test_referee_stance test/test_referee_stance.cpp
     src/ros_interface.cpp src/param_manager.cpp src/area_visualizer.cpp src/utils/tf_utils.cpp)
   set_tests_properties(test_referee_stance PROPERTIES ENVIRONMENT "ROS_DOMAIN_ID=228")
   ament_target_dependencies(test_referee_stance
     rclcpp std_msgs geometry_msgs nav_msgs visualization_msgs ros_interfaces
-    tf2 tf2_ros tf2_geometry_msgs behaviortree_cpp nav2_msgs ament_index_cpp nav2_behavior_tree)
+    tf2 tf2_ros tf2_geometry_msgs behaviortree_cpp ament_index_cpp)
   ament_add_gtest(test_nav_action test/test_nav_action.cpp)
+  set_tests_properties(test_nav_action PROPERTIES
+    TIMEOUT 90
+    ENVIRONMENT "ROS_DOMAIN_ID=229;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
   target_link_libraries(test_nav_action behaviortree_cpp::behaviortree_cpp)
   ament_target_dependencies(test_nav_action
     rclcpp
     rclcpp_action
     behaviortree_cpp
-    nav2_msgs
-    nav2_behavior_tree
+    ros_interfaces
   )
 endif()
 

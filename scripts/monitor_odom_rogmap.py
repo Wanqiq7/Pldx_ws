@@ -66,7 +66,6 @@ LIFECYCLE_NODES = (
     "/behavior_server",
     "/bt_navigator",
     "/waypoint_follower",
-    "/velocity_smoother",
 )
 
 CRITICAL_NODES = (
@@ -700,8 +699,9 @@ def parse_thread_stat(pid: int, tid: int) -> Optional[Dict[str, object]]:
 
 PROCESS_PATTERNS = (
     "component_container_mt",
+    "component_container_isolated",
     "livox_pointlio_container",
-    "planner_server",
+    "nav_executor",
     "ros2 bag record",
     "rviz2",
     "ptp4l",

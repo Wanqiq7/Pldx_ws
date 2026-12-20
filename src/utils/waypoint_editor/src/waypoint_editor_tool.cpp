@@ -151,7 +151,7 @@ void WaypointEditorTool::startNavigation(Trigger::Response &response)
         return;
     }
     if (!navigation_client_->action_server_is_ready()) {
-        response.message = "Nav2 navigate_through_poses is unavailable";
+        response.message = "navigate_through_poses server is unavailable";
         return;
     }
 
@@ -169,7 +169,7 @@ void WaypointEditorTool::startNavigation(Trigger::Response &response)
         state->pending = false;
         state->goal = goal;
         state->publishStatus(goal ? "Navigating through " + std::to_string(count) + " waypoints" :
-            "Nav2 rejected the waypoint task");
+            "Navigation executor rejected the waypoint task");
     };
     options.result_callback = [weak_state = std::weak_ptr<NavigationState>(state)](
         const GoalHandle::WrappedResult &result) {
@@ -205,14 +205,14 @@ void WaypointEditorTool::cancelNavigation(Trigger::Response &response)
     const auto state = navigation_state_;
     const auto goal = state->goal;
     if (!goal) {
-        response.message = state->pending ? "Waiting for Nav2 to accept the task" :
+        response.message = state->pending ? "Waiting for navigation executor to accept the task" :
             "No active waypoint task";
         return;
     }
     try {
         navigation_client_->async_cancel_goal(goal, [state, goal](const auto &reply) {
             if (state->goal == goal) {
-                state->publishStatus(reply->goals_canceling.empty() ? "Nav2 rejected cancellation" :
+                state->publishStatus(reply->goals_canceling.empty() ? "Navigation executor rejected cancellation" :
                     "Canceling waypoint navigation");
             }
         });

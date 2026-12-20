@@ -12,7 +12,7 @@
 #include <std_srvs/srv/trigger.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
-#include <nav2_msgs/srv/load_map.hpp>
+#include <ros_interfaces/srv/load_map.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
 namespace waypoint_editor
@@ -53,7 +53,7 @@ private:
     QPushButton *save_waypoints_button_;
 
     rclcpp::Node::SharedPtr nh_;
-    rclcpp::Client<nav2_msgs::srv::LoadMap>::SharedPtr load_map_client_;
+    rclcpp::Client<ros_interfaces::srv::LoadMap>::SharedPtr load_map_client_;
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr load_client_;
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr save_client_;
     TriggerClient::SharedPtr start_navigation_client_;

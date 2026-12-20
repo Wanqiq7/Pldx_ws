@@ -8,7 +8,6 @@
 
 #include <chrono>
 #include <geometry_msgs/msg/pose.hpp>
-#include <nav2_behavior_tree/bt_action_node.hpp>
 #include <std_msgs/msg/int32.hpp>
 
 namespace Sentry_BT {

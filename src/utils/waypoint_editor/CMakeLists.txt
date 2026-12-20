@@ -17,7 +17,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(std_msgs REQUIRED)
-find_package(nav2_msgs REQUIRED)
+find_package(ros_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 
@@ -61,7 +61,7 @@ ament_target_dependencies(${PROJECT_NAME}
   geometry_msgs
   std_srvs
   std_msgs
-  nav2_msgs
+  ros_interfaces
   sensor_msgs
   pcl_conversions
 )
@@ -105,7 +105,7 @@ ament_export_dependencies(
   geometry_msgs
   std_srvs
   std_msgs
-  nav2_msgs
+  ros_interfaces
 )
 
 # Build waypoint_to_nav2 node (follow waypoints - stop at each)
@@ -114,7 +114,7 @@ add_executable(waypoint_to_nav2 src/waypoint_to_nav2.cpp)
 ament_target_dependencies(waypoint_to_nav2
   rclcpp
   rclcpp_action
-  nav2_msgs
+  ros_interfaces
   geometry_msgs
   std_srvs
 )
@@ -125,7 +125,7 @@ add_executable(waypoint_through_nav2 src/waypoint_through_nav2.cpp)
 ament_target_dependencies(waypoint_through_nav2
   rclcpp
   rclcpp_action
-  nav2_msgs
+  ros_interfaces
   geometry_msgs
   std_srvs
 )

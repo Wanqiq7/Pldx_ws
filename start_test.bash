@@ -9,7 +9,7 @@ usage() {
 
 X Y Z YAW 为现场标定的 camera_init 原点在 slalom 地图中的位置和航向，单位为米和弧度。
 先将底盘摆到标定位姿，Point-LIO 初始化期间保持静止。
-默认启动单 MID-360、固定地图定位、Nav2 和 RViz。可在 Waypoint Editor 手动发送 13 点任务。
+默认启动单 MID-360、固定地图定位、独立导航执行器（nav_executor）和 RViz。可在 Waypoint Editor 手动发送 13 点任务。
 --enable-chassis  在导航就绪后启动 LibXR 底盘桥。启用前请先在 RViz 核对地图和点云对齐。
 --no-rviz         以无界面方式启动。
 --check           检查依赖、地图和生成的参数，退出前不启动节点。
@@ -73,9 +73,8 @@ done
 navi_share=$(ros2 pkg prefix --share navi2)
 map_yaml=$navi_share/maps/slalom/slalom.yaml
 waypoint_file=$navi_share/maps/slalom/waypoints.csv
-bt_xml=$navi_share/behavior_tree/navigate_slalom.xml
 rviz_config=$navi_share/config/slalom.rviz
-for path in "$map_yaml" "$waypoint_file" "$bt_xml"; do
+for path in "$map_yaml" "$waypoint_file"; do
     [[ -r "$path" ]] || fail "找不到 $path，请重新构建 navi2"
 done
 if "$use_rviz"; then
@@ -85,14 +84,14 @@ fi
 log_root=${LOG_DIR:-$workspace_dir/log}
 mkdir -p "$log_root"
 run_dir=$(mktemp -d "$log_root/slalom-real-XXXXXXXX")
-params_file=$(realpath "$run_dir/nav2.yaml")
-/usr/bin/python3 - "$navi_share/params/sentry1.yaml" "$map_yaml" "$bt_xml" "$params_file" <<'PY'
+params_file=$(realpath "$run_dir/nav_executor.yaml")
+/usr/bin/python3 - "$navi_share/params/sentry1.yaml" "$map_yaml" "$params_file" <<'PY'
 import sys
 from pathlib import Path
 
 import yaml
 
-base_file, map_file, bt_xml, output_file = map(Path, sys.argv[1:])
+base_file, map_file, output_file = map(Path, sys.argv[1:])
 map_config = yaml.safe_load(map_file.read_text())
 map_image = map_file.parent / map_config["image"]
 with map_image.open("rb") as image:
@@ -100,10 +99,11 @@ with map_image.open("rb") as image:
         raise SystemExit(f"地图图像不是 PGM 文件 {map_image}")
 
 params = yaml.safe_load(base_file.read_text())
-params["map_server"]["ros__parameters"]["yaml_filename"] = str(map_file)
-params.setdefault("amcl", {}).setdefault("ros__parameters", {})["tf_broadcast"] = False
-params["bt_navigator"]["ros__parameters"]["default_nav_through_poses_bt_xml"] = str(bt_xml)
-planner = params["planner_server"]["ros__parameters"]["MincoPlanner"]
+nav = params["nav_executor"]["ros__parameters"]
+nav["prior_map"]["yaml_filename"] = str(map_file)
+nav["waypoint_pass_radius"] = 0.50
+nav["goal_checker"]["yaw_goal_tolerance"] = 3.141592653589793
+planner = nav["planner"]
 planner["rog_map"]["projection"]["prior_map"].update(
     yaml_path=str(map_file), pgm_path="", frame_id="map",
 )
@@ -112,9 +112,7 @@ planner["minco_optimizer"].update(
     max_velocity=0.45, min_turn_vel=0.20, max_acceleration=0.6,
 )
 planner["recovery_server"]["escape_speed"] = 0.20
-controller = params["controller_server"]["ros__parameters"]
-controller["general_goal_checker"]["yaw_goal_tolerance"] = 3.141592653589793
-controller["FollowPath"].update(
+nav["controller"].update(
     vx_min=-0.30, vx_max=0.30, vy_min=-0.30, vy_max=0.30,
     ax_min=-0.6, ax_max=0.6, ay_min=-0.6, ay_max=0.6,
     omega_min=0.0, omega_max=0.0, use_small_gyro_mode=False,
@@ -135,8 +133,8 @@ fi
 active_nodes=$(timeout 8s ros2 node list --no-daemon --spin-time 2) || fail '无法检查当前 ROS 域'
 while IFS= read -r node_name; do
     case "$node_name" in
-        /map_server|/amcl|/slam_toolbox|/gicp_relocalization_node|/static_tf_map_to_camera_init|\
-        /map_to_camera_init|/slalom_map_to_camera_init|/livox_pointlio_container|/bt_navigator|/ros2_libxr|/bt_manager)
+        /map_server|/prior_map_server|/amcl|/slam_toolbox|/gicp_relocalization_node|/static_tf_map_to_camera_init|\
+        /map_to_camera_init|/slalom_map_to_camera_init|/livox_pointlio_container|/nav_executor|/ros2_libxr|/bt_manager)
             fail "当前 ROS 域已有 $node_name，请先结束已有启动进程"
             ;;
     esac
@@ -175,8 +173,8 @@ if "$use_rviz"; then
     start_process rviz ros2 run rviz2 rviz2 -d "$rviz_config"
 fi
 
-printf '[start_test] 等待 Nav2 生命周期节点激活\n'
-for lifecycle_node in /map_server /bt_navigator; do
+printf '[start_test] 等待独立导航节点 nav_executor 激活\n'
+for lifecycle_node in /nav_executor; do
     deadline=$((SECONDS + 45))
     until lifecycle_result=$(timeout 5s ros2 lifecycle get --no-daemon --spin-time 1 "$lifecycle_node" 2>/dev/null) &&
         [[ $'\n'"$lifecycle_result"$'\n' == *$'\nactive [3]\n'* ]]; do

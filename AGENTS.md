@@ -43,6 +43,8 @@ C++ follows the checked-in `.clang-format`; format changed C++ with `clang-forma
 
 ## Testing Guidelines
 
+For navigation and dynamic avoidance, prefer RMUC 2026. Build every scenario, including custom ones, in the MuJoCo project with the full CAD model, firmware and production algorithms on the robot under test. Traffic vehicles may be virtual obstacles with lidar returns and contacts, without firmware or navigation. Use sensor-driven Point-LIO odometry and GICP relocalization. Keep simulator truth out of localization, planning and control. Never use the simplified bench or idealized substitutes for the robot under test. Before selecting a launch mode or changing a scenario, read [仿真](README.md#仿真).
+
 Tests are package-scoped and use the ROS 2 `ament_cmake`/CTest infrastructure where declared (notably `ament_cmake_gtest`). Add tests alongside the affected package and run the focused package test plus `colcon test` when changes cross package boundaries. Name test executables and source files after the behavior under test.
 
 ## Commit & Pull Request Guidelines

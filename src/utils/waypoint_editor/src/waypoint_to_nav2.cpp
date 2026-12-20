@@ -1,6 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
-#include <nav2_msgs/action/follow_waypoints.hpp>
+#include <ros_interfaces/action/follow_waypoints.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <fstream>
@@ -11,7 +11,7 @@
 class WaypointToNav2 : public rclcpp::Node
 {
 public:
-    using FollowWaypoints = nav2_msgs::action::FollowWaypoints;
+    using FollowWaypoints = ros_interfaces::action::FollowWaypoints;
     using GoalHandleFollowWaypoints = rclcpp_action::ClientGoalHandle<FollowWaypoints>;
 
     WaypointToNav2() : Node("waypoint_to_nav2")

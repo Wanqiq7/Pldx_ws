@@ -3,8 +3,8 @@ import sys
 from pathlib import Path
 
 import rclpy
-from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
+from ros_interfaces.action import NavigateToPose
 
 
 def main():

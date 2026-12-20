@@ -6,31 +6,58 @@
 #include <cstdint>
 #include <iostream>
 
+#include "bt_manager/action/navigation_action_client.hpp"
 #include "bt_manager/utils/area.hpp"
 #include "bt_manager/utils/log.hpp"
 #include "bt_manager/utils/nav_zone.hpp"
+#include <behaviortree_cpp/action_node.h>
 #include <behaviortree_cpp/behavior_tree.h>
-#include <nav2_behavior_tree/bt_action_node.hpp>
-#include <nav2_msgs/action/navigate_to_pose.hpp>
+#include <ros_interfaces/action/navigate_to_pose.hpp>
+
+namespace BT {
+// Retain the existing millisecond XML port syntax without Nav2's bt_utils.
+template <> inline std::chrono::milliseconds convertFromString<std::chrono::milliseconds>(StringView value)
+{
+  if (StartWith(value, "json:")) {
+    value.remove_prefix(5);
+    return convertFromJSON<std::chrono::milliseconds>(value);
+  }
+  return std::chrono::milliseconds(convertFromString<int64_t>(value));
+}
+}  // namespace BT
 
 using namespace color_text;
 namespace Sentry_BT {
-class MapsToPoseAction : public nav2_behavior_tree::BtActionNode<nav2_msgs::action::NavigateToPose>
+class MapsToPoseAction : public BT::StatefulActionNode
 {
 public:
   MapsToPoseAction(
     const std::string & xml_tag_name, const std::string & action_name, const BT::NodeConfiguration & conf)
-  : nav2_behavior_tree::BtActionNode<nav2_msgs::action::NavigateToPose>(xml_tag_name, action_name, conf)
+  : BT::StatefulActionNode(xml_tag_name, conf), node_(conf.blackboard->get<rclcpp::Node::SharedPtr>("node"))
   {
+    std::string server_name = action_name;
+    getInput("server_name", server_name);
+    // Keep transport alive at tree scope, so a late acceptance can still be
+    // cancelled after a particular tactical leaf has been halted or destroyed.
+    auto * root = conf.blackboard->rootBlackboard();
+    const auto key = "navigation_action_client:" + server_name;
+    if (!root->get(key, transport_)) {
+      transport_ = std::make_shared<NavigationActionClient>(node_, server_name);
+      root->set(key, transport_);
+    }
   }
+
+  ~MapsToPoseAction() override { transport_->cancel(request_); }
 
   static BT::PortsList providedPorts()
   {
-    return providedBasicPorts({BT::InputPort<Sentry_BT::Point2D>("nav_goal"),
+    return {BT::InputPort<std::string>("server_name", "Navigation action server"),
+      BT::InputPort<std::chrono::milliseconds>("server_timeout", "Goal acceptance timeout"),
+      BT::InputPort<Sentry_BT::Point2D>("nav_goal"),
       BT::InputPort<double>(
         "abort_backoff_initial_sec", 2.0, "Delay before retrying the same aborted navigation goal"),
       BT::InputPort<double>(
-        "abort_backoff_max_sec", 16.0, "Maximum exponential retry delay for an aborted navigation goal")});
+        "abort_backoff_max_sec", 16.0, "Maximum exponential retry delay for an aborted navigation goal")};
   }
 
   struct NavigationRetryState
@@ -42,7 +69,7 @@ public:
 
   // Read the current goal, but suppress only an actual ABORTED action. Goal
   // changes, successful arrival and operator cancellation never start a delay.
-  void on_tick() override
+  BT::NodeStatus onStart() override
   {
     Point2D nav_goal;
     if (!readGoalFromBlackboard(nav_goal)) {
@@ -50,15 +77,12 @@ public:
     }
 
     setActionGoal(nav_goal);
-    should_send_goal_ = true;
 
     NavigationRetryState retry;
     const auto blackboard = config().blackboard;
     const rclcpp::Time now = node_->now();
     if (blackboard->get(kRetryStateKey, retry) && !goalsDiffer(nav_goal, retry.goal) &&
         now < retry.retry_not_before) {
-      // Nav2's base returns FAILURE without sending when should_send_goal_ is false.
-      should_send_goal_ = false;
       const double remaining = (retry.retry_not_before - now).seconds();
       if (!backoff_logged_ || (now - last_backoff_log_time_).seconds() >= 1.0) {
         std::cout << YELLOW << "[NavigateToPoseAction:" << name() << "] retry same goal=(" << nav_goal.x
@@ -67,7 +91,7 @@ public:
         backoff_logged_ = true;
         last_backoff_log_time_ = now;
       }
-      return;
+      return BT::NodeStatus::FAILURE;
     }
 
     backoff_logged_ = false;
@@ -79,6 +103,87 @@ public:
       std::cout << GREEN << "[NavigateToPoseAction:" << name() << "] send initial goal=(" << nav_goal.x
                 << ", " << nav_goal.y << ")" << RESET << std::endl;
     }
+    server_timeout_ = std::chrono::milliseconds(500);
+    if (!getInput("server_timeout", server_timeout_)) {
+      (void)config().blackboard->get("server_timeout", server_timeout_);
+    }
+    service_timeout_ = std::chrono::milliseconds(10000);
+    (void)config().blackboard->get("wait_for_service_timeout", service_timeout_);
+    wait_started_ = std::chrono::steady_clock::now();
+    return onRunning();
+  }
+
+  BT::NodeStatus onRunning() override
+  {
+    if (!request_) {
+      if (transport_->ready()) {
+        Point2D latest_goal;
+        if (!readGoalFromBlackboard(latest_goal)) {
+          throw BT::RuntimeError("missing required input [nav_goal]");
+        }
+        setActionGoal(latest_goal);
+        last_goal_ = latest_goal;
+        has_last_goal_ = true;
+        nav_start_time_ = std::chrono::steady_clock::now();
+        return sendGoal();
+      }
+      if (std::chrono::steady_clock::now() - wait_started_ >= service_timeout_) {
+        RCLCPP_WARN(node_->get_logger(), "Navigation action server readiness timed out");
+        has_last_goal_ = false;
+        return BT::NodeStatus::FAILURE;
+      }
+      return BT::NodeStatus::RUNNING;
+    }
+
+    const auto state = transport_->status(request_);
+    if (!state.responded) {
+      if (std::chrono::steady_clock::now() - sent_at_ >= server_timeout_) {
+        transport_->cancel(request_);
+        request_.reset();
+        has_last_goal_ = false;
+        RCLCPP_WARN(node_->get_logger(), "Navigation goal acceptance timed out");
+        return BT::NodeStatus::FAILURE;
+      }
+      return BT::NodeStatus::RUNNING;
+    }
+    if (!state.accepted) {
+      request_.reset();
+      has_last_goal_ = false;
+      return BT::NodeStatus::FAILURE;
+    }
+    if (state.result) {
+      request_.reset();
+      switch (*state.result) {
+      case rclcpp_action::ResultCode::SUCCEEDED:
+        return on_success();
+      case rclcpp_action::ResultCode::ABORTED:
+        return on_aborted();
+      case rclcpp_action::ResultCode::CANCELED:
+        return on_cancelled();
+      default:
+        has_last_goal_ = false;
+        return BT::NodeStatus::FAILURE;
+      }
+    }
+
+    goal_updated_ = false;
+    updateNavigationGoal();
+    if (goal_updated_) {
+      // Cancel by UUID, then submit the replacement without waiting for the old
+      // result. Each request owns its callbacks, so old results cannot end it.
+      transport_->cancel(request_);
+      request_.reset();
+      return sendGoal();
+    }
+    return BT::NodeStatus::RUNNING;
+  }
+
+  void onHalted() override
+  {
+    transport_->cancel(request_);
+    request_.reset();
+    has_last_goal_ = false;
+    clearRetryState();
   }
 
   bool readGoalFromBlackboard(Sentry_BT::Point2D & nav_goal)
@@ -161,8 +266,7 @@ public:
     return current_mode == NavMode::PATROL;
   }
 
-  void on_wait_for_result(
-    std::shared_ptr<const typename nav2_msgs::action::NavigateToPose::Feedback>) override
+  void updateNavigationGoal()
   {
     auto blackboard = config().blackboard;
 
@@ -203,26 +307,20 @@ public:
     }
   }
 
-  void halt() override
-  {
-    has_last_goal_ = false;
-    nav2_behavior_tree::BtActionNode<nav2_msgs::action::NavigateToPose>::halt();
-  }
-
-  BT::NodeStatus on_success() override
+  BT::NodeStatus on_success()
   {
     clearRetryState();
     return BT::NodeStatus::SUCCESS;
   }
 
-  BT::NodeStatus on_cancelled() override
+  BT::NodeStatus on_cancelled()
   {
     has_last_goal_ = false;
     clearRetryState();
     return BT::NodeStatus::FAILURE;
   }
 
-  BT::NodeStatus on_aborted() override
+  BT::NodeStatus on_aborted()
   {
     const auto blackboard = config().blackboard;
     NavigationRetryState retry;
@@ -263,6 +361,28 @@ public:
   }
 
 private:
+  BT::NodeStatus sendGoal()
+  {
+    try {
+      request_ = transport_->send(goal_);
+      sent_at_ = std::chrono::steady_clock::now();
+      return BT::NodeStatus::RUNNING;
+    } catch (const std::exception & error) {
+      RCLCPP_WARN(node_->get_logger(), "Could not send navigation goal: %s", error.what());
+      has_last_goal_ = false;
+      return BT::NodeStatus::FAILURE;
+    }
+  }
+
+  rclcpp::Node::SharedPtr node_;
+  std::shared_ptr<NavigationActionClient> transport_;
+  std::shared_ptr<NavigationActionClient::Request> request_;
+  ros_interfaces::action::NavigateToPose::Goal goal_;
+  bool goal_updated_{false};
+  std::chrono::milliseconds server_timeout_{500};
+  std::chrono::milliseconds service_timeout_{10000};
+  std::chrono::steady_clock::time_point wait_started_, sent_at_;
+
   static constexpr const char * kRetryStateKey = "navigation_abort_retry";
   static constexpr uint32_t kMaxRetryCount = 31;
 

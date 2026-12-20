@@ -6,7 +6,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 
-#include <nav2_msgs/srv/load_map.hpp>
+#include <ros_interfaces/srv/load_map.hpp>
 
 namespace Sentry_BT {
 
@@ -20,7 +20,7 @@ public:
 private:
   rclcpp::Node::SharedPtr node_;
 
-  rclcpp::Client<nav2_msgs::srv::LoadMap>::SharedPtr load_map_client_;
+  rclcpp::Client<ros_interfaces::srv::LoadMap>::SharedPtr load_map_client_;
 };
 
 }  // namespace Sentry_BT

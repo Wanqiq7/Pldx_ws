@@ -2,7 +2,7 @@
 #include <rviz_common/display_context.hpp>
 #include <rviz_common/load_resource.hpp>
 #include <std_srvs/srv/trigger.hpp>
-#include <nav2_msgs/srv/load_map.hpp>
+#include <ros_interfaces/srv/load_map.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
 #include <pcl/point_types.h>
@@ -152,7 +152,7 @@ WaypointEditorPanel::~WaypointEditorPanel() {}
 void WaypointEditorPanel::onInitialize()
 {
     nh_               = this->getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
-    load_map_client_  = nh_->create_client<nav2_msgs::srv::LoadMap>("map_server/load_map");
+    load_map_client_  = nh_->create_client<ros_interfaces::srv::LoadMap>("map_server/load_map");
     load_client_      = nh_->create_client<std_srvs::srv::Trigger>("load_waypoints");
     save_client_      = nh_->create_client<std_srvs::srv::Trigger>("save_waypoints");
     start_navigation_client_ = nh_->create_client<std_srvs::srv::Trigger>("navigate_editor_waypoints");
@@ -228,14 +228,14 @@ void WaypointEditorPanel::onLoadMapButtonClick()
         if (!load_map_client_->wait_for_service(std::chrono::seconds(2))) {
             return;
         }
-        auto req = std::make_shared<nav2_msgs::srv::LoadMap::Request>();
+        auto req = std::make_shared<ros_interfaces::srv::LoadMap::Request>();
         req->map_url = qpath.toStdString();
         load_map_client_->async_send_request(req,
-            [this](rclcpp::Client<nav2_msgs::srv::LoadMap>::SharedFuture future) {
+            [this](rclcpp::Client<ros_interfaces::srv::LoadMap>::SharedFuture future) {
                 bool ok = false;
                 try {
                     auto response = future.get();
-                    ok = true;
+                    ok = response && response->result == ros_interfaces::srv::LoadMap::Response::RESULT_SUCCESS;
                 } catch (const std::exception &e) {
                     ok = false;
                 }

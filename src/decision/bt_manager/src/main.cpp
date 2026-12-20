@@ -50,8 +50,8 @@ int main(int argc, char const * argv[])
   bt_blackboard->set<std::chrono::milliseconds>(
     "wait_for_service_timeout", std::chrono::milliseconds(10000));
 
-  // 使用多线程执行器并单独处理回调
-  rclcpp::executors::MultiThreadedExecutor executor;
+  // 使用多线程执行器并单独处理回调（2 个节点各一个默认回调组，避免按 CPU 核数创建冗余空闲线程）
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions{}, 2);
   executor.add_node(ros_interface_node);
   executor.add_node(transform_utils_node);
   std::thread executor_thread([&executor]() {

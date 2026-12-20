@@ -78,7 +78,7 @@ save_map() {
   echo "  output: ${map_name}.yaml / ${map_name}.${FORMAT}"
   echo "  mode  : ${MODE}"
 
-  if ! ros2 run nav2_map_server map_saver_cli \
+  if ! python3 "${SCRIPT_DIR}/save_occupancy_grid.py" \
     -t "$MAP_TOPIC" \
     -f "$map_name" \
     --fmt "$FORMAT" \

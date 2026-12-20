@@ -99,18 +99,18 @@ fi
 # Single Livox MID-360 + Point-LIO
 run_terminal "Single Livox Point-LIO" \
   "ros2 launch point_lio single_livox_pointlio_intra_process.launch.py"
-echo "[start] Keep the vehicle stationary until GICP finishes power-on alignment"
+echo "[start] Keep the vehicle stationary during Point-LIO IMU gravity alignment; global localization backend will initialize without an initial pose"
 wait_for_topic_message "/cloud_registered_full" "${POINT_LIO_CLOUD_WAIT_S}"
-echo "[start] Settling ${POINT_LIO_SETTLE_S}s so the first GICP window is after gravity alignment"
+echo "[start] Settling ${POINT_LIO_SETTLE_S}s so the first global localization window is after gravity alignment"
 sleep "${POINT_LIO_SETTLE_S}"
 
-# ICP
+# Independent V2 Global Localization & Drift Recovery Backend
 run_terminal "GICP Relocalization" \
   "ros2 launch icp_relocalization gicp_relocalization.launch.py"
 sleep 1
 
-# Navigation2
-run_terminal "Navigation2 and RViz" \
+# Standalone Navigation (Nav2-free)
+run_terminal "Navigation and RViz" \
   "ros2 launch navi2 navigation2.launch.py"
 sleep 5
 
@@ -135,6 +135,8 @@ ROSBAG_TOPICS=(
   /tf
   /tf_static
   /aft_mapped_to_init
+  /point_lio/session
+  /gicp_relocalization_node/localization_state
   /chassis/odom
   /chassis/pose_difference
   /sentry/yaw_joint_state

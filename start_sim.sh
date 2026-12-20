@@ -1,18 +1,32 @@
 #!/usr/bin/env bash
-# Simulation with navigation and RViz (default world: rmuc_2026 with tunnel navigation).
-# Worlds with measured tunnels select the folding CAD model by default.
+# MuJoCo simulation entry point (default simulation path: /home/wanqiq/Mujoco).
+# Override the simulation directory with SIM_DIR=/path/to/Mujoco.
+# Examples:
 #   ./start_sim.sh
-#   ./start_sim.sh robot_model:=real
-#   ./start_sim.sh world:=rmuc_2024 headless:=true rviz:=false
-#   ROS_DOMAIN_ID=42 ./start_sim.sh bt_monitor:=true
-# The launch applies the selected model profile to sentry1.yaml or params_file:=.
-# Foxglove Bridge listens on port 8765 and stops when this script exits.
+#   ./start_sim.sh --scene rmuc-2026 --gui --rviz
+#   ./start_sim.sh --scene slalom --phase navigation --rviz
+#   ROS_DOMAIN_ID=42 ./start_sim.sh bt_monitor:=true --scene rmuc-2026 --gui --rviz
+# Foxglove Bridge listens on port 8765 when available and stops when this script exits.
 set -eo pipefail
 
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SIM_DIR="${SIM_DIR:-/home/wanqiq/Mujoco}"
 ROS_DISTRO="${ROS_DISTRO:-jazzy}"
 ROS_SETUP="${ROS_SETUP:-/opt/ros/${ROS_DISTRO}/setup.bash}"
 NAV_INSTALL_DIR="${NAV_INSTALL_DIR:-${WORKSPACE_DIR}/install}"
+
+if [[ ! -d "${SIM_DIR}" ]]; then
+    echo "MuJoCo simulation directory not found: ${SIM_DIR}" >&2
+    echo "Set SIM_DIR to your MuJoCo simulation directory." >&2
+    exit 1
+fi
+
+SIM_RUNNER="${SIM_DIR}/run.bash"
+if [[ ! -x "${SIM_RUNNER}" ]]; then
+    echo "MuJoCo runner not found or not executable: ${SIM_RUNNER}" >&2
+    echo "Build the MuJoCo simulator first: (cd ${SIM_DIR} && ./build.bash)" >&2
+    exit 1
+fi
 
 if [[ ! -f "${ROS_SETUP}" ]]; then
     echo "ROS setup not found: ${ROS_SETUP}" >&2
@@ -27,42 +41,15 @@ if [[ ! -f "${NAV_INSTALL_DIR}/setup.bash" ]]; then
 fi
 source "${NAV_INSTALL_DIR}/setup.bash"
 
-cd "${WORKSPACE_DIR}"
-for required_package in navi2 sentry_simulation; do
-    if ! ros2 pkg prefix "${required_package}" >/dev/null 2>&1; then
-        echo "Required ROS package '${required_package}' is missing from ${NAV_INSTALL_DIR}." >&2
-        echo "Build the workspace with ./build.bash, then source ${NAV_INSTALL_DIR}/setup.bash." >&2
-        exit 1
-    fi
-done
-
-world=""
-has_folding_gimbal=false
-robot_model=""
 bt_monitor=false
-launch_args=()
+sim_args=()
 for arg in "$@"; do
     case "$arg" in
         bt_monitor:=true|bt_monitor:=false) bt_monitor="${arg#bt_monitor:=}"; continue ;;
         bt_monitor:=*) echo "bt_monitor must be true or false." >&2; exit 1 ;;
-        world:=*) world="${arg#world:=}" ;;
-        folding_gimbal:=*) has_folding_gimbal=true ;;
-        robot_model:=*) robot_model="${arg#robot_model:=}" ;;
     esac
-    launch_args+=("$arg")
+    sim_args+=("$arg")
 done
-set -- "${launch_args[@]}"
-if [[ -z "$world" ]]; then
-    set -- world:=rmuc_2026 "$@"
-fi
-if [[ "$robot_model" == real && "$world" == rmuc_2025 && "$has_folding_gimbal" == false ]]; then
-    set -- "$@" folding_gimbal:=false
-fi
-
-if ! ros2 pkg prefix foxglove_bridge >/dev/null 2>&1; then
-    echo "foxglove_bridge is not installed or not available in the sourced ROS environment." >&2
-    exit 1
-fi
 
 if [[ "$bt_monitor" == true ]]; then
     if [[ ! "${ROS_DOMAIN_ID:-}" =~ ^[1-9][0-9]*$ || -n "${ROS_STATIC_PEERS:-}" ]]; then
@@ -92,6 +79,7 @@ cleanup() {
     done
 }
 trap cleanup EXIT
+
 if [[ "$bt_monitor" == true ]]; then
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -99,12 +87,16 @@ if [[ "$bt_monitor" == true ]]; then
     decision_pid=$!
 fi
 
-if ss -ltn 'sport = :8765' | grep -q LISTEN; then
-    echo "Port 8765 is already in use; using the existing Foxglove connection if available."
-else
-    ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=8765 &
-    bridge_pid=$!
-    echo "Starting Foxglove Bridge on ws://localhost:8765"
+if ros2 pkg prefix foxglove_bridge >/dev/null 2>&1; then
+    if ss -ltn 'sport = :8765' | grep -q LISTEN; then
+        echo "Port 8765 is already in use; using the existing Foxglove connection if available."
+    else
+        ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=8765 &
+        bridge_pid=$!
+        echo "Starting Foxglove Bridge on ws://localhost:8765"
+    fi
 fi
 
-ros2 launch sentry_simulation simulation.launch.py "$@"
+export NAVIGATION_PREFIX="${NAVIGATION_PREFIX:-${NAV_INSTALL_DIR}}"
+cd "${SIM_DIR}"
+"${SIM_RUNNER}" "${sim_args[@]}"

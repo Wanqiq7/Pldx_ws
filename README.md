@@ -92,7 +92,7 @@
 - [icp_relocalization](src/perception/icp_relocalization/README.md)
 - [fake_vel_transform](src/navigation/fake_vel_transform/README.md)
 - [ros2_libxr](src/navigation/ros2_libxr/README.md)
-- [Simulation](src/nav-simulation/README.md)
+- [MuJoCo Simulation](/home/wanqiq/Mujoco/README.md)
 
 ## 📦 依赖
 
@@ -161,7 +161,7 @@ sudo make install
 ## ⚡ Quick Start
 
 ```bash
-# 1. 克隆仓库（仿真包 src/nav-simulation 是 git submodule）
+# 1. 克隆仓库（含 git submodule）
 git clone https://github.com/Wanqiq7/Pldx_ws.git navi_minco_bit_jazzy
 cd navi_minco_bit_jazzy
 git checkout master
@@ -223,8 +223,7 @@ source install/setup.bash
 | `ros2_libxr_launch.py`                          | MC02 USB 通信桥              | `ros2 launch ros2_libxr ros2_libxr_launch.py`                         |
 | `start.bash`                                    | 实车一键启动                 | `bash start.bash`                                                     |
 | `start_nav.sh`                                  | 实车导航，不启动 BT          | `bash start_nav.sh`                                                   |
-| `simulation.launch.py`                          | Gazebo 仿真                  | `ros2 launch sentry_simulation simulation.launch.py`                  |
-| `start_sim.sh`                                  | 仿真 + 导航 + RViz           | `./start_sim.sh`                                                      |
+| `start_sim.sh`                                  | MuJoCo 仿真（默认 `/home/wanqiq/Mujoco`） | `./start_sim.sh`                                                      |
 
 ### 分模块启动（推荐首次上车）
 
@@ -270,18 +269,17 @@ ros2 launch navi2 navigation2.launch.py map:=/absolute/path/to/map.yaml
 
 ### 仿真
 
-仿真包 `sentry_simulation`（Gazebo Harmonic）位于 git submodule `src/nav-simulation`，首次使用前执行 `git submodule update --init --recursive`。
+导航和动态避障优先在 **RMUC 2026** 场地验证。特殊场景也在 MuJoCo 工程内构建，保留实车整车模型、轮地接触、固件和传感器。主车必须由整车动力学和控制指令驱动，禁止用简化台或理想化模型替代。陪测虚拟车只提供激光回波和物理碰撞，无需第二套固件、定位或导航。
+
+使用激光雷达、IMU 和关节反馈运行 Point-LIO，由其发布 `/chassis/odom`。使用 GICP 匹配场地点云地图。保留 ROGMap、MINCO 和 MPC 的实际闭环。仿真真值只用于记录、回放和评分，禁止回灌里程计、重定位、决策、规划或控制。定位失败按实际结果记录。
+
+先构建本工作区，再在 MuJoCo 工程（默认 `/home/wanqiq/Mujoco`，可通过 `SIM_DIR` 覆盖）执行 `./build.bash`，使用本工作区 `install/` 中的导航包。普通导航从以下入口启动。
 
 ```bash
-./start_sim.sh                                              # 默认 RMUC 2026：可折叠模型 + 己方左洞
-./start_sim.sh world:=rmul_2027_3v3                         # 红、蓝方低洞
-./start_nav.sh --sim robot_model:=real world:=rmuc_2026       # real 折叠模型 + 导航 + RViz
-./start_sim.sh world:=rmuc_2024 headless:=true rviz:=false  # 无 GUI
-# 或直接启动（launch 自身默认 world:=rmuc_2026）：
-ros2 launch sentry_simulation simulation.launch.py
+./start_sim.sh --scene rmuc-2026 --phase navigation --lidar --gui --rviz
 ```
 
-详见 [src/nav-simulation/README.md](src/nav-simulation/README.md)。
+`--phase navigation` 跳过隧道接管。`--phase full` 的隧道节点用 Point-LIO 发布的底盘速度与 GICP 对齐后的 `map → base_link` 位姿判断接管和通行。两种启动阶段与规划器的 `dynamic_avoidance.mode` 独立。在 MuJoCo 工程运行 `ROS_DOMAIN_ID=84 tests/navigation/rmuc_traffic.bash moving /tmp` 可复测慢横穿，改为 `park` 测持续占道，`empty` 测空路。GICP 冷启动若需限定半场，使用实车可获得的赛前配置，禁止根据仿真出生位姿自动选区。特殊场地须配套点云地图和重定位，禁止用固定 `map → camera_init` 代替定位。
 
 ## 📡 话题与服务
 
@@ -632,14 +630,13 @@ navi_minco_bit_jazzy/
 │   │   ├── dbscan_cluster/             # 实验性点云聚类（默认未启用）
 │   │   └── dual_lidar_calibration/     # 双雷达外参标定
 │   ├── ros_interfaces/                 # 自定义消息
-│   ├── nav-simulation/                 # git submodule：sentry_simulation（Gazebo 仿真）
 │   └── utils/                          # PCD / PGM / ESDF / 高程等工具
 ├── scripts/                            # PTP、诊断、存图辅助脚本
 ├── docs/                               # 设计与迁移记录
 ├── build.bash                          # 受内存预算约束的构建，输出 build/、install/
 ├── start.bash                          # 实车完整启动入口
 ├── start_nav.sh                        # 实车导航，不启动 bt_manager
-├── start_sim.sh                        # 仿真 + 导航 + RViz
+├── start_sim.sh                        # MuJoCo 仿真入口（默认 /home/wanqiq/Mujoco）
 ├── play.bash                           # rosbag 回放可视化
 ├── CONTRIBUTING.md                     # 贡献规范
 └── AGENTS.md                           # 仓库协作约定

@@ -1,6 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
-#include <nav2_msgs/action/navigate_through_poses.hpp>
+#include <ros_interfaces/action/navigate_through_poses.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <fstream>
@@ -11,7 +11,7 @@
 class WaypointThroughNav2 : public rclcpp::Node
 {
 public:
-    using NavigateThroughPoses = nav2_msgs::action::NavigateThroughPoses;
+    using NavigateThroughPoses = ros_interfaces::action::NavigateThroughPoses;
     using GoalHandleNTP = rclcpp_action::ClientGoalHandle<NavigateThroughPoses>;
 
     WaypointThroughNav2() : Node("waypoint_through_nav2")

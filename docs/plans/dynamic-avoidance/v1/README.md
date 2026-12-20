@@ -48,36 +48,9 @@ ROGMap 在更新后提取当帧命中与前景掩码的交集，关闭可视化�
 
 冲突或许可失效时，撤销参考并保持零速。制动阶段要求 /chassis/odom 持续至少 0.20 s 实测平移速度不超过 0.05 m/s。等待期间以新鲜观测复核新计划，使用原航点续行。持续阻塞 1 s 后尝试一次全局重搜。累计 32 次有效尝试或等待超过 8 s 后终止任务。守护模式下静态无解也采用停车重试，禁用无许可的推离动作。停车不会自动推进航点。取消和定位失信由执行器优先处理。
 
-## 验证方法
+## 历史记录
 
-在导航仓库执行构建和测试。仿真脚本来自配套 MuJoCo 仓库 tests/navigation，需要 Python 环境同时提供 MuJoCo、NumPy、PyYAML 与 Jazzy 的 rclpy。以下命令在独占本机 ROS 域中运行，需将 MUJOCO_ROOT 设为该仓库根目录。
-
-```bash
-source /opt/ros/jazzy/setup.bash
-./build.bash
-source install/setup.bash
-export NAVIGATION_ROOT="$PWD" ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_DOMAIN_ID=163
-unset ROS_STATIC_PEERS ROS_DISCOVERY_SERVER
-colcon test --packages-select ros_interfaces dbscan_cluster rog_map minco_planner minco_controller navi2 --event-handlers console_cohesion+
-colcon test-result --verbose
-scene="$MUJOCO_ROOT/tests/navigation"
-out=$(mktemp -d)
-python3 "$scene/test_dynamic_crossing.py"
-python3 "$scene/dynamic_crossing.py" > "$out/brakes.json"
-python3 "$scene/run_dynamic_crossing.py" "$out/empty" --mode off --empty
-python3 "$scene/run_dynamic_crossing.py" "$out/crossing" --mode guard
-python3 "$scene/run_dynamic_crossing.py" "$out/early" --cross-at 0.1
-python3 "$scene/run_dynamic_crossing.py" "$out/late" --cross-at 4.1
-python3 "$scene/run_dynamic_crossing.py" "$out/loss" --empty --dropout
-python3 "$scene/run_dynamic_crossing.py" "$out/crossdrop" --dropout
-python3 "$scene/run_dynamic_crossing.py" "$out/odom" --empty --odom-dropout
-python3 "$scene/run_dynamic_crossing.py" "$out/reset" --empty --reset
-python3 "$scene/run_dynamic_crossing.py" "$out/cancel" --empty --reset --cancel
-python3 "$scene/run_dynamic_crossing.py" "$out/localization" --empty --localization
-python3 "$scene/run_dynamic_crossing.py" "$out/fail" --empty --permanent-dropout
-```
-
-横穿时间相对单次发送的导航目标。去掉 --empty 并使用 --mode off 或 --mode shadow 可测量无制动保护下的接触基线。接触、意外超时、错时组触发制动或故障窗口出现运动指令都返回非零状态并保留记录。永久断流预期任务超时失败。每次使用新目录。result.json 包含结果和故障窗口统计，trace.csv 记录物理状态、车体命令、参考 ID、脚本目标和接触时间。commands.csv 记录指令接收时刻、平移和角速度以及当时最近收到的参考信息，executor.log 记录跟踪、复核和状态转换。两个话题的接收顺序可能不同，故障后是否仍使用旧参考以控制器实际发令的 [GuardCommand] 日志为准。ROS 时钟比物理时间多 1 s，任务在物理时间 1 s 发出。
+以下数据来自已移除的简化测试台，仅供追溯。后续导航验证按用户指定的方式进行。
 
 ## 仿真标定范围
 
