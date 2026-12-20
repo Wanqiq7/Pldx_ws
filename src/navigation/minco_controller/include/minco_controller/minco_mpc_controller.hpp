@@ -1,13 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
-
-#include "nav2_core/controller.hpp"
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
@@ -20,47 +19,59 @@
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "tf2_ros/buffer.h"
 
+#include "ros_interfaces/dynamic_execution.hpp"
 #include "ros_interfaces/msg/behavior.hpp"
 #include "ros_interfaces/msg/mpc_position_command.hpp"
 
 #include "log.hpp"
+#include "minco_controller/goal_checker.hpp"
 #include "minco_controller/mpc_solver.hpp"
 #include "minco_controller/performance/mpc_performance_monitor.hpp"
 
 namespace minco_controller {
 
-class MincoMpcController : public nav2_core::Controller
+class MincoMpcController
 {
 public:
   // === Constructor & Lifecycle ===
   MincoMpcController() = default;
-  ~MincoMpcController() override;
+  ~MincoMpcController();
 
   void configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
     std::string name,
     std::shared_ptr<tf2_ros::Buffer> tf,
-    std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros) override;
+    std::string global_frame = "camera_init",
+    std::string base_frame = "base_link_fake");
 
-  void cleanup() override;
-  void activate() override;
-  void deactivate() override;
+  void cleanup();
+  void activate();
+  void deactivate();
 
-  // === Core Planning Interfaces ===
+  // === Core Control Interfaces ===
   geometry_msgs::msg::TwistStamped computeVelocityCommands(const geometry_msgs::msg::PoseStamped & pose,
     const geometry_msgs::msg::Twist & velocity,
-    nav2_core::GoalChecker * goal_checker) override;
+    GoalChecker * goal_checker);
 
   void applyGravityCompensation(const nav_msgs::msg::Odometry::SharedPtr & odom, double & vx, double & vy);
 
-  void setPlan(const nav_msgs::msg::Path & path) override;
+  void setPlan(const nav_msgs::msg::Path & path);
 
-  void setSpeedLimit(const double & speed_limit, const bool & percentage) override;
-  bool cancel() override;
-  void reset() override;
+  void setSpeedLimit(const double & speed_limit, const bool & percentage);
+  bool cancel();
+  void reset();
+  void stopForMissingState();
+  bool getLatestOdom(nav_msgs::msg::Odometry & out) const;
 
 private:
   friend class MincoMpcControllerTestPeer;
-  bool inputsFreshLocked() const;
+  struct OdomSample
+  {
+    nav_msgs::msg::Odometry::SharedPtr message;
+    std::chrono::steady_clock::time_point received;
+    uint64_t fallback_epoch{0};
+  };
+  OdomSample selectOdomLocked(const rclcpp::Time & now, bool simulated) const;
+  bool inputsFreshLocked(const rclcpp::Time & now, bool simulated, const OdomSample & odom) const;
   bool goalInPoseFrame(const geometry_msgs::msg::PoseStamped & goal,
     const std::string & pose_frame,
     geometry_msgs::msg::PoseStamped & out) const;
@@ -69,6 +80,7 @@ private:
   void onOdom(const nav_msgs::msg::Odometry::SharedPtr msg);
   void onBehavior(const ros_interfaces::msg::Behavior::SharedPtr msg);
   void publishZeroCommand();
+  void writeZeroTwist();
   void applyTunnelCommandPolicy(geometry_msgs::msg::Twist & command) const;
 
   // === Utility & Helper Functions ===
@@ -109,6 +121,10 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr mpc_real_path_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_mpc_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr execution_pub_;
+  std::shared_ptr<ros_interfaces::DynamicExecution> guard_;
+  rclcpp::TimerBase::SharedPtr guardWatchdog_;
+  double lastControlStamp_{0.};
+  bool guardTrace_{false};
   bool execution_enabled_{false};
   bool planning_failed_{false};
   uint64_t reference_version_{0};
@@ -121,13 +137,12 @@ private:
   double odom_timeout_sec_{0.3};
   rclcpp::Time execution_start_;
 
-  // === TF & Costmap & Frames ===
+  // === TF & Frames ===
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
   rclcpp::Logger logger_{rclcpp::get_logger("MincoMpcController")};
   std::string name_;
 
   std::shared_ptr<tf2_ros::Buffer> tf_;
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
 
   std::string global_frame_;
   std::string base_frame_;
@@ -143,6 +158,11 @@ private:
   mutable std::mutex data_mtx_;
   ros_interfaces::msg::MpcPositionCommand::SharedPtr latest_opt_path_;
   nav_msgs::msg::Odometry::SharedPtr latest_odom_;
+  OdomSample previous_odom_;
+  uint64_t latest_odom_epoch_{0};
+  rclcpp::Clock::SharedPtr odom_clock_;
+  std::shared_ptr<std::atomic<uint64_t>> odom_epoch_;
+  rclcpp::JumpHandler::SharedPtr odom_jump_handler_;
 
   // Tunnel preparation is a decision input. Apply its command policy before
   // publishing /cmd_vel_mpc so transport nodes only convert and transmit it.

@@ -53,8 +53,6 @@ if(EXISTS "${_QPOASES_VENDOR_DIR}/include/qpOASES.hpp" AND EXISTS "${_QPOASES_VE
   set(_QPOASES_LINKED TRUE)
 endif()
 
-pluginlib_export_plugin_description_file(nav2_core minco_controller.xml)
-
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(minco_planner REQUIRED)

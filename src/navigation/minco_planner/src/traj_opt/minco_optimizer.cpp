@@ -1,5 +1,6 @@
 #include "traj_opt/minco_optimizer.hpp"
 #include "minco_core/planning_deadline.hpp"
+#include "traj_opt/dynamic_risk.hpp"
 
 #define POS_IDX 0
 #define VEL_IDX 1
@@ -12,7 +13,9 @@ double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
   const Eigen::Matrix3d & start_state,
   const Eigen::Matrix3d & end_state,
   const VecDf & local_magnitudes,
-  geometry_utils::Trajectory & out_traj)
+  geometry_utils::Trajectory & out_traj,
+  const DynamicRisk * risk,
+  bool dynamics_retry)
 {
   // 1. Setup the optimization problem
   last_iteration_count_ = 0;
@@ -20,6 +23,11 @@ double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
   last_objective_total_ = std::numeric_limits<double>::quiet_NaN();
   last_query_failure_count_ = 0;
   opt_vars_.query_failure_count = 0;
+  opt_vars_.risk = risk;
+  opt_vars_.penaltyWeights = cfg_.penaltyWeights;
+  if (dynamics_retry) {
+    opt_vars_.penaltyWeights.segment<2>(1) *= 4.;
+  }
 
   if (!setupProblemAndCheck(waypoints, start_state, end_state)) {
     cout << YELLOW << " -- [TrajOpt] Error in setup problem, force return." << RESET << endl;
@@ -62,7 +70,7 @@ double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
   lbfgs_params.min_step = 1.0e-32;
   lbfgs_params.g_epsilon = 0.0;
   lbfgs_params.delta = cfg_.opt_accuracy;  // Gradient tolerance
-  lbfgs_params.max_iterations = 256;
+  lbfgs_params.max_iterations = dynamics_retry ? 96 : 256;
 
   // 4. Run the optimizer
   // [Theory] L-BFGS is a limited-memory quasi-Newton method.
@@ -176,7 +184,8 @@ double MincoOptimizer::costFunctional(void * ptr, const VecDf & x, VecDf & g)
     partialGradByTimes,
     partialGradByCoeffs,
     opt_vars_.penalty_log,
-    opt_vars_.query_failure_count);
+    opt_vars_.query_failure_count,
+    opt_vars_.risk);
 
   // 6. Propagate gradients to points and times
   Mat3Df gradByPoints;
@@ -263,7 +272,8 @@ void MincoOptimizer::constraintsFunctional(const VecDf & T,
   VecDf & partialGradByTimes,
   MatD3f & partialGradByCoeffs,
   VecDf & penalty_log,
-  uint64_t & query_failure_count)
+  uint64_t & query_failure_count,
+  const DynamicRisk * risk)
 {
   // 1. Unpack bounds and weights
   const auto & safe_dist = magnitudeBounds[0];
@@ -285,6 +295,10 @@ void MincoOptimizer::constraintsFunctional(const VecDf & T,
   VecDf max_pena(4);
   max_pena.setZero();
 
+  VecDf startGrad;
+  if (risk)
+    startGrad = VecDf::Zero(piece_num);
+  double startTime = 0.;
   // 3. Loop over pieces and samples
   for (int i = 0; i < piece_num; i++) {
     minco_planner::PlanningDeadline::check();
@@ -380,6 +394,14 @@ void MincoOptimizer::constraintsFunctional(const VecDf & T,
 
       const auto node = (j == 0 || j == integral_res) ? 0.5 : 1.0;
       const double alpha = j * integralFrac;
+      if (risk) {
+        const auto sample = risk->evaluate(pos, startTime + s1);
+        tmp_cost += sample.cost;
+        gradPos += sample.gradient;
+        const double shift = node * step * sample.timeDerivative;
+        startGrad(i) += shift;
+        partialGradByTimes(i) += alpha * shift;
+      }
       partialGradByCoeffs.block<6, 3>(i * 6, 0) +=
         (beta0 * gradPos.transpose() + beta1 * gradVel.transpose() + beta2 * gradAcc.transpose()) * node *
         step;
@@ -387,6 +409,16 @@ void MincoOptimizer::constraintsFunctional(const VecDf & T,
         (gradPos.dot(vel) + gradVel.dot(acc) + gradAcc.dot(jer)) * alpha * node * step +
         node * integralFrac * tmp_cost;
       cost += node * step * tmp_cost;
+    }
+    startTime += T(i);
+  }
+  // Increasing T_i shifts the absolute time of every node in every later
+  // piece, in addition to scaling the local integration interval above.
+  if (risk) {
+    double suffix = 0.;
+    for (int i = piece_num - 1; i >= 0; --i) {
+      partialGradByTimes(i) += suffix;
+      suffix += startGrad(i);
     }
   }
 
@@ -506,7 +538,7 @@ void MincoOptimizer::setInitPsAndTs(const vec_Vec3f & init_ps, const VecDf & ini
 {
   // Store warm-start guesses. They will be applied after problem dimensions
   // are known (inside setupProblemAndCheck()).
-  if (init_ps.empty() || init_ts.size() == 0) {
+  if (init_ts.size() == 0) {
     opt_vars_.default_init = true;
     opt_vars_.init_ps.clear();
     opt_vars_.init_ts.resize(0);

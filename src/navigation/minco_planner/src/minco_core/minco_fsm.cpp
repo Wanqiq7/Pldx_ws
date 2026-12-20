@@ -35,16 +35,20 @@ void MincoFsm::cancelGoal()
 // 2) Core business interface
 // -----------------------------------------------------------------------------
 
-void MincoFsm::callMainFsmOnce()
+void MincoFsm::callMainFsmOnce(bool poll_only)
 {
   if (!planner_ || !recovery_server_) {
     return;
   }
 
+  if (poll_only && (!has_goal_ || (state_ != State::GENERATE_TRAJ && state_ != State::FOLLOW_TRAJ &&
+                                    state_ != State::BRAKING && state_ != State::HOLDING)))
+    return;
+
   // Consume latest goal (createPlan only sets this flag).
   // Disabled to prevent zero-velocity deadlock
   // if (state_ != State::EMER_STOP && state_ != State::RECOVERING) {
-  if (state_ != State::RECOVERING) {
+  if (!poll_only && state_ != State::RECOVERING) {
     geometry_msgs::msg::PoseStamped new_goal;
     if (planner_->consumePendingGoal(new_goal)) {
       goal_ = new_goal;
@@ -58,6 +62,20 @@ void MincoFsm::callMainFsmOnce()
   // Get current robot pose.
   geometry_msgs::msg::PoseStamped current_pose;
   const bool has_odom = planner_->getRobotPose(current_pose);
+
+  if (poll_only && !has_odom && !planner_->guarding())
+    return;
+
+  if (planner_->guarding() && has_goal_ && state_ != State::FAILED && state_ != State::BRAKING &&
+      state_ != State::HOLDING && (planner_->guardBlocked() || !has_odom)) {
+    planner_->beginBraking(has_odom ? "guard_blocked" : "odom_missing");
+    emer_stop_start_time_ = planner_->nowSeconds();
+    holdRetry_ = emer_stop_start_time_;
+    stopSince_ = lastStopSample_ = -1.;
+    changeState("DYNAMIC_GUARD", State::BRAKING);
+    if (poll_only)
+      return;
+  }
 
   switch (state_) {
   case State::INIT: {
@@ -112,17 +130,25 @@ void MincoFsm::callMainFsmOnce()
       // to prevent the zero-velocity deadlock.
     };
 
-    const auto result = planner_->planAsync(current_pose, goal_, true);
+    const auto result = planner_->planAsync(current_pose, goal_, true, poll_only);
     // A timeout is not evidence of being stuck; the planner retries after its cooldown.
     if (!result || *result == MincoPlanner::PlanOutcome::TIMEOUT) {
       return;
     }
     if (*result == MincoPlanner::PlanOutcome::INFEASIBLE || *result == MincoPlanner::PlanOutcome::UNSAFE) {
+      if (planner_->guarding()) {
+        planner_->beginBraking(
+          *result == MincoPlanner::PlanOutcome::UNSAFE ? "unsafe_plan" : "infeasible_plan");
+        return;
+      }
       handle_generate_replan_failure("GEN_STUCK_TRIGGER_RECOVERING", "GENERATE_RECOVERY_FAIL");
       return;
     }
 
-    recovery_attempts_ = 0;
+    if (*result == MincoPlanner::PlanOutcome::COMMITTED) {
+      recovery_server_->onReplanSuccess();
+      recovery_attempts_ = 0;
+    }
     traveled_dist_ = 0.0;
     changeState("GENERATE_TRAJ", State::FOLLOW_TRAJ);
     break;
@@ -145,19 +171,20 @@ void MincoFsm::callMainFsmOnce()
 
     const bool trajectory_safe = planner_->isTrajSafe();
     const bool trajectory_expired = planner_->isTrajectoryTimeExpired(now_s);
-    bool need_replan = trajectory_expired || !trajectory_safe || planner_->planningInProgress();
-
-    // Force local replanning every second, even while the current trajectory is safe.
-    if (now_s - last_replan_time_ > 1.0) {
-      need_replan = true;
-      last_replan_time_ = now_s;
-    }
-
-    if (!need_replan) {
+    const bool planning = planner_->planningInProgress();
+    const bool dynamic = !poll_only && planner_->hasActiveDynamicTarget(current_pose);
+    const double elapsed = now_s - last_replan_time_;
+    const bool periodic = !poll_only && (dynamic ? elapsed >= .20 - 1e-6 : elapsed > 1.);
+    const bool refresh_before_expiry =
+      !poll_only && planner_->isTrajectoryTimeExpired(now_s + .20);
+    if (!(trajectory_expired || !trajectory_safe || planning || periodic || refresh_before_expiry)) {
       return;
     }
 
-    const auto result = planner_->planAsync(current_pose, goal_, false);
+    const auto result = planner_->planAsync(current_pose, goal_, dynamic, poll_only);
+    if (periodic && !planning && !result && planner_->planningInProgress()) {
+      last_replan_time_ = now_s;
+    }
     // KEPT_PREVIOUS means the refresh failed: keep tracking without resetting the
     // recovery failure count.
     if (!result || *result == MincoPlanner::PlanOutcome::KEPT_PREVIOUS) {
@@ -168,6 +195,11 @@ void MincoFsm::callMainFsmOnce()
       // A failed refresh may fall back to an unexpired safe trajectory. An
       // unsafe trajectory must be revoked even when its nominal duration remains.
       if (can_follow_old_trajectory && !planner_->isTrajectoryTimeExpired(planner_->nowSeconds())) {
+        return;
+      }
+
+      if (planner_->guarding()) {
+        planner_->beginBraking(can_follow_old_trajectory ? "traj_expired" : "traj_unsafe");
         return;
       }
 
@@ -219,12 +251,6 @@ void MincoFsm::callMainFsmOnce()
         return;
       }
 
-      // 4. 处于 NONE 状态
-      // Disabled to prevent zero-velocity deadlock
-      // if (!stop_published_) {
-      //   planner_->publishEmergencyStop(current_pose);
-      //   stop_published_ = true;
-      // }
       return;
     }
 
@@ -232,6 +258,53 @@ void MincoFsm::callMainFsmOnce()
     recovery_attempts_ = 0;
 
     traveled_dist_ = 0.0;
+    return;
+  }
+
+  case State::BRAKING:
+  case State::HOLDING: {
+    const double now = planner_->nowSeconds();
+    if (now < emer_stop_start_time_ || now - emer_stop_start_time_ > planner_->holdTimeout()) {
+      failGoal("DYNAMIC_WAIT_TIMEOUT");
+      return;
+    }
+    if (!has_odom) {
+      stopSince_ = lastStopSample_ = -1.;
+      return;
+    }
+
+    const bool submit = !poll_only && now >= holdRetry_ - 1e-6;
+    const auto result = planner_->planAsync(current_pose, goal_, true, !submit);
+    if (result == MincoPlanner::PlanOutcome::COMMITTED) {
+      recovery_server_->onReplanSuccess();
+      recovery_attempts_ = 0;
+      last_replan_time_ = now;
+      changeState(state_ == State::BRAKING ? "braking_replan_committed" : "holding_replan_committed",
+        State::FOLLOW_TRAJ);
+      return;
+    }
+    if (submit && !result && planner_->planningInProgress()) {
+      holdRetry_ = now + .20;
+    }
+
+    if (poll_only) {
+      return;
+    }
+    double sample = 0.;
+    if (!planner_->stoppedSample(sample, lastStopSample_) || sample < lastStopSample_) {
+      stopSince_ = lastStopSample_ = -1.;
+      if (state_ == State::HOLDING) {
+        changeState("CHASSIS_CHANGED", State::BRAKING);
+      }
+      return;
+    }
+    lastStopSample_ = sample;
+    if (stopSince_ < 0.) {
+      stopSince_ = sample;
+    }
+    if (state_ == State::BRAKING && sample - stopSince_ >= .20 - 1e-6) {
+      changeState("braking_measured_stopped", State::HOLDING);
+    }
     return;
   }
 
@@ -260,8 +333,12 @@ void MincoFsm::callMainFsmOnce()
       return;
     }
 
-    // 条件3: 持续高频下发伪指令覆盖 MPC
-    planner_->publishEscapeCommand(current_pose, current_escape_vel_);
+    // A rejected escape cannot move the robot. Retry global planning on
+    // the next tick while the recovery cooldown prevents another push.
+    if (!planner_->publishEscapeCommand(current_pose, current_escape_vel_)) {
+      recovery_server_->finishRecovery(false, now_s);
+      changeState("ESCAPE_BLOCKED", State::GENERATE_TRAJ, true);
+    }
     return;
   }
 
@@ -272,57 +349,6 @@ void MincoFsm::callMainFsmOnce()
       changeState("FAILED", State::WAIT_GOAL);
     }
     return;
-
-    // Disabled to prevent zero-velocity deadlock
-    /*
-    case State::EMER_STOP: {
-      if (!has_odom) {
-        return;
-      }
-
-      // 1) First run: publish independent brake trajectory.
-      if (!stop_published_) {
-        planner_->publishEmergencyStop(current_pose);
-        stop_published_ = true;
-        emer_stop_start_time_ = planner_->nowSeconds();
-      }
-
-      // 2) Timeout protection: avoid deadlock.
-      const double now_s = planner_->nowSeconds();
-      if (std::isfinite(now_s) && std::isfinite(emer_stop_start_time_) &&
-          (now_s - emer_stop_start_time_) > 2.0) {
-        // Keep mission goal so FSM can retry planning automatically after emergency stop timeout.
-        changeState("EMER_TIMEOUT", has_goal_ ? State::GENERATE_TRAJ : State::WAIT_GOAL);
-        return;
-      }
-
-      // 3) Still try to find safe path to recover without fully stopping.
-      bool recover_possible = false;
-      if (planner_->PlanGlobalPath(current_pose, goal_)) {
-        if (planner_->ReplanLocal(current_pose)) {
-          recover_possible = true;
-        }
-      }
-
-      if (recover_possible) {
-        recovery_server_->finishRecovery(true, now_s);
-        changeState("EMER_RECOVER", State::FOLLOW_TRAJ);
-        return;
-      }
-
-      // 4) Blocking wait until fully stopped.
-      const Eigen::Vector3d speed = planner_->getCurrentSpeed();
-      if (std::isfinite(speed.head<2>().norm()) && speed.head<2>().norm() > 0.1) {
-        return;
-      }
-
-      // 5) Recovery: stopped, check safety before leaving EMER_STOP.
-      recovery_server_->finishRecovery(false, now_s);
-      // Keep mission goal so robot can continue navigating once it is safe/stopped.
-      changeState("EMER_SAFE", has_goal_ ? State::GENERATE_TRAJ : State::WAIT_GOAL);
-      return;
-    }
-    */
 
   default:
     break;
@@ -345,6 +371,10 @@ namespace {
     return "GENERATE_TRAJ";
   case MincoFsm::State::FOLLOW_TRAJ:
     return "FOLLOW_TRAJ";
+  case MincoFsm::State::BRAKING:
+    return "BRAKING";
+  case MincoFsm::State::HOLDING:
+    return "HOLDING";
   case MincoFsm::State::RECOVERING:
     return "RECOVERING";
   case MincoFsm::State::FAILED:
@@ -375,11 +405,13 @@ void MincoFsm::failGoal(const char * caller)
   recovery_server_->reset();
   changeState(caller, State::FAILED);
   planner_->invalidateTrajectory(true);
-  std::cerr << "[MincoFSM] [" << (caller ? caller : "?") << "] goal failed after "
-            << (recovery_attempts_ - 1) << " recovery attempts without a committed reference" << std::endl;
+  RCLCPP_ERROR(rclcpp::get_logger("minco_fsm"),
+    "[MincoFSM] [%s] goal failed after %d recovery attempts without a committed reference",
+    caller ? caller : "?",
+    std::max(0, recovery_attempts_ - 1));
 }
 
-void MincoFsm::changeState(const char * caller, State new_state)
+void MincoFsm::changeState(const char * caller, State new_state, bool reference_revoked)
 {
   if (state_ == new_state) {
     return;
@@ -387,29 +419,31 @@ void MincoFsm::changeState(const char * caller, State new_state)
 
   // Revoke both the interrupted trajectory and the final escape command.
   // GENERATE_TRAJ must produce a fresh cold-start trajectory before tracking.
-  if (new_state == State::RECOVERING || state_ == State::RECOVERING) {
+  if (!reference_revoked && (new_state == State::RECOVERING || state_ == State::RECOVERING)) {
     planner_->invalidateTrajectory();
   }
-
-  // Leaving recovery-related states: clear debug visualization and reset recovery runtime.
-  // Disabled to prevent zero-velocity deadlock
-  // if ((state_ == State::RECOVERING || state_ == State::EMER_STOP) && new_state != State::RECOVERING &&
-  //     new_state != State::EMER_STOP) {
-  if (state_ == State::RECOVERING && new_state != State::RECOVERING) {
+  // finishRecovery records the cooldown. Only a new mission or cancellation
+  // should reset that clock. A rejected escape has already cleared its markers.
+  if (!reference_revoked && state_ == State::RECOVERING) {
     planner_->clearRecoveryDebugVisualization();
-    recovery_server_->reset();
   }
 
-  (void)caller;
+  if (planner_->guarding()) {
+    // Use the ROS logging lock shared by GuardWire. A separately buffered
+    // stdout stream can otherwise split an event in the merged process log.
+    RCLCPP_INFO(rclcpp::get_logger("minco_fsm"),
+      "[MincoFSM] t=%.6f %s -> %s %s",
+      planner_->nowSeconds(),
+      StateToString(state_),
+      StateToString(new_state),
+      caller ? caller : "?");
+  }
 
   // std::cout << "[MincoFSM] [" << (caller ? caller : "?") << "] change state from ["
   //           << StateToString(state_) << "] to [" << StateToString(new_state) << "]" << std::endl;
 
   last_state_ = state_;
   state_ = new_state;
-  // Disabled to prevent zero-velocity deadlock
-  // stop_published_ = false;
-  // goal_stop_published_ = false;
 }
 
 }  // namespace minco_planner

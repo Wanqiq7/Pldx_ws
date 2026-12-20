@@ -13,16 +13,15 @@
   <depend>builtin_interfaces</depend>
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
-  <depend>nav2_costmap_2d</depend>
-  <depend>nav2_core</depend>
-  <depend>nav2_util</depend>
   <depend>nav_msgs</depend>
-  <depend>pluginlib</depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_lifecycle</depend>
+  <depend>tf2_geometry_msgs</depend>
   <depend>tf2_ros</depend>
   <depend>ros_interfaces</depend>
   <depend>rog_map</depend>
+  <depend>dbscan_cluster</depend>
+  <depend>yaml_cpp_vendor</depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
 

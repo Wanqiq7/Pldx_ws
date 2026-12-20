@@ -235,53 +235,12 @@ void publishBackupTrajectory(const traj_opt::Trajectory & backup_traj,
   pub->publish(traj_msg);
 }
 
-void publishEscapeCommand(const geometry_msgs::msg::PoseStamped & current_pose,
-  const Eigen::Vector2d & escape_vel,
-  double current_yaw,
-  const rclcpp::Publisher<ros_interfaces::msg::MpcPositionCommand>::SharedPtr & pub,
-  uint32_t & trajectory_id_counter,
-  const std_msgs::msg::Header & header)
-{
-  // const double escape_duration = 0.5;  // seconds
-  // 1. 构造空间伪轨迹 (平滑匀加速脱困曲线)
-  // 多项式定义: p(t) = c0*t^5 + c1*t^4 + c2*t^3 + c3*t^2 + c4*t + c5
-  traj_opt::Trajectory escape_traj;
-  Eigen::MatrixXd cMat(3, 6);
-  cMat.setZero();
-  // 第 5 列 (c5) -> 常数项 (t^0): 设定起点为机器人的当前位置
-  cMat(0, 5) = current_pose.pose.position.x;
-  cMat(1, 5) = current_pose.pose.position.y;
-  cMat(2, 5) = 0.0;
-
-  // 第 4 列 (c4) -> 一次项 (t^1): 初始速度强制为 0，防止 QP 求解器因无限加速度崩溃 (Error 36)
-  cMat(0, 4) = escape_vel.x();
-  cMat(1, 4) = escape_vel.y();
-  cMat(2, 4) = 0.0;
-
-  escape_traj.emplace_back(0.5, cMat);  // 持续 0.5s
-  escape_traj.start_WT =
-    static_cast<double>(header.stamp.sec) + static_cast<double>(header.stamp.nanosec) * 1e-9;
-
-  // 2. 构造姿态伪轨迹
-  traj_opt::Trajectory yaw_traj;
-  Eigen::MatrixXd yMat(3, 6);
-  yMat.setZero();
-
-  // 第 5 列 (c5) -> 常数项 (t^0): 锁定当前偏航角
-  yMat(0, 5) = current_yaw;
-
-  yaw_traj.emplace_back(0.5, yMat);
-  yaw_traj.start_WT = escape_traj.start_WT;
-
-  // 3. 下发
-  publishOptimizedTrajectory(escape_traj, yaw_traj, pub, trajectory_id_counter, header, 10, 0.05);
-}
-
 std::vector<Eigen::Vector3d> getSparseWaypoints(const std::vector<Eigen::Vector3d> & path,
   double max_vel,
   double max_acc,
   bool goal_reached,
-  const std::function<bool(const Eigen::Vector3d &, const Eigen::Vector3d &)> & is_line_free)
+  const std::function<bool(const Eigen::Vector3d &, const Eigen::Vector3d &)> & is_line_free,
+  const std::function<bool(const Eigen::Vector3d &, const Eigen::Vector3d &)> & is_adjacent_edge_free)
 {
   std::vector<Eigen::Vector3d> sparse;
   if (path.empty()) {
@@ -292,9 +251,15 @@ std::vector<Eigen::Vector3d> getSparseWaypoints(const std::vector<Eigen::Vector3
   if (path.size() < 2) {
     return sparse;
   }
+  const auto direct = [&]() -> std::vector<Eigen::Vector3d> {
+    const auto & check = path.size() == 2 && is_adjacent_edge_free ? is_adjacent_edge_free : is_line_free;
+    if (check && !check(path.front(), path.back())) {
+      return {};
+    }
+    return {path.front(), path.back()};
+  };
   if (path.size() == 2) {
-    sparse.push_back(path.back());
-    return sparse;
+    return direct();
   }
 
   // 1) Build arc-length mapping
@@ -308,17 +273,15 @@ std::vector<Eigen::Vector3d> getSparseWaypoints(const std::vector<Eigen::Vector3
   }
   const double total_length = accumulated_dist.back();
   if (!(std::isfinite(total_length) && total_length > 1e-3)) {
-    sparse.push_back(path.back());
-    return sparse;
+    return direct();
   }
 
   // 2) Heuristic trapezoid / triangle velocity profile
   const double v_ref = max_vel;
   const double a_ref = max_acc;
 
-  if (v_ref <= 1e-6) {
-    sparse.push_back(path.back());
-    return sparse;
+  if (!std::isfinite(v_ref) || !std::isfinite(a_ref) || v_ref <= 1e-6 || a_ref <= 1e-6) {
+    return direct();
   }
 
   const double d_acc_ref = v_ref * v_ref / (2.0 * a_ref);
@@ -326,7 +289,7 @@ std::vector<Eigen::Vector3d> getSparseWaypoints(const std::vector<Eigen::Vector3
   double t_acc = v_ref / a_ref;
   double t_flat = 0.0;
 
-  double t_dec = goal_reached ? t_acc : 0.0;  // 到达全局终点时保留减速段，否则开放式巡航
+  double t_dec = goal_reached ? t_acc : 0.0;            // 到达全局终点时保留减速段，否则开放式巡航
   const double d_dec = goal_reached ? d_acc_ref : 0.0;  // 末段减速所需距离
   if (total_length > d_acc_ref + d_dec) {
     const double d_flat = total_length - (d_acc_ref + d_dec);
@@ -355,8 +318,7 @@ std::vector<Eigen::Vector3d> getSparseWaypoints(const std::vector<Eigen::Vector3
 
   const double t_total = t_acc + t_flat + std::max(0.0, t_dec);
   if (!(std::isfinite(t_total) && t_total > 1e-6)) {
-    sparse.push_back(path.back());
-    return sparse;
+    return direct();
   }
 
   auto arcLengthToIndex = [&accumulated_dist](double s) -> size_t {
@@ -444,55 +406,28 @@ std::vector<Eigen::Vector3d> getSparseWaypoints(const std::vector<Eigen::Vector3
     target_indices.push_back(last_idx);
   }
 
-  // 4) Safety Verification & Repair
-  size_t current_safe_idx = 0u;
-  for (size_t ti = 1; ti < target_indices.size(); ++ti) {
-    minco_planner::PlanningDeadline::check();
-    const size_t target_idx = target_indices[ti];
-    if (target_idx <= current_safe_idx || target_idx >= path.size()) {
+  // Subdivide a rejected shortcut at its largest deviation. Both halves
+  // need approval. A blocked adjacent pair leaves no valid seed.
+  std::reverse(target_indices.begin(), target_indices.end());
+  target_indices.pop_back();  // start
+  size_t current = 0;
+  while (!target_indices.empty()) {
+    PlanningDeadline::check();
+    const size_t target = target_indices.back();
+    const auto & check =
+      target == current + 1 && is_adjacent_edge_free ? is_adjacent_edge_free : is_line_free;
+    if (check && !check(sparse.back(), path[target])) {
+      if (target <= current + 1) {
+        return {};
+      }
+      target_indices.push_back(findCornerIndex(current, target));
       continue;
     }
-
-    // Try to connect current_safe_idx -> target_idx; if collision, insert corner(s).
-    size_t guard = 0u;
-    while (guard++ < 32u && target_idx > current_safe_idx) {
-      minco_planner::PlanningDeadline::check();
-      const bool line_free = is_line_free ? is_line_free(path[current_safe_idx], path[target_idx]) : true;
-      if (line_free) {
-        Eigen::Vector3d p = path[target_idx];
-        p.z() = 0.0;
-        if ((p - sparse.back()).head<2>().norm() > 1e-6) {
-          sparse.push_back(p);
-        }
-        current_safe_idx = target_idx;
-        break;
-      }
-
-      // Collision: recover a corner point inside (current_safe_idx, target_idx)
-      size_t corner_idx = findCornerIndex(current_safe_idx, target_idx);
-      if (corner_idx <= current_safe_idx || corner_idx >= target_idx) {
-        // Fallback: force progress by inserting the next raw point.
-        corner_idx = current_safe_idx + 1u;
-        if (corner_idx >= target_idx) {
-          // Worst-case: cannot progress further, just stop trying this target.
-          break;
-        }
-      }
-
-      Eigen::Vector3d corner = path[corner_idx];
-      corner.z() = 0.0;
-      if ((corner - sparse.back()).head<2>().norm() > 1e-6) {
-        sparse.push_back(corner);
-      }
-      current_safe_idx = corner_idx;
+    target_indices.pop_back();
+    if ((path[target] - sparse.back()).head<2>().norm() > 1e-6) {
+      sparse.emplace_back(path[target].x(), path[target].y(), 0.);
     }
-  }
-
-  // Ensure goal is included
-  if ((path.back() - sparse.back()).head<2>().norm() > 1e-6) {
-    Eigen::Vector3d goal = path.back();
-    goal.z() = 0.0;
-    sparse.push_back(goal);
+    current = target;
   }
 
   return sparse;
@@ -622,100 +557,6 @@ void VelPropogation(const std::vector<double> & seg_len, double amax, std::vecto
   }
 }
 
-bool isLineFree(
-  nav2_costmap_2d::Costmap2D * costmap, const Eigen::Vector3d & p1, const Eigen::Vector3d & p2)
-{
-  if (!costmap) {
-    return true;
-  }
-
-  unsigned int mx, my;
-  double dist = (p2 - p1).norm();
-  int steps = static_cast<int>(std::ceil(dist / costmap->getResolution()));
-  if (steps <= 0) {
-    return true;
-  }
-
-  for (int i = 0; i <= steps; ++i) {
-    minco_planner::PlanningDeadline::check();
-    double t = static_cast<double>(i) / static_cast<double>(steps);
-    Eigen::Vector3d p = p1 + (p2 - p1) * t;
-    if (costmap->worldToMap(p.x(), p.y(), mx, my)) {
-      if (costmap->getCost(mx, my) >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-bool worldToMap(nav2_costmap_2d::Costmap2D * costmap,
-  const rclcpp::Logger & logger,
-  double wx,
-  double wy,
-  unsigned int & mx,
-  unsigned int & my)
-{
-  if (!costmap) {
-    RCLCPP_DEBUG(logger, "worldToMap: costmap is null");
-    return false;
-  }
-
-  if (wx < costmap->getOriginX() || wy < costmap->getOriginY()) {
-    RCLCPP_DEBUG(logger,
-      "worldToMap: Position (%.2f, %.2f) is before origin (%.2f, %.2f)",
-      wx,
-      wy,
-      costmap->getOriginX(),
-      costmap->getOriginY());
-    return false;
-  }
-
-  double dx = (wx - costmap->getOriginX()) / costmap->getResolution();
-  double dy = (wy - costmap->getOriginY()) / costmap->getResolution();
-
-  if (dx < 0.0 || dy < 0.0) {
-    RCLCPP_DEBUG(logger, "worldToMap: Computed cell coordinates (%.2f, %.2f) are negative", dx, dy);
-    return false;
-  }
-
-  int mx_int = static_cast<int>(std::round(dx));
-  int my_int = static_cast<int>(std::round(dy));
-
-  if (mx_int < 0 || my_int < 0 || mx_int >= static_cast<int>(costmap->getSizeInCellsX()) ||
-      my_int >= static_cast<int>(costmap->getSizeInCellsY())) {
-    RCLCPP_DEBUG(logger,
-      "worldToMap: Cell coordinates (%d, %d) are out of bounds [0, %u) x [0, %u)",
-      mx_int,
-      my_int,
-      costmap->getSizeInCellsX(),
-      costmap->getSizeInCellsY());
-    return false;
-  }
-
-  mx = static_cast<unsigned int>(mx_int);
-  my = static_cast<unsigned int>(my_int);
-  return true;
-}
-
-void mapToWorld(nav2_costmap_2d::Costmap2D * costmap, double mx, double my, double & wx, double & wy)
-{
-  if (!costmap) {
-    wx = 0.0;
-    wy = 0.0;
-    return;
-  }
-  wx = costmap->getOriginX() + mx * costmap->getResolution();
-  wy = costmap->getOriginY() + my * costmap->getResolution();
-}
-
-void clearRobotCell(nav2_costmap_2d::Costmap2D * costmap, unsigned int mx, unsigned int my)
-{
-  if (!costmap) {
-    return;
-  }
-  costmap->setCost(mx, my, nav2_costmap_2d::FREE_SPACE);
-}
 void compensateLeverArm(double v_lidar_x,
   double v_lidar_y,
   double omega_z,

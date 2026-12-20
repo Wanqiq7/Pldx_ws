@@ -17,14 +17,9 @@ TEST(ChassisInput, PublicRosInputUsesPhysicalPoseAndChildTwist)
   // Legacy overrides must not reintroduce a second installation compensation.
   node->declare_parameter("FollowPath.lidar_offset_y", -0.2);
   node->declare_parameter("FollowPath.use_small_gyro_mode", false);
-  auto costmap = std::make_shared<nav2_costmap_2d::Costmap2DROS>("test_costmap");
-  costmap->set_parameter(rclcpp::Parameter("global_frame", "camera_init"));
-  costmap->set_parameter(rclcpp::Parameter("robot_base_frame", "base_link_fake"));
-  costmap->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
-  costmap->on_configure(rclcpp_lifecycle::State());
   auto buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
   minco_controller::MincoMpcController controller;
-  controller.configure(node, "FollowPath", buffer, costmap);
+  controller.configure(node, "FollowPath", buffer, "camera_init", "base_link_fake");
   auto io = std::make_shared<rclcpp::Node>("chassis_input_test_io");
   auto odomPublisher = io->create_publisher<nav_msgs::msg::Odometry>("/test/chassis_odom", 1);
   auto referencePublisher = io->create_publisher<ros_interfaces::msg::MpcPositionCommand>("/opt_path", 1);
@@ -97,7 +92,6 @@ TEST(ChassisInput, PublicRosInputUsesPhysicalPoseAndChildTwist)
   controller.cleanup();
   executor.remove_node(node->get_node_base_interface());
   executor.remove_node(io);
-  costmap->on_cleanup(rclcpp_lifecycle::State());
   rclcpp::shutdown();
 }
 }  // namespace

@@ -1,4 +1,6 @@
 #include "minco_core/components/global_path_searcher.hpp"
+#include "grid_line.hpp"
+#include "minco_core/components/velocity_field.hpp"
 #include "minco_core/planning_deadline.hpp"
 
 #include <algorithm>
@@ -11,61 +13,12 @@ namespace minco_planner {
 
 namespace {
 
-bool projectStartToFreeCell(
-  const std::shared_ptr<rog_map::MapQueryInterface> & map, unsigned int & mx, unsigned int & my)
-{
-  if (!map || map->isFree(mx, my)) {
-    return true;
-  }
-  const unsigned int nx = map->sizeX();
-  const unsigned int ny = map->sizeY();
-  const int dx4[4] = {1, -1, 0, 0};
-  const int dy4[4] = {0, 0, 1, -1};
-  for (int k = 0; k < 4; ++k) {
-    minco_planner::PlanningDeadline::check();
-    int sx = static_cast<int>(mx) + dx4[k];
-    int sy = static_cast<int>(my) + dy4[k];
-    if (sx < 0 || sy < 0 || sx >= static_cast<int>(nx) || sy >= static_cast<int>(ny)) {
-      continue;
-    }
-    if (map->isFree(static_cast<unsigned int>(sx), static_cast<unsigned int>(sy))) {
-      mx = static_cast<unsigned int>(sx);
-      my = static_cast<unsigned int>(sy);
-      return true;
-    }
-  }
-  constexpr int kMaxRadius = 50;
-  for (int r = 1; r <= kMaxRadius; ++r) {
-    minco_planner::PlanningDeadline::check();
-    for (int dy = -r; dy <= r; ++dy) {
-      minco_planner::PlanningDeadline::check();
-      for (int dx = -r; dx <= r; ++dx) {
-        minco_planner::PlanningDeadline::check();
-        if (std::abs(dx) != r && std::abs(dy) != r) {
-          continue;
-        }
-        int cx = static_cast<int>(mx) + dx;
-        int cy = static_cast<int>(my) + dy;
-        if (cx < 0 || cy < 0 || cx >= static_cast<int>(nx) || cy >= static_cast<int>(ny)) {
-          continue;
-        }
-        if (map->isFree(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy))) {
-          mx = static_cast<unsigned int>(cx);
-          my = static_cast<unsigned int>(cy);
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 const char * cellCostLabel(const unsigned char cost)
 {
-  if (cost == nav2_costmap_2d::NO_INFORMATION) {
+  if (cost == cost_values::NO_INFORMATION) {
     return "unknown";
   }
-  if (cost >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
+  if (cost >= cost_values::INSCRIBED_INFLATED_OBSTACLE) {
     return "blocked/inflated";
   }
   if (cost > 128u) {
@@ -76,10 +29,10 @@ const char * cellCostLabel(const unsigned char cost)
 
 bool smacTraversableCost(const unsigned char cost, const bool allow_unknown)
 {
-  if (cost == nav2_costmap_2d::NO_INFORMATION) {
+  if (cost == cost_values::NO_INFORMATION) {
     return allow_unknown;
   }
-  return cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+  return cost < cost_values::INSCRIBED_INFLATED_OBSTACLE;
 }
 
 void logCellDiagnostics(const rclcpp::Logger & logger,
@@ -129,9 +82,9 @@ void logCellDiagnostics(const rclcpp::Logger & logger,
       const unsigned int uy = static_cast<unsigned int>(cy);
       const unsigned char nb_cost = query->value(ux, uy);
       ++valid;
-      if (nb_cost == nav2_costmap_2d::NO_INFORMATION) {
+      if (nb_cost == cost_values::NO_INFORMATION) {
         ++unknown;
-      } else if (nb_cost >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
+      } else if (nb_cost >= cost_values::INSCRIBED_INFLATED_OBSTACLE) {
         ++blocked;
       } else {
         ++free;
@@ -239,15 +192,35 @@ bool GlobalPathSearcher::normalizePoseToFrame(const geometry_msgs::msg::PoseStam
   }
 }
 
+bool GlobalPathSearcher::prepareSearch(PlannerModeContext & context)
+{
+  if (!context.pinQueries()) {
+    RCLCPP_WARN(logger_, "Cannot start global search without a valid map snapshot and transform");
+    return false;
+  }
+  setQuery(context.globalQuery());
+  if (use_smac_ && smac_) {
+    smac_->setESDFQuery(context.dynamicQuery());
+  } else if (astar_) {
+    astar_->setESDFQuery(context.dynamicQuery());
+  }
+  return true;
+}
+
 bool GlobalPathSearcher::plan(const geometry_msgs::msg::PoseStamped & start,
   const geometry_msgs::msg::PoseStamped & goal,
   const PlannerModeContext & mode_context,
   std::vector<geometry_msgs::msg::PoseStamped> & latest_global_path)
 {
-  if (mode_context.mode() == PlannerMode::PRIORMAP) {
-    return planPriorMap(start, goal, mode_context, latest_global_path);
+  auto context = mode_context;
+  latest_global_path.clear();
+  if (!prepareSearch(context)) {
+    return false;
   }
-  return planExploration(start, goal, mode_context, latest_global_path);
+  if (context.mode() == PlannerMode::PRIORMAP) {
+    return planPriorMap(start, goal, context, latest_global_path);
+  }
+  return planExploration(start, goal, context, latest_global_path);
 }
 
 bool GlobalPathSearcher::planPriorMap(const geometry_msgs::msg::PoseStamped & start,
@@ -256,7 +229,7 @@ bool GlobalPathSearcher::planPriorMap(const geometry_msgs::msg::PoseStamped & st
   std::vector<geometry_msgs::msg::PoseStamped> & latest_global_path)
 {
   if (!astar_ || !mode_context.globalQuery()) {
-    RCLCPP_ERROR(logger_, "[MincoPlanner] Nav2 costmap global search query is unavailable.");
+    RCLCPP_ERROR(logger_, "[MincoPlanner] Static prior costmap global search query is unavailable.");
     return false;
   }
 
@@ -279,9 +252,8 @@ bool GlobalPathSearcher::planPriorMap(const geometry_msgs::msg::PoseStamped & st
 
   return makePlanOnQuery(start_map.pose,
     goal_map.pose,
-    mode_context.globalQuery(),
-    mode_context.outputFrame(),
-    "Nav2 costmap",
+    mode_context,
+    "Static prior costmap",
     tolerance_,
     cancel_checker,
     dummy,
@@ -328,9 +300,9 @@ bool GlobalPathSearcher::planExploration(const geometry_msgs::msg::PoseStamped &
   bool goal_traversable = false;
   if (goal_inside) {
     const unsigned char goal_cost = query->value(gx, gy);
-    goal_traversable = goal_cost == nav2_costmap_2d::NO_INFORMATION
+    goal_traversable = goal_cost == cost_values::NO_INFORMATION
                          ? !mode_context.explorationUnknownAsOccupied()
-                         : goal_cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+                         : goal_cost < cost_values::INSCRIBED_INFLATED_OBSTACLE;
   }
   if (goal_traversable) {
     nav_msgs::msg::Path direct_plan;
@@ -338,8 +310,7 @@ bool GlobalPathSearcher::planExploration(const geometry_msgs::msg::PoseStamped &
     direct_plan.header.frame_id = mode_context.outputFrame();
     if (makePlanOnQuery(start_rog.pose,
           goal_rog.pose,
-          query,
-          mode_context.outputFrame(),
+          mode_context,
           "ROGMap",
           tolerance_,
           cancel_checker,
@@ -373,16 +344,11 @@ bool GlobalPathSearcher::planExploration(const geometry_msgs::msg::PoseStamped &
   const bool allow_unknown = !mode_context.explorationUnknownAsOccupied();
   const auto traversable = [&costs, allow_unknown](size_t idx) {
     const unsigned char cost = costs[idx];
-    if (cost == nav2_costmap_2d::NO_INFORMATION) {
+    if (cost == cost_values::NO_INFORMATION) {
       return allow_unknown;
     }
-    return cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+    return cost < cost_values::INSCRIBED_INFLATED_OBSTACLE;
   };
-
-  const size_t start_idx = index_of(sx, sy);
-  if (!traversable(start_idx)) {
-    projectStartToFreeCell(query, sx, sy);
-  }
 
   const double resolution = std::max(1e-6, query->resolution());
   const int margin_cells =
@@ -400,13 +366,13 @@ bool GlobalPathSearcher::planExploration(const geometry_msgs::msg::PoseStamped &
   std::vector<uint8_t> closed(map_size, 0U);
   std::priority_queue<QueueNode, std::vector<QueueNode>, std::greater<QueueNode>> open;
 
-  const size_t updated_start_idx = index_of(sx, sy);
-  if (!traversable(updated_start_idx)) {
+  const size_t start_idx = index_of(sx, sy);
+  if (!traversable(start_idx)) {
     RCLCPP_ERROR(logger_, "[MincoPlanner] EXPLORATION start cell is not traversable in ROGMap.");
     return false;
   }
-  dist[updated_start_idx] = 0.0;
-  open.push(QueueNode{updated_start_idx, 0.0});
+  dist[start_idx] = 0.0;
+  open.push(QueueNode{start_idx, 0.0});
 
   const Eigen::Vector2d start_xy(start_rog.pose.position.x, start_rog.pose.position.y);
   const Eigen::Vector2d goal_dir =
@@ -470,9 +436,18 @@ bool GlobalPathSearcher::planExploration(const geometry_msgs::msg::PoseStamped &
         continue;
       }
       const bool diagonal = std::abs(offset[0]) + std::abs(offset[1]) == 2;
+      if (diagonal && (!traversable(index_of(nbx, cy)) || !traversable(index_of(cx, nby)))) {
+        continue;
+      }
       const double step = (diagonal ? 1.41421356237 : 1.0) * resolution;
       const double next_dist = current.cost + step;
       if (next_dist < dist[nb_idx]) {
+        Eigen::Vector3d a = Eigen::Vector3d::Zero(), b = Eigen::Vector3d::Zero();
+        query->mapToWorld(cx, cy, a.x(), a.y());
+        query->mapToWorld(nbx, nby, b.x(), b.y());
+        if (!mode_context.liveLineFree(a, b)) {
+          continue;
+        }
         dist[nb_idx] = next_dist;
         parent[nb_idx] = static_cast<int>(current.idx);
         open.push(QueueNode{nb_idx, next_dist});
@@ -489,7 +464,7 @@ bool GlobalPathSearcher::planExploration(const geometry_msgs::msg::PoseStamped &
   for (size_t idx = best_idx;;) {
     minco_planner::PlanningDeadline::check();
     reversed.push_back(idx);
-    if (idx == updated_start_idx) {
+    if (idx == start_idx) {
       break;
     }
     const int p = parent[idx];
@@ -528,12 +503,16 @@ bool GlobalPathSearcher::makePlan(const geometry_msgs::msg::Pose & start,
   std::function<bool()> cancel_checker,
   nav_msgs::msg::Path & plan)
 {
+  auto context = mode_context;
+  plan.poses.clear();
+  if (!prepareSearch(context)) {
+    return false;
+  }
   std::vector<geometry_msgs::msg::PoseStamped> ignored_path;
   return makePlanOnQuery(start,
     goal,
-    mode_context.globalQuery(),
-    mode_context.outputFrame(),
-    mode_context.mode() == PlannerMode::PRIORMAP ? "Nav2 costmap" : "ROGMap",
+    context,
+    mode_context.mode() == PlannerMode::PRIORMAP ? "static prior costmap" : "ROGMap",
     tolerance,
     cancel_checker,
     plan,
@@ -542,15 +521,17 @@ bool GlobalPathSearcher::makePlan(const geometry_msgs::msg::Pose & start,
 
 bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
   const geometry_msgs::msg::Pose & goal,
-  const std::shared_ptr<rog_map::MapQueryInterface> & query,
-  const std::string & output_frame,
+  const PlannerModeContext & context,
   const std::string & failure_source,
   double tolerance,
   std::function<bool()> cancel_checker,
   nav_msgs::msg::Path & plan,
   std::vector<geometry_msgs::msg::PoseStamped> & latest_global_path)
 {
+  const auto query = context.globalQuery();
+  const auto & output_frame = context.outputFrame();
   plan.poses.clear();
+  latest_global_path.clear();
   plan.header.stamp = rclcpp::Clock().now();
   plan.header.frame_id = output_frame;
   if (!query) {
@@ -579,16 +560,9 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
     return false;
   }
 
-  const unsigned int raw_mx_start = mx_start;
-  const unsigned int raw_my_start = my_start;
-  if (!projectStartToFreeCell(query, mx_start, my_start)) {
-    RCLCPP_ERROR(logger_,
-      "%s failed to project start cell to a traversable free cell near world coordinates (%.2f, %.2f)",
-      failure_source.c_str(),
-      wx,
-      wy);
-    logCellDiagnostics(
-      logger_, query, failure_source, "start(raw)", raw_mx_start, raw_my_start, allow_unknown_);
+  // A disconnected replacement start can jump to the other side of an obstacle.
+  if (!smacTraversableCost(query->value(mx_start, my_start), allow_unknown_)) {
+    logCellDiagnostics(logger_, query, failure_source, "blocked start", mx_start, my_start, allow_unknown_);
     return false;
   }
 
@@ -617,7 +591,7 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
   const unsigned char goal_cost = query->value(mx_goal, my_goal);
   RCLCPP_INFO(logger_,
     "[MincoPlanner] %s global search input: planner=%s frame=%s map=%ux%u origin=(%.3f,%.3f) "
-    "res=%.3f tolerance=%.3f allow_unknown=%s start_world=(%.3f,%.3f) start_cell=(%u,%u)->(%u,%u) "
+    "res=%.3f tolerance=%.3f allow_unknown=%s start_world=(%.3f,%.3f) start_cell=(%u,%u) "
     "start_cost=%u(%s) goal_world=(%.3f,%.3f) goal_cell=(%u,%u) goal_cost=%u(%s)",
     failure_source.c_str(),
     (use_smac_ && smac_) ? "SMAC2D" : "Astar",
@@ -631,8 +605,6 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
     allow_unknown_ ? "true" : "false",
     start.position.x,
     start.position.y,
-    raw_mx_start,
-    raw_my_start,
     mx_start,
     my_start,
     static_cast<unsigned int>(start_cost),
@@ -646,29 +618,51 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
 
   if (use_smac_ && smac_) {
     smac::SmacPlanner2DSimple::CoordinateVector smac_path;
-    bool smac_success = smac_->createPath(mx_start, my_start, mx_goal, my_goal, smac_path, cancel_checker);
+    smac::SmacPlanner2DSimple::EdgeChecker edgeFree;
+    const auto velocity = std::dynamic_pointer_cast<const VelocityMapQuery>(context.dynamicQuery());
+    if (context.hasLiveField() || velocity) {
+      edgeFree = [&](unsigned x, unsigned y, unsigned nx, unsigned ny) {
+        const auto point = [&](unsigned i, unsigned j) {
+          Eigen::Vector3d p = Eigen::Vector3d::Zero();
+          if (i == mx_start && j == my_start) {
+            p.x() = start.position.x;
+            p.y() = start.position.y;
+          } else if (i == mx_goal && j == my_goal) {
+            p.x() = goal.position.x;
+            p.y() = goal.position.y;
+          } else {
+            query->mapToWorld(i, j, p.x(), p.y());
+          }
+          return p;
+        };
+        const auto from = point(x, y);
+        const bool clear = context.liveLineFree(from, point(nx, ny));
+        if (!clear && x == nx && y == ny) {
+          context.logEndpointRejection(logger_, x == mx_start && y == my_start ? "start" : "goal", from);
+        }
+        if (clear && velocity && x == nx && y == ny) {
+          double physical, delta;
+          if (velocity->queryPhysicalAndDelta(from, physical, delta) &&
+              physical < context.collisionDistance()) {
+            return false;
+          }
+        }
+        return clear;
+      };
+    }
+    bool smac_success =
+      smac_->createPath(mx_start, my_start, mx_goal, my_goal, smac_path, cancel_checker, true, edgeFree);
 
-    if (!smac_success || smac_path.size() < 2) {
+    if (!smac_success || smac_path.empty()) {
       RCLCPP_ERROR(logger_,
         "SMAC 2D: Failed to find path (success=%s, path_size=%zu). See endpoint diagnostics below.",
         smac_success ? "true" : "false",
         smac_path.size());
-      if (raw_mx_start != mx_start || raw_my_start != my_start) {
-        logCellDiagnostics(logger_,
-          query,
-          failure_source,
-          "start(raw-before-projection)",
-          raw_mx_start,
-          raw_my_start,
-          allow_unknown_);
-      }
       logCellDiagnostics(logger_, query, failure_source, "start(used)", mx_start, my_start, allow_unknown_);
       logCellDiagnostics(logger_, query, failure_source, "goal", mx_goal, my_goal, allow_unknown_);
       return false;
     }
 
-    latest_global_path.clear();
-    latest_global_path.reserve(smac_path.size());
     plan.poses.reserve(smac_path.size());
 
     for (auto it = smac_path.rbegin(); it != smac_path.rend(); ++it) {
@@ -685,7 +679,6 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
       pose.pose.position.y = path_wy;
       pose.pose.position.z = 0.0;
       pose.pose.orientation.w = 1.0;
-      latest_global_path.push_back(pose);
       plan.poses.push_back(pose);
     }
   } else {
@@ -724,15 +717,6 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
     if (!astar_->calcPath(nx * ny / 2) || astar_->getPathLen() < 2) {
       RCLCPP_ERROR(
         logger_, "%s Astar failed to find path. See endpoint diagnostics below.", failure_source.c_str());
-      if (raw_mx_start != mx_start || raw_my_start != my_start) {
-        logCellDiagnostics(logger_,
-          query,
-          failure_source,
-          "start(raw-before-projection)",
-          raw_mx_start,
-          raw_my_start,
-          allow_unknown_);
-      }
       logCellDiagnostics(logger_, query, failure_source, "start(used)", mx_start, my_start, allow_unknown_);
       logCellDiagnostics(logger_, query, failure_source, "goal", mx_goal, my_goal, allow_unknown_);
       return false;
@@ -742,8 +726,6 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
     float * path_y = astar_->getPathY();
     const int len = astar_->getPathLen();
 
-    latest_global_path.clear();
-    latest_global_path.reserve(len);
     plan.poses.reserve(len);
 
     for (int i = 0; i < len; ++i) {
@@ -760,23 +742,49 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose & start,
       pose.pose.position.y = path_wy;
       pose.pose.position.z = 0.0;
       pose.pose.orientation.w = 1.0;
-      latest_global_path.push_back(pose);
       plan.poses.push_back(pose);
     }
   }
 
-  if (!plan.poses.empty()) {
-    plan.poses.back().pose.position.x = goal.position.x;
-    plan.poses.back().pose.position.y = goal.position.y;
-    plan.poses.back().pose.position.z = goal.position.z;
-    plan.poses.back().pose.orientation = goal.orientation;
-    latest_global_path.back().pose.position.x = goal.position.x;
-    latest_global_path.back().pose.position.y = goal.position.y;
-    latest_global_path.back().pose.position.z = goal.position.z;
-    latest_global_path.back().pose.orientation = goal.orientation;
+  // The fallback A* can produce non-adjacent cells after quantization.
+  if (!use_smac_ || !smac_) {
+    Eigen::Vector3d previous(start.position.x, start.position.y, 0.);
+    for (const auto & pose : plan.poses) {
+      const Eigen::Vector3d next(pose.pose.position.x, pose.pose.position.y, 0.);
+      if (!gridLineFree(*query, previous, next, allow_unknown_) || !context.liveLineFree(previous, next)) {
+        plan.poses.clear();
+        return false;
+      }
+      previous = next;
+    }
   }
-
-  return !plan.poses.empty();
+  // Never replace a tolerance candidate with an unchecked goal. A direct
+  // connection to the sub-cell goal also avoids driving past it and back.
+  unsigned last_x = 0, last_y = 0;
+  if (plan.poses.empty() || !smacTraversableCost(goal_cost, allow_unknown_) ||
+      !query->worldToMap(
+        plan.poses.back().pose.position.x, plan.poses.back().pose.position.y, last_x, last_y) ||
+      last_x != mx_goal || last_y != my_goal) {
+    plan.poses.clear();
+    return false;
+  }
+  if (plan.poses.size() == 1U) {
+    plan.poses.push_back(plan.poses.front());
+  }
+  plan.poses.front().pose = start;
+  plan.poses.back().pose = goal;
+  const auto connects = [&](size_t index) {
+    const auto & a = plan.poses[index - 1].pose.position;
+    const auto & b = plan.poses[index].pose.position;
+    return gridLineFree(*query, {a.x, a.y, 0.}, {b.x, b.y, 0.}, allow_unknown_) &&
+           context.liveLineFree({a.x, a.y, 0.}, {b.x, b.y, 0.});
+  };
+  if (!connects(1) || !connects(plan.poses.size() - 1)) {
+    plan.poses.clear();
+    return false;
+  }
+  latest_global_path = plan.poses;
+  return true;
 }
 
 }  // namespace minco_planner

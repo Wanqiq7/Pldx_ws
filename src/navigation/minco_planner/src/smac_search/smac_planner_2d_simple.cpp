@@ -13,6 +13,7 @@
 // limitations under the License. Reserved.
 
 #include "smac_search/smac_planner_2d_simple.hpp"
+#include "minco_core/components/velocity_field.hpp"
 #include "minco_core/planning_deadline.hpp"
 
 #include <algorithm>
@@ -22,7 +23,7 @@
 #include <queue>
 #include <string>
 
-#include "nav2_costmap_2d/cost_values.hpp"
+#include "minco_core/cost_values.hpp"
 
 #include <Eigen/Core>
 
@@ -33,7 +34,7 @@ SmacPlanner2DSimple::SmacPlanner2DSimple()
 : allow_unknown_(true), max_iterations_(5000000), tolerance_(0.125), size_x_(0), size_y_(0),
   motion_model_(MotionModel::TWOD)
 {
-  search_info_.cost_penalty = 2.0;
+  configureInflationCosts(false);
 }
 
 SmacPlanner2DSimple::~SmacPlanner2DSimple()
@@ -51,42 +52,30 @@ void SmacPlanner2DSimple::setMap(const std::shared_ptr<rog_map::MapQueryInterfac
   costmap_resolution_ = map_->resolution();
   size_x_ = map_->sizeX();
   size_y_ = map_->sizeY();
-  planning_id_ = 0u;
   ensureSearchBuffers();
-  std::fill(esdf_cost_cache_id_.begin(), esdf_cost_cache_id_.end(), 0u);
-  std::fill(esdf_distance_cache_id_.begin(), esdf_distance_cache_id_.end(), 0u);
 }
 
 void SmacPlanner2DSimple::setESDFQuery(const std::shared_ptr<rog_map::MapQueryInterface> & query)
 {
   esdf_query_ = query;
-  planning_id_ = 0u;
-  std::fill(esdf_cost_cache_id_.begin(), esdf_cost_cache_id_.end(), 0u);
-  std::fill(esdf_distance_cache_id_.begin(), esdf_distance_cache_id_.end(), 0u);
+  velocity_query_ = std::dynamic_pointer_cast<const VelocityMapQuery>(query);
 }
 
 void SmacPlanner2DSimple::setCollisionDistance(double collision_distance)
 {
   collision_distance_ = std::max(0.0, collision_distance);
-  planning_id_ = 0u;
-  std::fill(esdf_cost_cache_id_.begin(), esdf_cost_cache_id_.end(), 0u);
-  std::fill(esdf_distance_cache_id_.begin(), esdf_distance_cache_id_.end(), 0u);
 }
 
-void SmacPlanner2DSimple::configure(rclcpp_lifecycle::LifecycleNode::SharedPtr node,
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros)
+void SmacPlanner2DSimple::configure(rclcpp_lifecycle::LifecycleNode::SharedPtr node)
 {
-  configure(node, costmap_ros, std::string{});
+  configure(node, std::string{});
 }
 
-void SmacPlanner2DSimple::configure(rclcpp_lifecycle::LifecycleNode::SharedPtr node,
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros,
-  const std::string & param_prefix)
+void SmacPlanner2DSimple::configure(
+  rclcpp_lifecycle::LifecycleNode::SharedPtr node, const std::string & param_prefix)
 {
   node_ = node;
-  costmap_ros_ = costmap_ros;
 
-  // Optional distance-field biasing (default off), queried from MapQueryInterface.
   auto full_key = [&param_prefix](const std::string & key) {
     if (param_prefix.empty()) {
       return key;
@@ -105,10 +94,27 @@ void SmacPlanner2DSimple::configure(rclcpp_lifecycle::LifecycleNode::SharedPtr n
     return value;
   };
 
+  const auto route_model = declare_or_get("smac_2d.route_model", std::string("legacy"));
+  cruise_mps_ = 1.0;
+  passages_.clear();
+  if (route_model == "time") {
+    cruise_mps_ = declare_or_get("smac_2d.cruise_mps", 1.5);
+    if (!std::isfinite(cruise_mps_) || cruise_mps_ <= 0.0) {
+      throw std::invalid_argument("Invalid SMAC cruise speed");
+    }
+    passages_ = PassageTime::parse(declare_or_get("smac_2d.passages", std::vector<double>{}));
+  } else if (route_model != "legacy" && route_model != "smooth") {
+    throw std::invalid_argument("Unsupported SMAC route_model");
+  }
+  configureInflationCosts(route_model != "legacy");
+  trace_rejections_ = declare_or_get("smac_2d.trace_rejections", false);
+  RCLCPP_INFO(node_->get_logger(), "[SMAC 2D] route_model=%s", route_model.c_str());
+
   use_esdf_cost_ = declare_or_get("smac_2d.use_esdf_cost", false);
   esdf_weight_ = static_cast<float>(declare_or_get("smac_2d.esdf_weight", 1.0));
   esdf_decay_ = static_cast<float>(declare_or_get("smac_2d.esdf_decay", 0.5));
   esdf_max_cost_ = static_cast<float>(declare_or_get("smac_2d.esdf_max_cost", 5.0));
+  velocity_cost_weight_ = std::max(0.0, declare_or_get("smac_2d.velocity_cost_weight", 12.0));
 
   if (esdf_decay_ <= 1e-3f) {
     esdf_decay_ = 1e-3f;
@@ -141,6 +147,7 @@ void SmacPlanner2DSimple::ensureSearchBuffers()
     esdf_cost_cache_.assign(size, 0.0f);
     esdf_cost_cache_id_.assign(size, 0u);
     esdf_distance_cache_.assign(size, 0.0);
+    velocity_delta_cache_.assign(size, 0.0f);
     esdf_distance_cache_id_.assign(size, 0u);
   }
 }
@@ -195,17 +202,23 @@ bool SmacPlanner2DSimple::getESDFDistance(unsigned int mx, unsigned int my, doub
   double wy = 0.0;
   map_->mapToWorld(mx, my, wx, wy);
 
-  const auto result = esdf_query_->query(Eigen::Vector3d(wx, wy, 0.0));
-  if (!result.ok || !std::isfinite(result.distance)) {
-    esdf_distance_cache_[idx] = std::numeric_limits<double>::quiet_NaN();
-    esdf_distance_cache_id_[idx] = planning_id_;
-    return false;
+  const Eigen::Vector3d point(wx, wy, 0.0);
+  double delta = 0.;
+  bool ok;
+  if (velocity_query_) {
+    ok = velocity_query_->queryPhysicalAndDelta(point, distance, delta);
+  } else {
+    const auto result = esdf_query_->query(point);
+    ok = result.ok;
+    distance = result.distance;
   }
-
-  distance = result.distance;
+  if (!ok) {
+    distance = std::numeric_limits<double>::quiet_NaN();
+  }
   esdf_distance_cache_[idx] = distance;
+  velocity_delta_cache_[idx] = static_cast<float>(delta);
   esdf_distance_cache_id_[idx] = planning_id_;
-  return true;
+  return std::isfinite(distance);
 }
 
 bool SmacPlanner2DSimple::isESDFCollision(unsigned int mx, unsigned int my)
@@ -219,7 +232,7 @@ bool SmacPlanner2DSimple::isESDFCollision(unsigned int mx, unsigned int my)
 
 float SmacPlanner2DSimple::getESDFPotentialCost(unsigned int mx, unsigned int my)
 {
-  if (!use_esdf_cost_ || !map_ || !esdf_query_ || mx >= size_x_ || my >= size_y_) {
+  if ((!use_esdf_cost_ && !velocity_query_) || !map_ || !esdf_query_ || mx >= size_x_ || my >= size_y_) {
     return 0.0f;
   }
 
@@ -239,34 +252,32 @@ float SmacPlanner2DSimple::getESDFPotentialCost(unsigned int mx, unsigned int my
 
   const double dist = std::max(0.0, distance);
 
-  const float normalized_potential = static_cast<float>(std::exp(-dist / static_cast<double>(esdf_decay_)));
+  const float normalized_potential =
+    use_esdf_cost_ ? static_cast<float>(std::exp(-dist / static_cast<double>(esdf_decay_))) : 0.0f;
   float weighted_potential = esdf_weight_ * normalized_potential;
   if (esdf_max_cost_ > 0.0f) {
     weighted_potential = std::min(weighted_potential, esdf_max_cost_);
   }
 
-  esdf_cost_cache_[idx] = weighted_potential;
+  esdf_cost_cache_[idx] = weighted_potential + velocity_cost_weight_ * velocity_delta_cache_[idx];
   esdf_cost_cache_id_[idx] = planning_id_;
   return esdf_cost_cache_[idx];
 }
 
-float SmacPlanner2DSimple::evaluateInflationCost(unsigned char cell_cost)
+void SmacPlanner2DSimple::configureInflationCosts(bool smooth)
 {
-  if (cell_cost == nav2_costmap_2d::NO_INFORMATION) {
-    return 1.0f;
+  // Resolve the model once. The search loop only indexes the byte cost.
+  for (unsigned int cost = 0; cost < cost_values::INSCRIBED_INFLATED_OBSTACLE; ++cost) {
+    const float u = static_cast<float>(cost) / MAX_NON_OBSTACLE_COST;
+    const float square = u * u;
+    const float fourth = square * square;
+    inflation_factors_[cost] = smooth        ? 1.f + 2.f * square + 18.f * fourth * fourth
+                               : cost > 128u ? 1.f + 20.f * (square * u)
+                                             : 1.f + search_info_.cost_penalty * square;
   }
-
-  const float normalized_cost = static_cast<float>(cell_cost) / MAX_NON_OBSTACLE_COST;
-
-  if (cell_cost >= 253u) {
-    return 50.0f;
-  }
-
-  if (cell_cost > 128u) {
-    return 1.0f + 20.0f * (normalized_cost * normalized_cost * normalized_cost);
-  }
-
-  return 1.0f + search_info_.cost_penalty * (normalized_cost * normalized_cost);
+  // Unreachable costs 253/254 are filtered before scoring. Unknown is only
+  // scored when allow_unknown is set, with the original unit step cost.
+  inflation_factors_[cost_values::NO_INFORMATION] = 1.f;
 }
 
 bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
@@ -274,7 +285,9 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
   const unsigned int & goal_x,
   const unsigned int & goal_y,
   CoordinateVector & path,
-  std::function<bool()> cancel_checker)
+  std::function<bool()> cancel_checker,
+  bool requireExactGoal,
+  const EdgeChecker & edgeFree)
 {
   path.clear();
 
@@ -301,6 +314,7 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
     return false;
   }
 
+  // All four generation-tagged buffers advance together, including after reconfiguration.
   ++planning_id_;
   if (planning_id_ == 0u) {
     std::fill(visited_.begin(), visited_.end(), 0u);
@@ -327,21 +341,68 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
     return false;
   }
 
-  const auto is_traversable = [this, charmap](const uint64_t index) -> bool {
+  const auto is_traversable = [&](const uint64_t index) -> bool {
     const unsigned char cost = charmap[static_cast<size_t>(index)];
-    if (cost == nav2_costmap_2d::NO_INFORMATION) {
+    if (cost == cost_values::NO_INFORMATION) {
       if (!allow_unknown_) {
         return false;
       }
-    } else if (cost >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
+    } else if (cost >= cost_values::INSCRIBED_INFLATED_OBSTACLE) {
       return false;
     }
     const unsigned int mx = static_cast<unsigned int>(index % static_cast<uint64_t>(size_x_));
     const unsigned int my = static_cast<unsigned int>(index / static_cast<uint64_t>(size_x_));
+    // The wrapper uses measured endpoints instead of these cell centres.
+    // Their incoming/outgoing edges are checked at the same exact positions.
+    if (requireExactGoal && edgeFree && (index == start_index || index == goal_index)) {
+      return edgeFree(mx, my, mx, my);
+    }
     return !isESDFCollision(mx, my);
   };
 
-  if (!is_traversable(goal_index)) {
+  if (!is_traversable(start_index)) {
+    logFailure("start cell is not traversable", start_x, start_y, goal_x, goal_y);
+    return false;
+  }
+  const float tol_cells =
+    (costmap_resolution_ > 1e-9) ? static_cast<float>(tolerance_ / costmap_resolution_) : tolerance_;
+  const float start_dx = static_cast<float>(start_x) - static_cast<float>(goal_x);
+  const float start_dy = static_cast<float>(start_y) - static_cast<float>(goal_y);
+  // Nav2 may require a closer approach than this search tolerance. In that
+  // region search to the goal cell, so early termination cannot return only start.
+  const float tol_sq =
+    requireExactGoal || start_dx * start_dx + start_dy * start_dy <= tol_cells * tol_cells
+      ? 0.0F
+      : tol_cells * tol_cells;
+
+  bool goal_area_traversable = is_traversable(goal_index);
+  if (!goal_area_traversable && tol_sq > 0.0F) {
+    const int r = static_cast<int>(std::ceil(tol_cells));
+    const int gx_i = static_cast<int>(goal_x);
+    const int gy_i = static_cast<int>(goal_y);
+    for (int dy = -r; dy <= r && !goal_area_traversable; ++dy) {
+      const int ny = gy_i + dy;
+      if (ny < 0 || ny >= static_cast<int>(size_y_)) {
+        continue;
+      }
+      for (int dx = -r; dx <= r; ++dx) {
+        if (static_cast<float>(dx * dx + dy * dy) > tol_sq) {
+          continue;
+        }
+        const int nx = gx_i + dx;
+        if (nx < 0 || nx >= static_cast<int>(size_x_)) {
+          continue;
+        }
+        const uint64_t nidx =
+          static_cast<uint64_t>(ny) * static_cast<uint64_t>(size_x_) + static_cast<uint64_t>(nx);
+        if (is_traversable(nidx)) {
+          goal_area_traversable = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!goal_area_traversable) {
     const unsigned char goal_cost = charmap[static_cast<size_t>(goal_index)];
     logFailure("goal cell is not traversable, cost=" + std::to_string(static_cast<unsigned int>(goal_cost)),
       start_x,
@@ -351,8 +412,14 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
     return false;
   }
 
-  const float step_cardinal = static_cast<float>(costmap_resolution_);
+  // Time mode uses seconds for both g and the octile lower bound. Other
+  // modes retain the original distance units. All extra costs are nonnegative.
+  const float step_cardinal = static_cast<float>(costmap_resolution_ / cruise_mps_);
   const float step_diagonal = step_cardinal * 1.41421356237f;
+  if (!(step_cardinal > 0.f) || !std::isfinite(step_diagonal)) {
+    logFailure("non-representable step cost", start_x, start_y, goal_x, goal_y);
+    return false;
+  }
   const float D = step_cardinal;
   const float D2 = step_diagonal;
 
@@ -362,15 +429,6 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
     const unsigned int min_d = (dx < dy) ? dx : dy;
     return D * static_cast<float>(dx + dy) + (D2 - 2.0f * D) * static_cast<float>(min_d);
   };
-
-  const float tol_cells =
-    (costmap_resolution_ > 1e-9) ? static_cast<float>(tolerance_ / costmap_resolution_) : tolerance_;
-  const float start_dx = static_cast<float>(start_x) - static_cast<float>(goal_x);
-  const float start_dy = static_cast<float>(start_y) - static_cast<float>(goal_y);
-  // Nav2 may require a closer approach than this search tolerance. In that
-  // region search to the goal cell, so early termination cannot return only start.
-  const float tol_sq =
-    start_dx * start_dx + start_dy * start_dy <= tol_cells * tol_cells ? 0.0F : tol_cells * tol_cells;
 
   // Min-heap open list
   std::priority_queue<NodeMin, std::vector<NodeMin>, std::greater<NodeMin>> open;
@@ -417,6 +475,10 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
     }
 
     const float g_current = g_score_[current_i];
+    double wx = 0.0, wy = 0.0;
+    if (!passages_.empty()) {
+      map_->mapToWorld(cx_u, cy_u, wx, wy);
+    }
 
     // 8-connected neighbors: (dx,dy,cost)
     // No division/mod in the inner neighbor expansion loop.
@@ -447,17 +509,35 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
       }
 
       const bool diagonal = (k >= 4);
+      if (diagonal &&
+          (!is_traversable(cy * size_x_ + nx) || !is_traversable(ny * uint64_t{size_x_} + cx))) {
+        continue;
+      }
       const float step_cost = diagonal ? step_diagonal : step_cardinal;
 
       const unsigned char cell_cost = charmap[neighbor_i];
-      const float traversal_factor = evaluateInflationCost(cell_cost);
+      const float traversal_factor = inflation_factors_[cell_cost];
 
       float tentative_g = g_current + step_cost * traversal_factor;
-      if (use_esdf_cost_) {
+      if (use_esdf_cost_ || velocity_query_) {
         tentative_g += step_cost * getESDFPotentialCost(nx, ny);
       }
 
+      if (!passages_.empty()) {
+        double next_x, next_y;
+        map_->mapToWorld(nx, ny, next_x, next_y);
+        for (const auto & passage : passages_) {
+          tentative_g += static_cast<float>(passage.delay(wx, wy, next_x, next_y));
+        }
+      }
+
+      if (!std::isfinite(tentative_g)) {
+        continue;
+      }
       if (visited_[neighbor_i] != planning_id_ || tentative_g < g_score_[neighbor_i]) {
+        if (edgeFree && !edgeFree(cx_u, cy_u, nx, ny)) {
+          continue;
+        }
         visited_[neighbor_i] = planning_id_;
         g_score_[neighbor_i] = tentative_g;
         parent_[neighbor_i] = static_cast<int>(current_index);
@@ -466,6 +546,22 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
         open.push(NodeMin{neighbor_index, f});
       }
     }
+  }
+
+  // Optional offline diagnosis. Report only rejected cells actually sampled in this
+  // search. Never query the live map a second time or change the search outcome.
+  if (trace_rejections_ && node_) {
+    std::string rejected;
+    for (size_t i = 0; i < map_size; ++i) {
+      if (i % 1024 == 0) {
+        PlanningDeadline::check();
+      }
+      if (esdf_distance_cache_id_[i] == planning_id_ && std::isfinite(esdf_distance_cache_[i]) &&
+          esdf_distance_cache_[i] < collision_distance_) {
+        rejected += " " + std::to_string(i);
+      }
+    }
+    RCLCPP_INFO(node_->get_logger(), "[SMAC 2D] blocked indices:%s", rejected.c_str());
   }
 
   if (!goal_reached && closed_[static_cast<size_t>(goal_index)] != planning_id_) {
@@ -499,7 +595,7 @@ bool SmacPlanner2DSimple::createPath(const unsigned int & start_x,
     index = static_cast<uint64_t>(p);
   }
 
-  if (path.size() < 2u) {
+  if (path.size() < 2u && !requireExactGoal) {
     logFailure("path has fewer than 2 poses", start_x, start_y, goal_x, goal_y, iterations);
     return false;
   }

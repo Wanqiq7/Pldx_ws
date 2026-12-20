@@ -9,7 +9,8 @@
 
 namespace minco_planner {
 
-void Visualizer::configure(const nav2_util::LifecycleNode::WeakPtr & parent, const std::string & global_frame)
+void Visualizer::configure(
+  const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent, const std::string & global_frame)
 {
   node_ = parent;
   global_frame_ = global_frame;
@@ -85,9 +86,21 @@ void Visualizer::cleanup()
   recover_goal_vis_pub_.reset();
   control_points_vis_pub_.reset();
 
+  clearPaths();
+}
+
+void Visualizer::clearPaths()
+{
   std::lock_guard<std::mutex> lock(vis_mutex_);
   vis_control_points_.clear();
   vis_astar_path_ = nav_msgs::msg::Path();
+  vis_astar_path_.header.frame_id = global_frame_;
+  for (const auto & publisher :
+    {astar_path_vis_pub_, opt_path_vis_pub_, backup_path_vis_pub_, candidate_path_vis_pub_}) {
+    if (publisher) {
+      publisher->publish(vis_astar_path_);
+    }
+  }
   vis_opt_time_ = -1.0;
   has_vis_opt_traj_ = false;
   has_vis_backup_traj_ = false;

@@ -107,12 +107,12 @@ void RecoverServer::startRecovery(double now_s)
 
 void RecoverServer::finishRecovery(bool success, double now_s)
 {
-  (void)success;
   if (!isTimeValid(now_s)) {
     return;
   }
 
   recovery_active_ = false;
+  recovery_goal_active_ = false;
   last_recovery_end_time_ = now_s;
 
   if (success) {

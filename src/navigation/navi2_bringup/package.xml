@@ -3,28 +3,30 @@
 <package format="3">
   <name>navi2</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>Standalone MINCO navigation executor and bringup (Nav2-free runtime)</description>
   <maintainer email="87068644+fishros@users.noreply.github.com">fishros</maintainer>
   <license>TODO: License declaration</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <depend>behaviortree_cpp</depend>
   <depend>geometry_msgs</depend>
-  <depend>nav2_behavior_tree</depend>
+  <depend>lifecycle_msgs</depend>
+  <depend>minco_controller</depend>
+  <depend>minco_planner</depend>
+  <depend>nav_msgs</depend>
   <depend>rclcpp</depend>
-  <test_depend>ament_cmake_gtest</test_depend>
-  <test_depend>rcutils</test_depend>
-  <test_depend>nav2_core</test_depend>
-  <test_depend>nav2_controller</test_depend>
-  <test_depend>pluginlib</test_depend>
-  <test_depend>rclcpp_lifecycle</test_depend>
+  <depend>rclcpp_action</depend>
+  <depend>rclcpp_lifecycle</depend>
+  <depend>ros_interfaces</depend>
+  <depend>std_msgs</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>tf2_ros</depend>
 
-  <exec_depend>nav2_bringup</exec_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>rviz2</exec_depend>
-  <exec_depend>tf2_ros</exec_depend>
-  
+
   <export>
     <build_type>ament_cmake</build_type>
   </export>

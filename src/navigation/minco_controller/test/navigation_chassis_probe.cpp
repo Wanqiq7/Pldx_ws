@@ -25,7 +25,7 @@ int main(int argc, char ** argv)
     {"GridBased.performance.print_enable", false},
   });
   auto plannerNode =
-    std::make_shared<nav2_util::LifecycleNode>("navigation_chassis_probe_planner", "", plannerOptions);
+    std::make_shared<rclcpp_lifecycle::LifecycleNode>("navigation_chassis_probe_planner", "", plannerOptions);
   auto buffer = std::make_shared<tf2_ros::Buffer>(plannerNode->get_clock());
   minco_planner::MincoPlanner planner;
   planner.configure(plannerNode, "GridBased", buffer, nullptr);
@@ -41,13 +41,8 @@ int main(int argc, char ** argv)
   });
   auto controllerNode = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
     "navigation_chassis_probe_controller", controllerOptions);
-  auto costmap = std::make_shared<nav2_costmap_2d::Costmap2DROS>("navigation_chassis_probe_costmap", true);
-  costmap->set_parameter(rclcpp::Parameter("global_frame", "camera_init"));
-  costmap->set_parameter(rclcpp::Parameter("robot_base_frame", "base_link_fake"));
-  costmap->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
-  costmap->on_configure(rclcpp_lifecycle::State());
   minco_controller::MincoMpcController controller;
-  controller.configure(controllerNode, "FollowPath", buffer, costmap);
+  controller.configure(controllerNode, "FollowPath", buffer, "camera_init", "base_link_fake");
 
   rclcpp::NodeOptions ioOptions;
   ioOptions.parameter_overrides({{"use_sim_time", true}});
@@ -130,7 +125,6 @@ int main(int argc, char ** argv)
   executor.spin();
   controller.cleanup();
   planner.cleanup();
-  costmap->on_cleanup(rclcpp_lifecycle::State());
   rclcpp::shutdown();
   return 0;
 }

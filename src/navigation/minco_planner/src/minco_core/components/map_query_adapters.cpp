@@ -1,5 +1,7 @@
 #include "minco_core/components/map_query_adapters.hpp"
 
+#include "minco_core/planning_deadline.hpp"
+#include "rog_map/query_adapter.hpp"
 #include "tf2/time.h"
 
 #include <Eigen/Geometry>
@@ -26,119 +28,120 @@ Eigen::Vector3d rotateVector(const geometry_msgs::msg::TransformStamped & tf, co
   return q * v;
 }
 
-bool isLethalCost(const unsigned char cost)
-{
-  return cost == nav2_costmap_2d::LETHAL_OBSTACLE || cost == nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
-}
-
 }  // namespace
 
-Nav2CostmapQuery::Nav2CostmapQuery(nav2_costmap_2d::Costmap2D * costmap) : costmap_(costmap)
+PlanningQuery PlanningQuery::capture(const std::shared_ptr<rog_map::MapQueryInterface> & source)
 {
-}
-
-bool Nav2CostmapQuery::worldToMap(double wx, double wy, unsigned int & mx, unsigned int & my) const
-{
-  return costmap_ && costmap_->worldToMap(wx, wy, mx, my);
-}
-
-void Nav2CostmapQuery::mapToWorld(unsigned int mx, unsigned int my, double & wx, double & wy) const
-{
-  if (!costmap_) {
-    wx = 0.0;
-    wy = 0.0;
-    return;
+  if (const auto framed = std::dynamic_pointer_cast<FrameAwareRogQuery>(source)) {
+    return framed->capture();
   }
-  costmap_->mapToWorld(mx, my, wx, wy);
-}
-
-unsigned int Nav2CostmapQuery::sizeX() const
-{
-  return costmap_ ? costmap_->getSizeInCellsX() : 0U;
-}
-unsigned int Nav2CostmapQuery::sizeY() const
-{
-  return costmap_ ? costmap_->getSizeInCellsY() : 0U;
-}
-double Nav2CostmapQuery::resolution() const
-{
-  return costmap_ ? costmap_->getResolution() : 0.0;
-}
-double Nav2CostmapQuery::originX() const
-{
-  return costmap_ ? costmap_->getOriginX() : 0.0;
-}
-double Nav2CostmapQuery::originY() const
-{
-  return costmap_ ? costmap_->getOriginY() : 0.0;
-}
-
-uint8_t Nav2CostmapQuery::value(unsigned int mx, unsigned int my) const
-{
-  if (!isValid(mx, my)) {
-    return nav2_costmap_2d::LETHAL_OBSTACLE;
+  PlanningQuery result;
+  result.query = source;
+  if (const auto live = std::dynamic_pointer_cast<rog_map::QueryAdapter>(result.query)) {
+    result.field = live->snapshot();
+    if (!result.field || result.field->field_stale || result.field->width < 2 || result.field->height < 2 ||
+        !(result.field->resolution > 0.) || !std::isfinite(result.field->resolution) ||
+        result.field->values.size() != static_cast<size_t>(result.field->width) * result.field->height ||
+        result.field->distances.size() != result.field->values.size()) {
+      return {};
+    }
+    auto frozen = std::make_shared<rog_map::QueryAdapter>();
+    frozen->update(result.field, nullptr);
+    result.query = frozen;
   }
-  return costmap_->getCost(mx, my);
-}
-
-const unsigned char * Nav2CostmapQuery::values() const
-{
-  return costmap_ ? costmap_->getCharMap() : nullptr;
-}
-
-bool Nav2CostmapQuery::copyValues(std::vector<unsigned char> & out) const
-{
-  const auto * data = values();
-  const size_t count = static_cast<size_t>(sizeX()) * static_cast<size_t>(sizeY());
-  if (!data || count == 0U) {
-    out.clear();
-    return false;
-  }
-  out.assign(data, data + count);
-  return true;
-}
-
-bool Nav2CostmapQuery::isValid(unsigned int mx, unsigned int my) const
-{
-  return costmap_ && mx < sizeX() && my < sizeY();
-}
-
-bool Nav2CostmapQuery::isFree(unsigned int mx, unsigned int my) const
-{
-  if (!isValid(mx, my)) {
-    return false;
-  }
-  const auto cost = costmap_->getCost(mx, my);
-  return cost != nav2_costmap_2d::NO_INFORMATION && cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
-}
-
-bool Nav2CostmapQuery::evaluate(const Eigen::Vector3d & pos, double & dist, Eigen::Vector3d & grad) const
-{
-  const auto result = query(pos);
-  dist = result.distance;
-  grad = result.gradient;
-  return result.ok;
-}
-
-rog_map::QueryResult Nav2CostmapQuery::query(const Eigen::Vector3d & pos) const
-{
-  rog_map::QueryResult result;
-  if (!pos.allFinite()) {
-    result.status = rog_map::QueryStatus::NONFINITE_INPUT;
-    return result;
-  }
-  unsigned int mx = 0;
-  unsigned int my = 0;
-  if (!worldToMap(pos.x(), pos.y(), mx, my)) {
-    result.status = rog_map::QueryStatus::OUT_OF_MAP;
-    return result;
-  }
-  const auto cost = value(mx, my);
-  result.ok = true;
-  result.status = rog_map::QueryStatus::OK;
-  result.distance = isLethalCost(cost) ? -1.0 : resolution();
-  result.gradient = Eigen::Vector3d::Zero();
   return result;
+}
+
+PlanningQuery FrameAwareRogQuery::capture() const
+{
+  auto result = PlanningQuery::capture(raw_);
+  if (!result.query || planning_frame_ == rog_frame_) {
+    return result;
+  }
+  if (pinnedTransform_) {
+    result.toField = *pinnedTransform_;
+  } else {
+    if (!tf_) {
+      return {};
+    }
+    try {
+      const auto tf = tf_->lookupTransform(rog_frame_, planning_frame_, tf2::TimePointZero);
+      const auto & q = tf.transform.rotation;
+      const auto & t = tf.transform.translation;
+      result.toField.linear() = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+      result.toField.translation() = Eigen::Vector3d(t.x, t.y, t.z);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN(logger_, "Cannot pin ROGMap transform: %s", ex.what());
+      return {};
+    }
+  }
+  if (!result.toField.matrix().allFinite()) {
+    return {};
+  }
+  auto frozen = std::make_shared<FrameAwareRogQuery>(*this);
+  frozen->raw_ = result.query;
+  frozen->pinnedTransform_ = result.toField;
+  result.query = frozen;
+  return result;
+}
+
+bool PlanningQuery::edgeClear(const Eigen::Vector3d & a,
+  const Eigen::Vector3d & b,
+  double clearance,
+  std::optional<UncertifiedBox> * failure) const
+{
+  if (failure)
+    failure->reset();
+  if (!field) {
+    return true;
+  }
+  const Eigen::Vector2d from = (toField * a).head<2>();
+  const Eigen::Vector2d delta = (toField.linear() * (b - a)).head<2>();
+  if (!from.allFinite() || !delta.allFinite()) {
+    return false;
+  }
+
+  // Clip to the half-open field. Outside it the static prior still applies.
+  const Eigen::Vector2d low(field->origin_x, field->origin_y);
+  Eigen::Vector2d high = low + field->resolution * Eigen::Vector2d(field->width, field->height);
+  double enter = 0., leave = 1.;
+  for (int i = 0; i < 2; ++i) {
+    high[i] = std::nextafter(high[i], low[i]);
+    if (delta[i] == 0.) {
+      if (from[i] < low[i] || from[i] > high[i]) {
+        return true;
+      }
+      continue;
+    }
+    const double t0 = (low[i] - from[i]) / delta[i];
+    const double t1 = (high[i] - from[i]) / delta[i];
+    enter = std::max(enter, std::min(t0, t1));
+    leave = std::min(leave, std::max(t0, t1));
+    if (leave < enter) {
+      return true;
+    }
+  }
+
+  const auto clear =
+    [&](const auto & self, const Eigen::Vector2d & p, const Eigen::Vector2d & q, int depth) -> bool {
+    PlanningDeadline::check();
+    const double span = (p - q).cwiseAbs().maxCoeff();
+    if (span <= 4. * field->resolution &&
+        rog_map::boxHasClearance(*field, p.cwiseMin(q), p.cwiseMax(q), clearance + 1e-9)) {
+      return true;
+    }
+    if (depth == 24 || span <= 1e-7) {
+      if (failure)
+        *failure = UncertifiedBox{p.cwiseMin(q), p.cwiseMax(q)};
+      return false;
+    }
+    const Eigen::Vector2d mid = .5 * (p + q);
+    return self(self, p, mid, depth + 1) && self(self, mid, q, depth + 1);
+  };
+  return clear(clear,
+    (from + enter * delta).cwiseMax(low).cwiseMin(high),
+    (from + leave * delta).cwiseMax(low).cwiseMin(high),
+    0);
 }
 
 FrameAwareRogQuery::FrameAwareRogQuery(std::shared_ptr<rog_map::MapQueryInterface> raw,
@@ -204,7 +207,7 @@ double FrameAwareRogQuery::originY() const
 
 uint8_t FrameAwareRogQuery::value(unsigned int mx, unsigned int my) const
 {
-  return raw_ ? raw_->value(mx, my) : nav2_costmap_2d::LETHAL_OBSTACLE;
+  return raw_ ? raw_->value(mx, my) : cost_values::LETHAL_OBSTACLE;
 }
 
 const unsigned char * FrameAwareRogQuery::values() const
@@ -268,6 +271,10 @@ rog_map::QueryResult FrameAwareRogQuery::query(const Eigen::Vector3d & pos) cons
 
 bool FrameAwareRogQuery::transformPlanningToRog(const Eigen::Vector3d & in, Eigen::Vector3d & out) const
 {
+  if (pinnedTransform_) {
+    out = (*pinnedTransform_ * in).eval();
+    return true;
+  }
   if (planning_frame_ == rog_frame_) {
     out = in;
     return true;
@@ -293,6 +300,10 @@ bool FrameAwareRogQuery::transformPlanningToRog(const Eigen::Vector3d & in, Eige
 
 bool FrameAwareRogQuery::transformRogToPlanning(const Eigen::Vector3d & in, Eigen::Vector3d & out) const
 {
+  if (pinnedTransform_) {
+    out = (pinnedTransform_->inverse() * in).eval();
+    return true;
+  }
   if (planning_frame_ == rog_frame_) {
     out = in;
     return true;
@@ -318,6 +329,10 @@ bool FrameAwareRogQuery::transformRogToPlanning(const Eigen::Vector3d & in, Eige
 
 bool FrameAwareRogQuery::rotateRogToPlanning(const Eigen::Vector3d & in, Eigen::Vector3d & out) const
 {
+  if (pinnedTransform_) {
+    out = (pinnedTransform_->linear().transpose() * in).eval();
+    return true;
+  }
   if (planning_frame_ == rog_frame_) {
     out = in;
     return true;

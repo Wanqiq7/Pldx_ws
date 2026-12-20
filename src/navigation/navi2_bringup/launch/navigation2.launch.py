@@ -1,114 +1,142 @@
 import os
+
 import launch
-import launch_ros
 from ament_index_python.packages import get_package_share_directory
-from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    SetEnvironmentVariable,
+)
 from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
 
-def generate_launch_description():
-    # 获取与拼接默认路径
-    DreamChaser_dir = get_package_share_directory(
-        'navi2')
-    # 官方包
-    nav2_bringup_dir = get_package_share_directory('nav2_bringup')
-    rviz_config_dir = os.path.join(
-        DreamChaser_dir,'config', 'our.rviz')
-    
-    # 创建 Launch 配置
-    use_sim_time = launch.substitutions.LaunchConfiguration('use_sim_time')
-    
-    map_yaml_path = launch.substitutions.LaunchConfiguration('map')
-        # 'map', default=os.path.join(DreamChaser_dir, 'maps', '2026/rmul2026.yaml'))
-        # 'map', default=os.path.join(DreamChaser_dir, 'maps', 'first_floor/first_floor.yaml'))
-    nav2_param_path = launch.substitutions.LaunchConfiguration('params_file')
-    use_rviz = launch.substitutions.LaunchConfiguration('use_rviz')
-    controller_odom_topic = launch.substitutions.LaunchConfiguration('controller_odom_topic')
 
-    return launch.LaunchDescription([
-        launch.actions.DeclareLaunchArgument('use_sim_time', default_value='False',
-                                             description='Use simulation (Gazebo) clock if true'),
-        launch.actions.DeclareLaunchArgument('map', default_value=os.path.join(DreamChaser_dir, 'maps', '2026/output.yaml'),
-                                             description='Full path to map file to load'),
-        launch.actions.DeclareLaunchArgument('params_file', default_value=os.path.join(DreamChaser_dir, 'params', 'sentry1.yaml'),
-                                             description='Full path to param file to load'),
-        launch.actions.DeclareLaunchArgument('use_rviz', default_value='True',
-                                             description='Whether to start RViz'),
-        launch.actions.DeclareLaunchArgument(
-            'controller_odom_topic', default_value='/chassis/odom',
-            description='Physical chassis odometry for controller state'),
+def _as_bool(value: str) -> bool:
+    return value.strip().lower() in ('1', 'true', 'yes', 'on')
 
-        # 静态TF: map -> camera_init
-        # launch_ros.actions.Node(
-        #     package='tf2_ros',
-        #     executable='static_transform_publisher',
-        #     name='static_tf_map_to_camera_init',
-        #     # arguments=['1.73', '6.4', '0', '0.0', '0', '0.0', 'map', 'camera_init'],
-        #     # arguments=['5', '7', '0', '0', '0', '0', 'map', 'camera_init'],
-        #     # arguments=['1', '3', '0', '0', '0', '0', 'map', 'camera_init'],
-        #     # arguments=['6.7', '4.0', '0', '0', '0', '0', 'map', 'camera_init'],
-        #     # arguments=['9.0', '13.0', '0', '0', '0', '0', 'map', 'camera_init'],
-        #     # 2026 rmuc
-        #     # x坐标：台阶到基地边缘1655mm+基地长1881mm+车身y半长198.5mm+地图投影边缘300mm=4036mm
-        #     # y坐标：场地y半长7500mm-半车宽191mm+场地偏差40～50cm=7709mm
-        #     # 蓝方启动点
-        #     arguments=['4.234', '7.1', '0', '0.04', '0', '0', 'map', 'camera_init'],
-        #     output='screen'),
 
-        # 静态TF: map -> minimap
-        launch_ros.actions.Node(
+def _launch_setup(context, navi2_dir):
+    namespace = LaunchConfiguration('namespace')
+    use_sim_time = LaunchConfiguration('use_sim_time')
+    map_yaml_path = LaunchConfiguration('map')
+    params_file = LaunchConfiguration('params_file')
+    autostart = LaunchConfiguration('autostart')
+    use_rviz = LaunchConfiguration('use_rviz')
+    use_respawn = LaunchConfiguration('use_respawn')
+    log_level = LaunchConfiguration('log_level')
+    controller_odom_topic = LaunchConfiguration('controller_odom_topic')
+
+    use_sim_time_bool = _as_bool(use_sim_time.perform(context))
+
+    # 静态TF: map -> minimap
+    # 红方使用全 0 (x=0.3, y=0.0, yaw=0.0)，蓝方使用 (x=28.7, y=15.0, yaw=3.14)
+    minimap_x, minimap_y, minimap_z, minimap_yaw = 28.7, 15.0, 0.0, 3.14
+
+    rviz_config_dir = os.path.join(navi2_dir, 'config', 'our.rviz')
+    return [
+        Node(
             package='tf2_ros',
             executable='static_transform_publisher',
             name='static_tf_map_to_minimap',
-            # 红方使用全0，蓝方使用28,15
-            # arguments=['0.3', '0', '0', '0', '0', '0', 'map', 'minimap'],
-            arguments=['28.7', '15', '0', '3.14', '0', '0', 'map', 'minimap'],
-            output='screen'),
-
-        # 静态TF: camera_init -> body
-        # launch_ros.actions.Node(
-        #     package='tf2_ros',
-        #     executable='static_transform_publisher',
-        #     name='static_tf_camera_init_to_body',
-        #     arguments=['0', '0', '0', '0', '0', '0', 'camera_init', 'body'],
-        #     output='screen'),
-
-        # # 静态TF: body -> base_link
-        # launch_ros.actions.Node(
-        #     package='tf2_ros',
-        #     executable='static_transform_publisher',
-        #     name='static_tf_body_to_base_link',
-        #     arguments=['0', '0.20', '0', '0', '0', '0', 'body', 'base_link'],
-        #     output='screen'),
-
-        launch.actions.IncludeLaunchDescription(
+            arguments=[
+                '--x', str(minimap_x),
+                '--y', str(minimap_y),
+                '--z', str(minimap_z),
+                '--yaw', str(minimap_yaw),
+                '--pitch', '0',
+                '--roll', '0',
+                '--frame-id', 'map',
+                '--child-frame-id', 'minimap',
+            ],
+            parameters=[{'use_sim_time': use_sim_time_bool}],
+            output='screen',
+        ),
+        IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
-                [DreamChaser_dir, '/launch', '/navigation_launch.py']),
-            # 使用 Launch 参数替换原有参数
+                os.path.join(navi2_dir, 'launch', 'navigation_launch.py')
+            ),
             launch_arguments={
-                'map': map_yaml_path,
+                'namespace': namespace,
                 'use_sim_time': use_sim_time,
-                'params_file': nav2_param_path,
-                'log_level': 'info',
-                'planner_container_name': 'livox_pointlio_container',
-                'controller_odom_topic': controller_odom_topic}.items(),
-        ),       
-        launch.actions.IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                [nav2_bringup_dir, '/launch', '/localization_launch.py']),
-            # 使用 Launch 参数替换原有参数
-            launch_arguments={
                 'map': map_yaml_path,
-                'use_sim_time': use_sim_time,
-                'params_file': nav2_param_path,
-                'log_level': 'error'}.items(),
-        ),      
-        launch_ros.actions.Node(
+                'autostart': autostart,
+                'params_file': params_file,
+                'controller_odom_topic': controller_odom_topic,
+                'use_respawn': use_respawn,
+                'log_level': log_level,
+            }.items(),
+        ),
+        Node(
             package='rviz2',
             executable='rviz2',
             name='rviz2',
             condition=IfCondition(use_rviz),
             arguments=['-d', rviz_config_dir],
-            parameters=[{'use_sim_time': use_sim_time}],
-            output='screen'),
-            
+            parameters=[{'use_sim_time': use_sim_time_bool}],
+            output='screen',
+        ),
+    ]
+
+
+def generate_launch_description():
+    navi2_dir = get_package_share_directory('navi2')
+
+    return launch.LaunchDescription([
+        SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
+        DeclareLaunchArgument(
+            'namespace',
+            default_value='',
+            description='Top-level namespace',
+        ),
+        DeclareLaunchArgument(
+            'use_sim_time',
+            default_value='False',
+            description='Use simulation clock if true',
+        ),
+        DeclareLaunchArgument(
+            'map',
+            default_value=os.path.join(navi2_dir, 'maps', '2026/output.yaml'),
+            description='Full path to prior map YAML file to load',
+        ),
+        DeclareLaunchArgument(
+            'params_file',
+            default_value=os.path.join(navi2_dir, 'params', 'sentry1.yaml'),
+            description='Full path to param file to load',
+        ),
+        DeclareLaunchArgument(
+            'autostart',
+            default_value='True',
+            description='Automatically activate nav_executor after configure',
+        ),
+        DeclareLaunchArgument(
+            'use_rviz',
+            default_value='True',
+            description='Whether to start RViz',
+        ),
+        DeclareLaunchArgument(
+            'use_respawn',
+            default_value='False',
+            description='Whether to respawn nav_executor if it crashes',
+        ),
+        DeclareLaunchArgument(
+            'log_level',
+            default_value='info',
+            description='Log level for nav_executor',
+        ),
+        DeclareLaunchArgument(
+            'controller_odom_topic',
+            default_value='/chassis/odom',
+            description='Physical chassis odometry for controller state',
+        ),
+        # Compatibility arguments preserved for existing callers.
+        DeclareLaunchArgument('use_composition', default_value='False'),
+        DeclareLaunchArgument('container_name', default_value=''),
+        DeclareLaunchArgument('container_executable', default_value=''),
+        DeclareLaunchArgument('planner_container_name', default_value=''),
+        DeclareLaunchArgument('use_amcl', default_value='False'),
+        DeclareLaunchArgument('use_velocity_smoother', default_value='False'),
+        OpaqueFunction(function=_launch_setup, args=[navi2_dir]),
     ])

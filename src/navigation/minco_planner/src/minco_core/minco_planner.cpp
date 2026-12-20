@@ -1,11 +1,14 @@
+#include "minco_core/components/velocity_field.hpp"
 // Corresponding header
+#include "components/grid_line.hpp"
+#include "minco_core/components/dynamic_guard.hpp"
 #include "minco_core/minco_planner.hpp"
 #include "minco_core/planning_deadline.hpp"
-#include "nav2_util/node_utils.hpp"
 
 // Project
 #include "rog_map/map_registry.hpp"
 #include "rog_map_ros/rog_map_ros2.hpp"
+#include "traj_opt/dynamic_risk.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +17,66 @@
 #include <optional>
 
 namespace minco_planner {
+
+namespace {
+
+double headOnClosingSpeed(const DBSCANCluster::Track & track,
+  const Eigen::Vector2d & target_pos,
+  const Eigen::Vector2d & ego_pos_field,
+  const Eigen::Vector2d & ego_vel_field)
+{
+  const double speed = track.velocity.norm();
+  const Eigen::Vector2d to_ego = ego_pos_field - target_pos;
+  const double dist = to_ego.norm();
+  if (!track.confirmed || speed <= 0.15 || dist <= 1e-3) {
+    return 0.0;
+  }
+  const Eigen::Vector2d forward = track.velocity / speed;
+  const double head_on_proj = -ego_vel_field.dot(forward);
+  const bool head_on = (to_ego / dist).dot(forward) > 0.50 && head_on_proj > 0.25;
+  return head_on ? head_on_proj : 0.0;
+}
+
+// Build both maps from one decoded image. Static inflation must never be
+// projected into the distance field as an additional physical obstacle.
+rog_map::PriorMapData projectionPrior(const std::shared_ptr<rog_map::MapQueryInterface> & map)
+{
+  const auto grid = std::dynamic_pointer_cast<StaticPriorCostmap>(map);
+  if (!grid) {
+    throw std::invalid_argument("Prior fusion requires a static occupancy grid");
+  }
+  const auto raw = grid->toRawOccupancyGrid(builtin_interfaces::msg::Time{}, "map");
+  rog_map::PriorMapData prior;
+  prior.width = grid->sizeX();
+  prior.height = grid->sizeY();
+  prior.resolution = grid->resolution();
+  prior.origin_x = grid->originX();
+  prior.origin_y = grid->originY();
+  prior.origin_yaw = grid->originYaw();
+  prior.occupied.resize(raw.data.size());
+  for (int y = 0; y < prior.height; ++y) {
+    const auto row = raw.data.begin() + y * prior.width;
+    std::transform(row,
+      row + prior.width,
+      prior.occupied.begin() + (prior.height - 1 - y) * prior.width,
+      [](int8_t cell) {
+        return cell == 100;
+      });
+  }
+  prior.loaded = true;
+  return prior;
+}
+
+template <typename NodePtrT>
+void declareParameterIfNotDeclared(
+  const NodePtrT & node, const std::string & param_name, const rclcpp::ParameterValue & default_value)
+{
+  if (!node->has_parameter(param_name)) {
+    node->declare_parameter(param_name, default_value);
+  }
+}
+
+}  // namespace
 
 using namespace color_text;
 
@@ -27,41 +90,41 @@ MincoPlanner::~MincoPlanner()
 }
 
 void MincoPlanner::configureMincoPerfLogging(
-  const nav2_util::LifecycleNode::SharedPtr & node, const std::string & prefix)
+  const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, const std::string & prefix)
 {
   const std::string default_minco_csv_path = "/tmp/minco_perf_detailed.csv";
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.enable", rclcpp::ParameterValue(true));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.print_enable", rclcpp::ParameterValue(true));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.detailed_csv_enable", rclcpp::ParameterValue(false));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.odom_sub_debug_enable", rclcpp::ParameterValue(true));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.print_period_sec", rclcpp::ParameterValue(1.0));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.csv_flush_every_n", rclcpp::ParameterValue(30));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.minco_csv_path", rclcpp::ParameterValue(default_minco_csv_path));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.run_id", rclcpp::ParameterValue(""));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.scenario", rclcpp::ParameterValue(""));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "performance.variant", rclcpp::ParameterValue(""));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "rog_map.performance.enable", rclcpp::ParameterValue(true));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "rog_map.performance.detailed_csv_enable", rclcpp::ParameterValue(false));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "rog_map.performance.minco_csv_path", rclcpp::ParameterValue(default_minco_csv_path));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "rog_map.performance.run_id", rclcpp::ParameterValue(""));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "rog_map.performance.scenario", rclcpp::ParameterValue(""));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "rog_map.performance.variant", rclcpp::ParameterValue(""));
 
   bool performance_enable = true;
@@ -119,7 +182,7 @@ void MincoPlanner::configureMincoPerfLogging(
 }
 
 bool MincoPlanner::configureRogMap(
-  const nav2_util::LifecycleNode::SharedPtr & node, const std::string & plugin_prefix)
+  const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, const std::string & plugin_prefix)
 {
   if (!node) {
     RCLCPP_ERROR(logger_, "[MincoPlanner] Cannot configure ROGMap without planner_server LifecycleNode.");
@@ -129,7 +192,9 @@ bool MincoPlanner::configureRogMap(
   rog_map::Config rog_cfg;
   try {
     rog_cfg.loadFromRosNode(node, plugin_prefix + "rog_map");
-    rog_map_ros_ = std::make_shared<rog_map::ROGMapROS>(node, rog_cfg, tf_);
+    auto prior = rog_cfg.prior_map_enable && static_global_map_ ? projectionPrior(static_global_map_)
+                                                                : rog_map::PriorMapData{};
+    rog_map_ros_ = std::make_shared<rog_map::ROGMapROS>(node, rog_cfg, tf_, std::move(prior));
     rog_query_raw_ = rog_map_ros_->queryInterface();
   } catch (const std::exception & e) {
     RCLCPP_ERROR(logger_, "[MincoPlanner] Failed to configure ROGMap: %s", e.what());
@@ -187,7 +252,7 @@ void MincoPlanner::rebuildModeDependentQueries()
     return;
   }
 
-  mode_context_->rebuildQueries(rog_query_raw_, costmap_ros_.get(), tf_, logger_);
+  mode_context_->rebuildQueries(rog_query_raw_, static_global_map_, tf_, logger_);
   map_ = mode_context_->dynamicQuery();
 
   if (global_path_searcher_) {
@@ -209,6 +274,8 @@ void MincoPlanner::rebuildModeDependentQueries()
   }
   if (safety_checker_) {
     safety_checker_->setQuery(mode_context_->dynamicQuery());
+    safety_checker_->setStaticQuery(
+      std::dynamic_pointer_cast<StaticPriorCostmap>(mode_context_->globalQuery()));
   }
 
   RCLCPP_INFO(logger_, "[MincoPlanner] Rebuilt mode-dependent map queries after raw ROGMap update.");
@@ -220,7 +287,7 @@ void MincoPlanner::initPlannerMode(
   mode_params_.planner_mode = planner_mode_param;
   mode_params_.map_frame = map_frame.empty() ? "map" : map_frame;
   mode_params_.rog_frame = rog_frame.empty() ? "camera_init" : rog_frame;
-  mode_params_.priormap_use_nav2_global_search = priormap_use_nav2_global_search_;
+  mode_params_.priormap_use_static_global_search = priormap_use_static_global_search_;
   mode_params_.priormap_clip_seed_by_rog_boundary = priormap_clip_seed_by_rog_boundary_;
   mode_params_.priormap_rog_boundary_margin = priormap_rog_boundary_margin_;
   mode_params_.priormap_rog_boundary_sample_step = priormap_rog_boundary_sample_step_;
@@ -230,7 +297,7 @@ void MincoPlanner::initPlannerMode(
   mode_params_.exploration_prefer_goal_direction = exploration_prefer_goal_direction_;
 
   mode_context_ = std::make_unique<PlannerModeContext>();
-  mode_context_->configure(mode_params_, rog_query_raw_, costmap_ros_.get(), tf_, logger_);
+  mode_context_->configure(mode_params_, rog_query_raw_, static_global_map_, tf_, logger_);
 
   planning_frame_ = mode_context_->planningFrame();
   output_frame_ = mode_context_->outputFrame();
@@ -249,7 +316,7 @@ void MincoPlanner::initPlannerMode(
     rog_frame_.c_str());
   RCLCPP_INFO(logger_,
     "[MincoPlanner] global_search=%s dynamic_query=%s",
-    mode_context_->mode() == PlannerMode::PRIORMAP ? "Nav2Costmap" : "ROGMapBoundaryAstar",
+    mode_context_->mode() == PlannerMode::PRIORMAP ? "StaticPriorCostmap" : "ROGMapBoundaryAstar",
     mode_context_->mode() == PlannerMode::PRIORMAP ? "FrameAwareRogQuery" : "DirectRogQuery");
 }
 
@@ -257,15 +324,15 @@ void MincoPlanner::initPlannerMode(
 // 2) Lifecycle management
 // -----------------------------------------------------------------------------
 
-void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
+void MincoPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
   std::string name,
   std::shared_ptr<tf2_ros::Buffer> tf,
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros)
+  std::shared_ptr<rog_map::MapQueryInterface> static_global_map)
 {
   node_ = parent;
   name_ = name;
   tf_ = tf;
-  costmap_ros_ = costmap_ros;
+  static_global_map_ = std::move(static_global_map);
 
   auto node = parent.lock();
   logger_ = node->get_logger();
@@ -276,179 +343,183 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
   // --- General config --------------------------------------------------------
 
   std::string planner_mode_param = "PRIORMAP";
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "planner_mode", rclcpp::ParameterValue(planner_mode_param));
   node->get_parameter(prefix + "planner_mode", planner_mode_param);
 
   std::string configured_map_frame = "map";
   std::string configured_rog_frame = "camera_init";
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "frames.map_frame", rclcpp::ParameterValue(configured_map_frame));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "frames.rog_frame", rclcpp::ParameterValue(configured_rog_frame));
   node->get_parameter(prefix + "frames.map_frame", configured_map_frame);
   node->get_parameter(prefix + "frames.rog_frame", configured_rog_frame);
 
-  nav2_util::declare_parameter_if_not_declared(
-    node, prefix + "priormap.use_nav2_global_search", rclcpp::ParameterValue(true));
-  node->get_parameter(prefix + "priormap.use_nav2_global_search", priormap_use_nav2_global_search_);
+  declareParameterIfNotDeclared(
+    node, prefix + "priormap.use_static_global_search", rclcpp::ParameterValue(true));
+  node->get_parameter(prefix + "priormap.use_static_global_search", priormap_use_static_global_search_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "priormap.clip_seed_by_rog_boundary", rclcpp::ParameterValue(true));
   node->get_parameter(prefix + "priormap.clip_seed_by_rog_boundary", priormap_clip_seed_by_rog_boundary_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "priormap.rog_boundary_margin", rclcpp::ParameterValue(0.8));
   node->get_parameter(prefix + "priormap.rog_boundary_margin", priormap_rog_boundary_margin_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "priormap.rog_boundary_sample_step", rclcpp::ParameterValue(0.1));
   node->get_parameter(prefix + "priormap.rog_boundary_sample_step", priormap_rog_boundary_sample_step_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "exploration.boundary_margin", rclcpp::ParameterValue(0.8));
   node->get_parameter(prefix + "exploration.boundary_margin", exploration_boundary_margin_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "exploration.boundary_sample_step", rclcpp::ParameterValue(0.1));
   node->get_parameter(prefix + "exploration.boundary_sample_step", exploration_boundary_sample_step_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "exploration.unknown_as_occupied", rclcpp::ParameterValue(true));
   node->get_parameter(prefix + "exploration.unknown_as_occupied", exploration_unknown_as_occupied_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "exploration.prefer_goal_direction", rclcpp::ParameterValue(true));
   node->get_parameter(prefix + "exploration.prefer_goal_direction", exploration_prefer_goal_direction_);
 
   std::string configured_global_frame = "map";
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "global_frame", rclcpp::ParameterValue(configured_global_frame));
   node->get_parameter(prefix + "global_frame", configured_global_frame);
-  global_frame_ = costmap_ros_ ? costmap_ros_->getGlobalFrameID() : configured_global_frame;
+  global_frame_ = configured_global_frame;
   if (!configureRogMap(node, prefix)) {
     ensureMapAvailable();
   }
-  initPlannerMode(planner_mode_param, configured_map_frame, configured_rog_frame);
 
-  nav2_util::declare_parameter_if_not_declared(node, prefix + "tolerance", rclcpp::ParameterValue(0.5));
+  declareParameterIfNotDeclared(node, prefix + "tolerance", rclcpp::ParameterValue(0.5));
   node->get_parameter(prefix + "tolerance", tolerance_);
 
-  nav2_util::declare_parameter_if_not_declared(node, prefix + "use_smac", rclcpp::ParameterValue(false));
+  declareParameterIfNotDeclared(node, prefix + "use_smac", rclcpp::ParameterValue(false));
   node->get_parameter(prefix + "use_smac", use_smac_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "allow_unknown", rclcpp::ParameterValue(true));
   node->get_parameter(prefix + "allow_unknown", allow_unknown_);
 
   // Odometry topic
   std::string odom_topic = "/chassis/odom";
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "odom_topic", rclcpp::ParameterValue(odom_topic));
   node->get_parameter(prefix + "odom_topic", odom_topic);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.opt_freq", rclcpp::ParameterValue(20.0));
   node->get_parameter(prefix + "minco_optimizer.opt_freq", opt_freq_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.lookahead_dist", rclcpp::ParameterValue(5.0));
   node->get_parameter(prefix + "minco_optimizer.lookahead_dist", lookahead_dist_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.traj_goal_tolerance", rclcpp::ParameterValue(0.3));
   node->get_parameter(prefix + "minco_optimizer.traj_goal_tolerance", traj_goal_tolerance_);
 
   // --- Optimizer config ------------------------------------------------------
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.safe_dist", rclcpp::ParameterValue(0.3));
   node->get_parameter(prefix + "minco_optimizer.safe_dist", minco_config.safe_dist);
 
   double collision_dist = minco_config.safe_dist;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.collision_dist", rclcpp::ParameterValue(collision_dist));
   node->get_parameter(prefix + "minco_optimizer.collision_dist", collision_dist);
+  if (!std::isfinite(collision_dist) || collision_dist < 0.) {
+    throw std::invalid_argument("collision_dist must be finite and nonnegative");
+  }
+  mode_params_.collisionDistance = collision_dist;
+  initPlannerMode(planner_mode_param, configured_map_frame, configured_rog_frame);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.max_velocity", rclcpp::ParameterValue(2.0));
   node->get_parameter(prefix + "minco_optimizer.max_velocity", minco_config.max_vel);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.max_acceleration", rclcpp::ParameterValue(4.0));
   node->get_parameter(prefix + "minco_optimizer.max_acceleration", minco_config.max_acc);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.turn_angle_deadzone", rclcpp::ParameterValue(0.174));
   node->get_parameter(prefix + "minco_optimizer.turn_angle_deadzone", minco_config.turn_angle_deadzone);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.turn_angle_saturation", rclcpp::ParameterValue(1.57));
   node->get_parameter(prefix + "minco_optimizer.turn_angle_saturation", minco_config.turn_angle_saturation);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.min_turn_vel", rclcpp::ParameterValue(1.0));
   node->get_parameter(prefix + "minco_optimizer.min_turn_vel", minco_config.min_turn_vel);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.decay_power", rclcpp::ParameterValue(2.0));
   node->get_parameter(prefix + "minco_optimizer.decay_power", minco_config.decay_power);
 
   double max_yaw_dot = 3.14;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.max_yaw_dot", rclcpp::ParameterValue(max_yaw_dot));
   node->get_parameter(prefix + "minco_optimizer.max_yaw_dot", max_yaw_dot);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.enable_yaw_opt", rclcpp::ParameterValue(true));
   node->get_parameter(prefix + "minco_optimizer.enable_yaw_opt", use_yaw_opt_);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.time_allocation_iters", rclcpp::ParameterValue(15));
   node->get_parameter(prefix + "minco_optimizer.time_allocation_iters", minco_config.time_allocation_iters);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.penalty_weight_time", rclcpp::ParameterValue(0.01));
   node->get_parameter(prefix + "minco_optimizer.penalty_weight_time", minco_config.rho);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.smooth_eps", rclcpp::ParameterValue(0.01));
   node->get_parameter(prefix + "minco_optimizer.smooth_eps", minco_config.smooth_eps);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.integral_res", rclcpp::ParameterValue(16));
   node->get_parameter(prefix + "minco_optimizer.integral_res", minco_config.integral_res);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.opt_accuracy", rclcpp::ParameterValue(1.0e-4));
   node->get_parameter(prefix + "minco_optimizer.opt_accuracy", minco_config.opt_accuracy);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.print_optimizer_log", rclcpp::ParameterValue(true));
   node->get_parameter(prefix + "minco_optimizer.print_optimizer_log", minco_config.print_optimizer_log);
 
   double penalty_weight_pos = 0.0;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.penalty_weight_pos", rclcpp::ParameterValue(1000.0));
   node->get_parameter(prefix + "minco_optimizer.penalty_weight_pos", penalty_weight_pos);
 
   double penalty_weight_vel = 0.0;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.penalty_weight_vel", rclcpp::ParameterValue(1000.0));
   node->get_parameter(prefix + "minco_optimizer.penalty_weight_vel", penalty_weight_vel);
 
   double penalty_weight_acc = 0.0;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.penalty_weight_acc", rclcpp::ParameterValue(10000.0));
   node->get_parameter(prefix + "minco_optimizer.penalty_weight_acc", penalty_weight_acc);
 
   double penalty_weight_att = 0.0;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.penalty_weight_att", rclcpp::ParameterValue(1000.0));
   node->get_parameter(prefix + "minco_optimizer.penalty_weight_att", penalty_weight_att);
 
   double penalty_weight_time_barrier = 0.0;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "minco_optimizer.penalty_weight_time_barrier", rclcpp::ParameterValue(100.0));
   node->get_parameter(prefix + "minco_optimizer.penalty_weight_time_barrier", penalty_weight_time_barrier);
 
@@ -459,6 +530,16 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
   minco_config.penaltyWeights(3) = penalty_weight_att;
   minco_config.penaltyWeights(4) = penalty_weight_time_barrier;
 
+  configureGuard(node, prefix, collision_dist);
+  if (guarding()) {
+    const auto cfg = rog_map_ros_->getMapConfig();
+  }
+  if (dynamic_guard_) {
+    rog_map_ros_->setForegroundObserver([guard = dynamic_guard_](rog_map::ForegroundObservation obs) {
+      guard->observe(std::move(obs));
+    });
+  }
+
   minco_config.magnitudeBounds.resize(3);
   minco_config.magnitudeBounds(0) = minco_config.safe_dist;
   minco_config.magnitudeBounds(1) = minco_config.max_vel;
@@ -467,48 +548,48 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
   // --- Corridor config -------------------------------------------------------
 
   double corridor_robot_radius = 0.4;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "corridor.robot_radius", rclcpp::ParameterValue(corridor_robot_radius));
   node->get_parameter(prefix + "corridor.robot_radius", corridor_robot_radius);
 
   double corridor_extra_margin = 0.15;
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "corridor.extra_margin", rclcpp::ParameterValue(corridor_extra_margin));
   node->get_parameter(prefix + "corridor.extra_margin", corridor_extra_margin);
 
   // --- Recovery server config -----------------------------------------------
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "recovery_server.fail_threshold", rclcpp::ParameterValue(3));
   node->get_parameter(prefix + "recovery_server.fail_threshold", recovery_server_config_.fail_threshold);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "recovery_server.cooldown_sec", rclcpp::ParameterValue(2.0));
   node->get_parameter(prefix + "recovery_server.cooldown_sec", recovery_server_config_.cooldown_sec);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "recovery_server.recovery_window_sec", rclcpp::ParameterValue(3.0));
   node->get_parameter(
     prefix + "recovery_server.recovery_window_sec", recovery_server_config_.recovery_window_sec);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "recovery_server.escape_speed", rclcpp::ParameterValue(0.4));
   node->get_parameter(prefix + "recovery_server.escape_speed", recovery_server_config_.escape_speed);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "recovery_server.max_attempts", rclcpp::ParameterValue(3));
   node->get_parameter(prefix + "recovery_server.max_attempts", recovery_server_config_.max_attempts);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "scheduling.planning_budget_sec", rclcpp::ParameterValue(0.5));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "scheduling.safety_budget_sec", rclcpp::ParameterValue(0.005));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "scheduling.control_budget_sec", rclcpp::ParameterValue(0.005));
   node->get_parameter(prefix + "scheduling.control_budget_sec", control_budget_sec_);
   node->get_parameter(prefix + "scheduling.planning_budget_sec", planning_budget_sec_);
   node->get_parameter(prefix + "scheduling.safety_budget_sec", safety_budget_sec_);
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, prefix + "scheduling.failure_cooldown_sec", rclcpp::ParameterValue(0.05));
   node->get_parameter(prefix + "scheduling.failure_cooldown_sec", failure_cooldown_sec_);
   if (!std::isfinite(planning_budget_sec_) || planning_budget_sec_ <= 0.0 ||
@@ -534,7 +615,7 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
 
   if (use_smac_) {
     smac_planner_ = std::make_unique<minco_planner::smac::SmacPlanner2DSimple>();
-    smac_planner_->configure(node, costmap_ros_, prefix);
+    smac_planner_->configure(node, prefix);
     smac_planner_->setParameters(allow_unknown_, 1000000, tolerance_);
     smac_planner_->setMap(global_query);
     smac_planner_->setESDFQuery(dynamic_query);
@@ -553,6 +634,7 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
   safety_checker_ = std::make_unique<TrajectorySafetyChecker>();
   safety_checker_->configure(collision_dist, 0.05, logger_);
   safety_checker_->setQuery(dynamic_query);
+  safety_checker_->setStaticQuery(std::dynamic_pointer_cast<StaticPriorCostmap>(global_query));
 
   opt_path_pub_ = node->create_publisher<ros_interfaces::msg::MpcPositionCommand>(
     "/opt_path", rclcpp::QoS(rclcpp::KeepLast(1)));
@@ -561,8 +643,9 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
     "/backup_path", rclcpp::QoS(rclcpp::KeepLast(1)));
 
   auto odom_qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
-  odom_sub_ = node->create_subscription<nav_msgs::msg::Odometry>(
-    odom_topic, odom_qos, [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
+  odom_sub_ = node->create_subscription<nav_msgs::msg::Odometry>(odom_topic,
+    odom_qos,
+    [this, guard = dynamic_guard_, frame = rog_frame_](const nav_msgs::msg::Odometry::SharedPtr msg) {
       if (!msg) {
         return;
       }
@@ -574,6 +657,21 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
 
       {
         std::lock_guard<std::mutex> lk(odom_mutex_);
+        if (guard) {
+          if (msg->header.frame_id != frame) {
+            guard->reset();
+            if (guard->config.enforce) {
+              has_latest_odom_ = false;
+              return;
+            }
+          } else {
+            const auto state = ros_interfaces::chassisStateInWorld(*msg);
+            const auto & p = state.pose.pose.position;
+            guard->chassis(rclcpp::Time(msg->header.stamp).seconds(),
+              Eigen::Vector3d(p.x, p.y, p.z).cast<float>(),
+              {state.linear.x, state.linear.y});
+          }
+        }
         latest_odom_ = *msg;
         has_latest_odom_ = true;
       }
@@ -608,7 +706,7 @@ void MincoPlanner::configure(const nav2_util::LifecycleNode::WeakPtr & parent,
     std::bind(&MincoPlanner::onSetParameters, this, std::placeholders::_1));
 }
 
-void MincoPlanner::configureControlCallbacks(const nav2_util::LifecycleNode::SharedPtr & node)
+void MincoPlanner::configureControlCallbacks(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node)
 {
   // Explicit executor ownership avoids depending on Nav2's executor thread count.
   // This lane only updates state, checks safety and commits completed work.
@@ -637,29 +735,20 @@ void MincoPlanner::configureControlCallbacks(const nav2_util::LifecycleNode::Sha
     execution_options);
   fsm_timer_ = node->create_wall_timer(
     std::chrono::milliseconds(50),
-    [this]() {
-      std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
-      if (active_ && fsm_ && execution_enabled_) {
-        try {
-          PlanningDeadline budget(control_budget_sec_, [] {
-            return false;
-          });
-          fsm_->callMainFsmOnce();
-          PlanningDeadline::check();
-        } catch (const PlanningInterrupted &) {
-          invalidateTrajectory();
-          fsm_->cancelGoal();
-          std::lock_guard<std::mutex> goal_lock(goal_mutex_);
-          has_pending_goal_ = last_accepted_goal_.has_value();
-          if (has_pending_goal_) {
-            pending_goal_ = *last_accepted_goal_;
-          }
-        }
-      }
+    [this] {
+      runFsmTick(false);
+    },
+    control_group_);
+  result_poll_timer_ = node->create_wall_timer(
+    std::chrono::milliseconds(10),
+    [this] {
+      if (planning_result_ready_.load(std::memory_order_acquire))
+        runFsmTick(true);
     },
     control_group_);
   safety_timer_ = node->create_wall_timer(
-    std::chrono::milliseconds(50),
+    // Refresh the permit on the control lane as measurements advance.
+    std::chrono::milliseconds(guarding() ? 20 : 50),
     [this]() {
       std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
       if (active_ && execution_enabled_) {
@@ -668,6 +757,7 @@ void MincoPlanner::configureControlCallbacks(const nav2_util::LifecycleNode::Sha
     },
     control_group_);
   fsm_timer_->cancel();
+  result_poll_timer_->cancel();
   safety_timer_->cancel();
   rclcpp::ExecutorOptions executor_options;
   executor_options.context = node->get_node_base_interface()->get_context();
@@ -682,6 +772,48 @@ void MincoPlanner::configureControlCallbacks(const nav2_util::LifecycleNode::Sha
   });
 }
 
+void MincoPlanner::runFsmTick(bool poll_only)
+{
+  std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
+  // Cancellation or a regular tick may have consumed the result.
+  if (poll_only && !planning_result_ready_.load(std::memory_order_acquire))
+    return;
+  if (active_ && fsm_ && execution_enabled_) {
+    try {
+      PlanningDeadline budget(control_budget_sec_, [] {
+        return false;
+      });
+      fsm_->callMainFsmOnce(poll_only);
+      PlanningDeadline::check();
+    } catch (const PlanningInterrupted &) {
+      if (guarding()) {
+        beginBraking("control_timeout");
+        return;
+      }
+      invalidateTrajectory();
+      fsm_->cancelGoal();
+      std::lock_guard<std::mutex> goal_lock(goal_mutex_);
+      has_pending_goal_ = last_accepted_goal_.has_value();
+      if (has_pending_goal_) {
+        pending_goal_ = *last_accepted_goal_;
+      }
+    }
+  }
+}
+
+// The control lane invalidates pending work and published results atomically
+// with the version change. A busy worker still owns its candidate until exit.
+void MincoPlanner::invalidatePlanning()
+{
+  std::lock_guard<std::mutex> lock(planning_mutex_);
+  ++planning_version_;
+  pending_planning_request_.reset();
+  planning_result_.reset();
+  planning_result_ready_.store(false, std::memory_order_release);
+  if (!planning_worker_busy_)
+    candidate_.reset();
+}
+
 void MincoPlanner::setMap(const std::shared_ptr<rog_map::MapQueryInterface> & map)
 {
   std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
@@ -689,9 +821,58 @@ void MincoPlanner::setMap(const std::shared_ptr<rog_map::MapQueryInterface> & ma
   if (!computation_lock.owns_lock()) {
     throw std::logic_error("Cannot replace map while planning; cancel and retry first");
   }
-  ++planning_version_;
+  invalidatePlanning();
+  if (dynamic_guard_)
+    dynamic_guard_->reset();
   rog_query_raw_ = map;
   rebuildModeDependentQueries();
+}
+
+void MincoPlanner::setStaticGlobalMap(const std::shared_ptr<rog_map::MapQueryInterface> & map)
+{
+  std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
+  const bool fuse = rog_map_ros_ && rog_map_ros_->usesPriorMap();
+  auto prior = fuse ? projectionPrior(map) : rog_map::PriorMapData{};
+  if (dynamic_guard_)
+    dynamic_guard_->reset();
+  cancelGoal();  // Bump planning_version_ before waiting for the worker.
+  std::lock_guard<std::mutex> computation_lock(computation_mutex_);
+  if (fuse) {
+    rog_map_ros_->replacePriorMap(std::move(prior));
+  }
+  {
+    std::lock_guard<std::mutex> path_lock(path_mutex_);
+    latest_global_path_.clear();
+  }
+  if (visualizer_) {
+    visualizer_->clearPaths();
+  }
+  static_global_map_ = map;
+  rebuildModeDependentQueries();
+}
+
+void MincoPlanner::setExecutionEnabled(bool enabled)
+{
+  std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
+  if (!active_ || execution_enabled_ == enabled) {
+    return;
+  }
+  execution_enabled_ = enabled;
+  invalidateTrajectory();
+  if (fsm_) {
+    fsm_->cancelGoal();
+  }
+  std::lock_guard<std::mutex> lk(goal_mutex_);
+  has_pending_goal_ = execution_enabled_ && last_accepted_goal_.has_value();
+  if (has_pending_goal_) {
+    pending_goal_ = *last_accepted_goal_;
+  }
+}
+
+bool MincoPlanner::hasGoalFailed() const
+{
+  std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
+  return fsm_ && fsm_->getState() == MincoFsm::State::FAILED;
 }
 
 void MincoPlanner::activate()
@@ -699,9 +880,12 @@ void MincoPlanner::activate()
   std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
   active_ = true;
   execution_enabled_ = false;
-  ++planning_version_;
+  invalidatePlanning();
   if (fsm_timer_) {
     fsm_timer_->reset();
+  }
+  if (result_poll_timer_) {
+    result_poll_timer_->reset();
   }
   if (safety_timer_) {
     safety_timer_->reset();
@@ -732,6 +916,7 @@ void MincoPlanner::stopPlanningWorker()
   std::lock_guard<std::mutex> lock(planning_mutex_);
   planning_worker_busy_ = false;
   planning_result_.reset();
+  planning_result_ready_.store(false, std::memory_order_release);
   candidate_.reset();
   retry_cooldown_.reset();
 }
@@ -773,13 +958,53 @@ void MincoPlanner::planningWorkerLoop()
         if (goal_distance <= traj_goal_tolerance_) {
           stage = "terminal pose validation";
           outcome = planTerminalPose(request.current_pose, request.goal);
-        } else if (request.global_search && !PlanGlobalPath(request.current_pose, request.goal)) {
-          outcome = PlanOutcome::INFEASIBLE;
-        } else {
-          stage = "local optimization/validation";
-          PlanningDeadline::check();
-          outcome = ReplanLocal(request.current_pose);
-          PlanningDeadline::check();
+        } else if (mode_context_) {
+          auto context = *mode_context_;
+          if (context.pinQueries()) {
+            if (full_ && dynamic_guard_ && context.pinnedQuery()) {
+              const double now = nowSeconds();
+              const auto observation = dynamic_guard_->latestObservation();
+              std::vector<VelocityTarget> targets;
+              if (observation && observation->snapshot.valid &&
+                  observation->snapshot.frame == context.rogFrame()) {
+                const auto & to_field = context.pinnedQuery()->toField;
+                const auto & pos = request.current_pose.pose.position;
+                const Eigen::Vector2d ego_pos_field =
+                  (to_field * Eigen::Vector3d(pos.x, pos.y, pos.z)).head<2>();
+                const Eigen::Vector2d ego_vel_field = (to_field.linear() * getCurrentSpeed()).head<2>();
+                for (const auto & track : observation->snapshot.tracks) {
+                  const double age = now - track.hitStamp;
+                  if (!(age >= 0. && age <= track.coastTime()) || !track.position.allFinite() ||
+                      !track.velocity.allFinite() || !track.size.allFinite()) {
+                    continue;
+                  }
+                  Eigen::Vector2d velocity = Eigen::Vector2d::Zero();
+                  if (track.confirmed) {
+                    velocity = track.velocity;
+                  }
+                  const double speed = velocity.norm();
+                  if (speed > 2.5) {
+                    velocity *= 2.5 / speed;
+                  }
+                  const double base_radius = dynamic_guard_->config.targetRadiusFor(track.size);
+                  VelocityTarget target{
+                    track.position.head<2>() + std::min(age, .3) * velocity, velocity, base_radius};
+                  target.closing_speed =
+                    headOnClosingSpeed(track, target.center, ego_pos_field, ego_vel_field);
+                  targets.push_back(target);
+                }
+              }
+              context.bindVelocityField(targets);
+            }
+            const bool allow_retain = !request.braking && !last_candidate_unsafe_.load();
+            if (!request.global_search ||
+                PlanGlobalPath(request.current_pose, request.goal, context, allow_retain)) {
+              stage = "local optimization/validation";
+              PlanningDeadline::check();
+              outcome = ReplanLocal(request.current_pose, context, request.braking);
+              PlanningDeadline::check();
+            }
+          }
         }
       } catch (const PlanningInterrupted &) {
         std::lock_guard<std::mutex> lock(planning_mutex_);
@@ -811,7 +1036,12 @@ void MincoPlanner::planningWorkerLoop()
       std::lock_guard<std::mutex> lock(planning_mutex_);
       computed_at_ = completed_at;
       planning_worker_busy_ = false;
-      planning_result_ = outcome;
+      if (planning_worker_running_ && request.version == planning_version_.load()) {
+        planning_result_ = outcome;
+        planning_result_ready_.store(true, std::memory_order_release);
+      } else {
+        candidate_.reset();
+      }
     }
     planning_cv_.notify_all();
   }
@@ -824,6 +1054,9 @@ void MincoPlanner::deactivate()
   execution_enabled_ = false;
   if (fsm_timer_) {
     fsm_timer_->cancel();
+  }
+  if (result_poll_timer_) {
+    result_poll_timer_->cancel();
   }
   if (safety_timer_) {
     safety_timer_->cancel();
@@ -856,6 +1089,7 @@ void MincoPlanner::cleanup()
   on_set_parameters_callback_handle_.reset();
 
   fsm_timer_.reset();
+  result_poll_timer_.reset();
   execution_sub_.reset();
   execution_enabled_ = false;
   safety_timer_.reset();
@@ -888,10 +1122,11 @@ void MincoPlanner::cleanup()
   opt_path_pub_.reset();
   backup_path_pub_.reset();
   odom_sub_.reset();
-  costmap_ros_.reset();
+  static_global_map_.reset();
   map_.reset();
   rog_query_raw_.reset();
   rog_map_ros_.reset();
+  dynamic_guard_.reset();
 }
 
 rcl_interfaces::msg::SetParametersResult MincoPlanner::onSetParameters(
@@ -899,6 +1134,23 @@ rcl_interfaces::msg::SetParametersResult MincoPlanner::onSetParameters(
 {
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
+  for (const auto & parameter : parameters) {
+    if (parameter.get_name().find(name_ + ".dynamic_avoidance.") == 0) {
+      result.successful = false;
+      result.reason = "Dynamic avoidance settings require restart";
+      return result;
+    }
+  }
+  // loadPriorMap publishes these names atomically after parsing the new map.
+  // Its explicit setStaticGlobalMap call cancels and drains the old worker.
+  const auto priorPrefix = name_ + ".rog_map.projection.prior_map.";
+  if (std::all_of(parameters.begin(), parameters.end(), [&](const auto & parameter) {
+        const auto & key = parameter.get_name();
+        return key == "prior_map.yaml_filename" || key == priorPrefix + "yaml_path" ||
+               key == priorPrefix + "pgm_path";
+      })) {
+    return result;
+  }
   std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
   std::unique_lock<std::mutex> computation_lock(computation_mutex_, std::try_to_lock);
   if (!computation_lock.owns_lock()) {
@@ -910,8 +1162,10 @@ rcl_interfaces::msg::SetParametersResult MincoPlanner::onSetParameters(
   const std::string planner_mode_param = name_ + ".planner_mode";
   const auto is_configure_time_mode_param = [this, &planner_mode_param](const std::string & param_name) {
     return param_name.rfind(name_ + ".scheduling.", 0) == 0 || param_name == planner_mode_param ||
+           param_name == name_ + ".smac_2d.route_model" || param_name == name_ + ".smac_2d.cruise_mps" ||
+           param_name == name_ + ".smac_2d.passages" || param_name == name_ + ".smac_2d.trace_rejections" ||
            param_name == name_ + ".frames.map_frame" || param_name == name_ + ".frames.rog_frame" ||
-           param_name == name_ + ".priormap.use_nav2_global_search" ||
+           param_name == name_ + ".priormap.use_static_global_search" ||
            param_name == name_ + ".priormap.clip_seed_by_rog_boundary" ||
            param_name == name_ + ".priormap.rog_boundary_margin" ||
            param_name == name_ + ".priormap.rog_boundary_sample_step" ||
@@ -959,8 +1213,7 @@ rcl_interfaces::msg::SetParametersResult MincoPlanner::onSetParameters(
 
     if (is_configure_time_mode_param(param_name)) {
       result.successful = false;
-      result.reason =
-        "Planner mode/frame parameters are configure-time only; restart planner_server to apply.";
+      result.reason = "Configure-time planner parameter requires restart: " + param_name;
       RCLCPP_ERROR(logger_, "[MincoPlanner] %s", result.reason.c_str());
       return result;
     }
@@ -1020,7 +1273,7 @@ rcl_interfaces::msg::SetParametersResult MincoPlanner::onSetParameters(
   }
 
   if (optimizer_config_changed) {
-    ++planning_version_;
+    invalidatePlanning();
     minco_config.max_vel = next_max_vel;
     minco_config.max_acc = next_max_acc;
 
@@ -1167,7 +1420,13 @@ nav_msgs::msg::Path MincoPlanner::createPlan(const geometry_msgs::msg::PoseStamp
         return path;
       }
     }
-    ++planning_version_;
+    if (guarding()) {
+      invalidateTrajectory();
+      guardBlocked_ = false;
+    } else {
+      invalidatePlanning();
+    }
+    last_candidate_unsafe_.store(false);
     last_accepted_goal_ = normalized_goal;
     pending_goal_ = normalized_goal;
     has_pending_goal_ = true;
@@ -1176,8 +1435,10 @@ nav_msgs::msg::Path MincoPlanner::createPlan(const geometry_msgs::msg::PoseStamp
   return path;
 }
 
-bool MincoPlanner::PlanGlobalPath(
-  const geometry_msgs::msg::PoseStamped & start, const geometry_msgs::msg::PoseStamped & goal)
+bool MincoPlanner::PlanGlobalPath(const geometry_msgs::msg::PoseStamped & start,
+  const geometry_msgs::msg::PoseStamped & goal,
+  const PlannerModeContext & context,
+  bool allow_retain)
 {
   const bool record_perf = planner_perf_monitor_.detailedCsvEnabled();
   const auto search_start =
@@ -1193,11 +1454,11 @@ bool MincoPlanner::PlanGlobalPath(
     has_fresh_global_search_time_ = true;
   };
 
-  if (!global_path_searcher_ || !mode_context_) {
+  if (!global_path_searcher_) {
     return false;
   }
   std::vector<geometry_msgs::msg::PoseStamped> planned_path;
-  if (!global_path_searcher_->plan(start, goal, *mode_context_, planned_path)) {
+  if (!global_path_searcher_->plan(start, goal, context, planned_path)) {
     record_search_time();
     return false;
   }
@@ -1205,11 +1466,88 @@ bool MincoPlanner::PlanGlobalPath(
 
   PlanningDeadline::check();
   std::lock_guard<std::mutex> path_lock(path_mutex_);
+  const auto point = [](const geometry_msgs::msg::PoseStamped & pose) {
+    return Eigen::Vector3d(pose.pose.position.x, pose.pose.position.y, 0.);
+  };
+  const auto endsAtGoal = [&](const auto & path) {
+    return !path.empty() && (point(path.back()) - point(goal)).norm() <= traj_goal_tolerance_;
+  };
+  if (full_ && allow_retain && planned_path.size() >= 2 && latest_global_path_.size() >= 2 &&
+      endsAtGoal(latest_global_path_)) {
+    const Eigen::Vector3d from = point(planned_path.front());
+    const auto nearest = std::min_element(
+      latest_global_path_.begin(), latest_global_path_.end(), [&](const auto & a, const auto & b) {
+        return (point(a) - from).squaredNorm() < (point(b) - from).squaredNorm();
+      });
+    const Eigen::Vector3d join = point(*nearest) - from;
+    const double gap = join.norm();
+    if (gap <= .60) {
+      constexpr double step = .05;
+      std::vector<geometry_msgs::msg::PoseStamped> previous_suffix;
+      if (gap >= step) {
+        const int segments = static_cast<int>(std::ceil(gap / step));
+        for (int i = 0; i < segments; ++i) {
+          auto sample = planned_path.front();
+          const Eigen::Vector3d p = from + join * (static_cast<double>(i) / segments);
+          sample.pose.position.x = p.x();
+          sample.pose.position.y = p.y();
+          previous_suffix.push_back(sample);
+        }
+      }
+      previous_suffix.insert(previous_suffix.end(), nearest, latest_global_path_.end());
+      const bool changes_side = std::any_of(planned_path.begin(), planned_path.end(), [&](const auto & p) {
+        PlanningDeadline::check();
+        return std::none_of(previous_suffix.begin(), previous_suffix.end(), [&](const auto & q) {
+          return (point(p) - point(q)).squaredNorm() <= .50 * .50;
+        });
+      });
+      const auto global = context.globalQuery();
+      if (changes_side && previous_suffix.size() >= 2 &&
+          (gap < step || !global || gridLineFree(*global, from, point(*nearest), allow_unknown_))) {
+        const auto velocity = std::dynamic_pointer_cast<const VelocityMapQuery>(context.dynamicQuery());
+        const auto pathLength = [&](const auto & path, bool check_clearance) {
+          double total = 0.;
+          for (size_t i = 1; i < path.size(); ++i) {
+            PlanningDeadline::check();
+            const Eigen::Vector3d a = point(path[i - 1]), b = point(path[i]);
+            if (check_clearance && !context.liveLineFree(a, b)) {
+              return std::numeric_limits<double>::infinity();
+            }
+            const double length = (b - a).norm();
+            if (check_clearance && velocity) {
+              const int samples = std::max(1, static_cast<int>(std::ceil(length / step)));
+              for (int j = (i == 1 ? 0 : 1); j <= samples; ++j) {
+                double physical, delta;
+                const bool ok = velocity->queryPhysicalAndDelta(
+                  a + (b - a) * (static_cast<double>(j) / samples), physical, delta);
+                if (!ok || physical < context.collisionDistance()) {
+                  return std::numeric_limits<double>::infinity();
+                }
+              }
+            }
+            total += length;
+          }
+          return total;
+        };
+        const double previous_length = pathLength(previous_suffix, true);
+        if (std::isfinite(previous_length)) {
+          const double new_length = pathLength(planned_path, false);
+          if (previous_length <= 1.35 * new_length) {
+            if (guardTrace_) {
+              RCLCPP_INFO(logger_,
+                "[GlobalPath] retained previous route length=%.3f new=%.3f",
+                previous_length,
+                new_length);
+            }
+            planned_path = std::move(previous_suffix);
+          }
+        }
+      }
+    }
+  }
   // Search may return a boundary substitute in exploration mode. Only carry
   // the requested orientation onto a path that actually ends at that goal.
-  if (!planned_path.empty() &&
-      std::hypot(planned_path.back().pose.position.x - goal.pose.position.x,
-        planned_path.back().pose.position.y - goal.pose.position.y) <= traj_goal_tolerance_) {
+  if (endsAtGoal(planned_path)) {
     planned_path.back().pose.orientation = goal.pose.orientation;
   }
   latest_global_path_ = std::move(planned_path);
@@ -1219,25 +1557,28 @@ bool MincoPlanner::PlanGlobalPath(
 std::optional<MincoPlanner::PlanOutcome> MincoPlanner::planAsync(
   const geometry_msgs::msg::PoseStamped & current_pose,
   const geometry_msgs::msg::PoseStamped & goal,
-  bool global_search)
+  bool global_search,
+  bool poll_only)
 {
   std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
   // Poll before submitting so a stale result is replaced within the same tick.
   if (const auto outcome = pollPlanResult()) {
     return outcome;
   }
-  submitPlanRequest(current_pose, goal, global_search);
+  if (!poll_only)
+    submitPlanRequest(current_pose, goal, global_search);
   return std::nullopt;
 }
 
 std::optional<MincoPlanner::PlanOutcome> MincoPlanner::pollPlanResult()
 {
-  std::lock_guard<std::mutex> planning_lock(planning_mutex_);
+  std::unique_lock<std::mutex> planning_lock(planning_mutex_);
   if (!planning_result_) {
     return std::nullopt;
   }
   auto outcome = *planning_result_;
   planning_result_.reset();
+  planning_result_ready_.store(false, std::memory_order_release);
   planning_cv_.notify_all();
   if (computing_version_ != planning_version_.load() || !active_ || !execution_enabled_) {
     candidate_.reset();
@@ -1260,11 +1601,57 @@ std::optional<MincoPlanner::PlanOutcome> MincoPlanner::pollPlanResult()
     }
     return std::nullopt;
   }
+  // A guard refresh can replace a bounded stop with a longer quintic that
+  // crosses the goal before reversing. Finish the moving piece on its original
+  // clock. KEPT_PREVIOUS below still rechecks the reference and execution gate.
+  if (outcome == PlanOutcome::COMMITTED && guarding() && candidate_->command.terminal_pose &&
+      isTrajSafe()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const double elapsed = nowSeconds() - last_traj_.start_WT;
+    if (has_last_traj_ && has_last_yaw_traj_ && last_terminal_stop_ && elapsed >= 0. &&
+        elapsed < last_traj_[0].getDuration() &&
+        (last_traj_[1].getPos(0.) - candidate_->position.getPos(candidate_->position.getTotalDuration()))
+            .norm() < 1e-8 &&
+        std::abs(last_yaw_traj_.getPos(0.).x() - candidate_->yaw.getPos(0.).x()) < 1e-8) {
+      outcome = PlanOutcome::KEPT_PREVIOUS;
+    }
+  }
+  // A field or TF update may have arrived after the worker validated this
+  // candidate. Both checks run inside the control callback's deadline.
+  if (outcome == PlanOutcome::COMMITTED && !checkCollision(candidate_->position)) {
+    if (guardTrace_)
+      RCLCPP_INFO(logger_, "[GuardPlan] t=%.3f stage=commit reason=static_collision", nowSeconds());
+    outcome = PlanOutcome::UNSAFE;
+  }
+  const auto stamp = node_.lock()->now();
+  if (outcome == PlanOutcome::COMMITTED && guarding() &&
+      !checkGuard(candidate_->position, opt_trajectory_id_ + 1, stamp.seconds(), true)) {
+    outcome = PlanOutcome::UNSAFE;
+  }
+  if (outcome == PlanOutcome::UNSAFE) {
+    last_candidate_unsafe_.store(true);
+  } else if (outcome == PlanOutcome::COMMITTED) {
+    last_candidate_unsafe_.store(false);
+  }
+  if (outcome == PlanOutcome::UNSAFE || outcome == PlanOutcome::KEPT_PREVIOUS) {
+    const bool safe = isTrajSafe();
+    const char * reason = safe ? "traj_expired" : "traj_unsafe";
+    if (safe && !isTrajectoryTimeExpired(nowSeconds()) && checkReference(guardTrace_ ? &reason : nullptr)) {
+      outcome = PlanOutcome::KEPT_PREVIOUS;
+    } else {
+      outcome = PlanOutcome::UNSAFE;
+      // Revocation takes planning_mutex_ to invalidate outstanding work.
+      // control_mutex_ still serializes submission and commit.
+      planning_lock.unlock();
+      if (guarding())
+        beginBraking(reason);
+      else
+        invalidateTrajectory();
+      planning_lock.lock();
+    }
+  }
   if (outcome != PlanOutcome::COMMITTED) {
     candidate_.reset();
-    if (outcome == PlanOutcome::UNSAFE) {
-      is_traj_safe_.store(false);
-    }
     if (outcome == PlanOutcome::KEPT_PREVIOUS) {
       retry_cooldown_.reset();
     } else if (failure_cooldown_sec_ > 0.0) {
@@ -1278,7 +1665,7 @@ std::optional<MincoPlanner::PlanOutcome> MincoPlanner::pollPlanResult()
   retry_cooldown_.reset();
   auto candidate = std::move(*candidate_);
   candidate_.reset();
-  const auto stamp = node_.lock()->now();
+  guardBlocked_ = false;
   candidate.command.header.stamp = stamp;
   const uint32_t id = ++opt_trajectory_id_;
   for (auto & cmd : candidate.command.cmds) {
@@ -1293,6 +1680,7 @@ std::optional<MincoPlanner::PlanOutcome> MincoPlanner::pollPlanResult()
     last_traj_.start_WT = stamp.seconds();
     last_yaw_traj_.start_WT = last_traj_.start_WT;
     has_last_traj_ = has_last_yaw_traj_ = true;
+    last_terminal_stop_ = candidate.command.terminal_pose && last_traj_.getPieceNum() == 2;
   }
   PlanningDeadline::check();
   is_traj_safe_.store(true);
@@ -1305,7 +1693,8 @@ void MincoPlanner::submitPlanRequest(const geometry_msgs::msg::PoseStamped & cur
   bool global_search)
 {
   std::lock_guard<std::mutex> planning_lock(planning_mutex_);
-  if (planning_worker_busy_ || planning_result_ || !active_ || !execution_enabled_) {
+  if (planning_worker_busy_ || pending_planning_request_ || planning_result_ || !active_ ||
+      !execution_enabled_) {
     return;
   }
   const auto version = planning_version_.load();
@@ -1324,7 +1713,10 @@ void MincoPlanner::submitPlanRequest(const geometry_msgs::msg::PoseStamped & cur
   const auto deadline =
     PlanningDeadline::Clock::now() + std::chrono::duration_cast<PlanningDeadline::Clock::duration>(
                                        std::chrono::duration<double>(planning_budget_sec_));
-  pending_planning_request_ = PlanningRequest{current_pose, goal, global_search, version, deadline};
+  if (dynamic_guard_)
+    requestGeneration_ = dynamic_guard_->generation();
+  pending_planning_request_ =
+    PlanningRequest{current_pose, goal, global_search, version, deadline, guardBlocked_};
   planning_cv_.notify_one();
 }
 
@@ -1351,8 +1743,7 @@ MincoPlanner::PlanOutcome MincoPlanner::planTerminalPose(
     return PlanOutcome::INFEASIBLE;
   }
   const auto quintic =
-    [duration](const Eigen::Vector3d & p0, const Eigen::Vector3d & v0, const Eigen::Vector3d & p1) {
-      const double t = duration;
+    [](const Eigen::Vector3d & p0, const Eigen::Vector3d & v0, const Eigen::Vector3d & p1, double t) {
       const Eigen::Vector3d d = p1 - p0;
       Eigen::MatrixXd c = Eigen::MatrixXd::Zero(3, 6);
       c.col(5) = p0;
@@ -1363,7 +1754,93 @@ MincoPlanner::PlanOutcome MincoPlanner::planTerminalPose(
       return c;
     };
   traj_opt::Trajectory position, heading;
-  position.emplace_back(duration, quintic(start, velocity, end));
+  const auto stopTime = [&](double peak) {
+    const double speed = velocity.norm();
+    if (!std::isfinite(speed) || speed <= 0.0 || !std::isfinite(minco_config.max_vel) ||
+        !std::isfinite(minco_config.max_acc)) {
+      return duration;
+    }
+    const Eigen::Vector3d direction = velocity / speed;
+    const Eigen::Vector3d displacement = end - start;
+    const double along = displacement.dot(direction);
+    const double t = 2.0 * along / speed;
+    // Only replace a quintic that reverses along the initial velocity before arrival.
+    if (!std::isfinite(along) || along <= 0.0 || !std::isfinite(t) || t < 0.25 || duration <= 1.25 * t) {
+      return duration;
+    }
+    const double lateral = (displacement - along * direction).norm();
+    if (!std::isfinite(lateral) || std::hypot(speed, 1.875 * lateral / t) > minco_config.max_vel ||
+        std::hypot(peak * speed / t, 10.0 * lateral / (std::sqrt(3.0) * t * t)) > minco_config.max_acc) {
+      return duration;
+    }
+    return t;
+  };
+  const auto interpolationSafe = [&](double t) {
+    const auto bounded = [](const Eigen::Vector3d & value, double limit) {
+      return value.allFinite() && value.norm() <= limit;
+    };
+    // Bound each MPC cubic by its velocity and acceleration Bezier control vectors.
+    // Sampling exactly at the join still uses the moving piece's left jerk.
+    constexpr double h = 0.05;
+    for (int i = 0; i * h <= t; ++i) {
+      PlanningDeadline::check();
+      const Eigen::Vector3d v = position.getVel(i * h);
+      const Eigen::Vector3d a = position.getAcc(i * h);
+      const Eigen::Vector3d j = position.getJer(i * h);
+      if (!bounded(v, minco_config.max_vel) || !bounded(v + h * a / 2.0, minco_config.max_vel) ||
+          !bounded(v + h * a + h * h * j / 2.0, minco_config.max_vel) ||
+          !bounded(a, minco_config.max_acc) || !bounded(a + h * j, minco_config.max_acc)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  double motion = duration;
+  if (guarding()) {
+    for (bool flat : {false, true}) {
+      const double t = stopTime(flat ? 1.25 : 1.5);
+      if (t == duration)
+        continue;
+      auto coefficients = quintic(start, velocity, end, t);
+      if (flat) {
+        // With u = time/t, subtract (2/3) v t u^3 (1-u)^3. This leaves
+        // endpoint PVA and lateral motion unchanged. Axial acceleration is
+        // -1.25 v/t (1 - (2u-1)^4), so speed decreases monotonically.
+        // Use the degree-seven layout supported by trajectory slicing.
+        Eigen::MatrixXd c = Eigen::MatrixXd::Zero(3, 8);
+        c.rightCols(6) = coefficients;
+        c.col(4) -= (2. / 3.) * velocity / (t * t);
+        c.col(3) += 2. * velocity / std::pow(t, 3);
+        c.col(2) -= 2. * velocity / std::pow(t, 4);
+        c.col(1) += (2. / 3.) * velocity / std::pow(t, 5);
+        coefficients.swap(c);
+      }
+      position.emplace_back(t, coefficients);
+      Eigen::MatrixXd hold = Eigen::MatrixXd::Zero(3, 6);
+      hold.col(5) = end;
+      position.emplace_back(duration - t, hold);
+      if (interpolationSafe(t)) {
+        motion = t;
+        break;
+      }
+      position.clear();
+    }
+  }
+  if (motion == duration) {
+    position.emplace_back(duration, quintic(start, velocity, end, duration));
+  }
+  if (guardTrace_) {
+    RCLCPP_INFO(logger_,
+      "[TerminalCandidate] branch=%s H=%.9f motion=%.9f start=(%.9f,%.9f) velocity=(%.9f,%.9f) flat=%d",
+      motion < duration ? "stop_hold" : "original",
+      duration,
+      motion,
+      start.x(),
+      start.y(),
+      velocity.x(),
+      velocity.y(),
+      position[0].getDegree() == 7);
+  }
   // Final heading is a pose setpoint, not a tangent or a timed angular
   // feedforward. The controller bounds the terminal angular feedback.
   Eigen::MatrixXd yaw_coefficients = Eigen::MatrixXd::Zero(3, 6);
@@ -1401,7 +1878,8 @@ MincoPlanner::PlanOutcome MincoPlanner::planTerminalPose(
   return PlanOutcome::COMMITTED;
 }
 
-MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::PoseStamped & current_pose)
+MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(
+  const geometry_msgs::msg::PoseStamped & current_pose, const PlannerModeContext & context, bool braking)
 {
   const bool record_perf = planner_perf_monitor_.detailedCsvEnabled();
   const auto replan_start =
@@ -1420,6 +1898,8 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::Po
   }
   auto finish = [&](PlanOutcome outcome, const std::string & reason) {
     const bool success = outcome == PlanOutcome::COMMITTED || outcome == PlanOutcome::KEPT_PREVIOUS;
+    if (guardTrace_ && !success)
+      RCLCPP_INFO(logger_, "[GuardPlan] t=%.3f stage=local reason=%s", nowSeconds(), reason.c_str());
     if (perf) {
       perf->success = success;
       perf->failure_reason = success ? "NONE" : reason;
@@ -1461,8 +1941,8 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::Po
     goal_yaw = utils::quaternionToYaw(latest_global_path_.back().pose.orientation);
   }
 
-  const LocalPathSeed seed =
-    local_path_processor_->buildSeed(global_path_snapshot, current_pose, *mode_context_);
+  minco_optimizer_->setMap(context.dynamicQuery());
+  const LocalPathSeed seed = local_path_processor_->buildSeed(global_path_snapshot, current_pose, context);
   if (visualizer_) {
     if (!seed.dense_path.empty()) {
       visualizer_->updateLocalEndPoint(seed.dense_path.back(), seed.local_end_is_goal);
@@ -1493,18 +1973,14 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::Po
     }
   }
 
-  state =
-    determinePlanningState(current_pose.pose, sparse_path, last_traj_snapshot, has_last_traj_snapshot);
+  state = determinePlanningState(current_pose.pose, last_traj_snapshot, has_last_traj_snapshot && !braking);
   if (state == PlanningState::EMERGENCY_STOP) {
     return finish(PlanOutcome::INFEASIBLE, "RECOVERY_TRIGGERED");
   }
   if (state == PlanningState::HOT_START) {
     const double elapsed = nowSeconds() - last_traj_start_WT;
-    if (!isTrajSafe()) {
-      return finish(PlanOutcome::INFEASIBLE, "COLLISION");
-    }
     const double remaining = last_traj_snapshot.getTotalDuration() - elapsed;
-    if (elapsed < 0.0 || remaining <= 0.2) {
+    if (!isTrajSafe() || elapsed < 0.0 || remaining <= 0.005) {
       state = PlanningState::COLD_START;
     }
   }
@@ -1521,19 +1997,29 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::Po
     start_state.col(2) = last_traj_snapshot.getAcc(t_dur);
   } else {
     prepareColdStart(current_pose.pose, start_state, sparse_path);
+    if (braking) {
+      start_state(2, 1) = 0.;
+      if (start_state.col(1).head<2>().norm() <= .05) {
+        start_state.col(1).setZero();
+      }
+    }
     // Avoid reusing stale warm-start guesses.
     minco_optimizer_->setInitPsAndTs(vec_Vec3f{}, VecDf{});
   }
-  // P1b: If the robot is inside an obstacle (ESDF dist < 0), project the
-  // start position to the nearest free space along the ESDF gradient.
-  if (safety_checker_) {
-    constexpr double kMargin = 0.05;
-    Eigen::Vector3d start_pos = start_state.col(0);
-    if (safety_checker_->projectOutOfObstacle(start_pos, kMargin)) {
-      if (state == PlanningState::HOT_START) {
-        return finish(PlanOutcome::UNSAFE, "COLLISION");
-      }
-      start_state.col(0) = start_pos;
+  // Never relocate a measured start across an obstacle. The seed and this
+  // check both use the same frozen map and transform.
+  if (const auto query = context.dynamicQuery()) {
+    double distance, delta;
+    bool ok;
+    if (const auto velocity = std::dynamic_pointer_cast<const VelocityMapQuery>(query)) {
+      ok = velocity->queryPhysicalAndDelta(start_state.col(0), distance, delta);
+    } else {
+      const auto start = query->query(start_state.col(0));
+      ok = start.ok;
+      distance = start.distance;
+    }
+    if (!ok || !std::isfinite(distance) || distance < 0.) {
+      return finish(PlanOutcome::UNSAFE, "COLLISION");
     }
   }
 
@@ -1545,16 +2031,6 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::Po
   Eigen::Matrix3d end_state;
   end_state.setZero();
   end_state.col(0) = sparse_path.back();
-
-  // Remove near-start redundant points from sparse_path.
-  while (sparse_path.size() > 2) {
-    PlanningDeadline::check();
-    if ((sparse_path[1] - start_state.col(0)).norm() < 0.2) {
-      sparse_path.erase(sparse_path.begin() + 1);
-    } else {
-      break;
-    }
-  }
 
   Eigen::Vector3d tangent = sparse_path.back() - sparse_path[sparse_path.size() - 2U];
   tangent.z() = 0.0;
@@ -1620,9 +2096,59 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::Po
     perf->local_search_time_ms =
       std::chrono::duration<double, std::milli>(opt_start_steady - replan_start).count();
   }
-  auto opt_start_time = nowSeconds();
+  const double opt_start_time = nowSeconds();
+  DynamicRisk risk;
+  if (full_ && dynamic_guard_ && context.pinnedQuery()) {
+    const auto observation = dynamic_guard_->latestObservation();
+    const auto & guard_config = dynamic_guard_->config;
+    risk.toField = context.pinnedQuery()->toField;
+    risk.horizon = std::min(guard_config.horizon, 1.5);
+    risk.weight = 80.0 * minco_config.rho;
+    if (observation && observation->snapshot.valid && observation->snapshot.frame == context.rogFrame()) {
+      const auto & pos = current_pose.pose.position;
+      const Eigen::Vector2d ego_pos_field = (risk.toField * Eigen::Vector3d(pos.x, pos.y, pos.z)).head<2>();
+      const Eigen::Vector2d ego_vel_field = (risk.toField.linear() * getCurrentSpeed()).head<2>();
+      for (const auto & track : observation->snapshot.tracks) {
+        const double age = opt_start_time - track.hitStamp;
+        const double speed = track.velocity.norm();
+        if (!(speed > .15 && age >= 0. && age <= track.coastTime()) || !track.position.allFinite() ||
+            !track.velocity.allFinite() || !track.size.allFinite()) {
+          continue;
+        }
+        const Eigen::Vector2d velocity = track.velocity * std::min(1., 2.5 / speed);
+        const Eigen::Vector2d centre = track.position.head<2>() + age * velocity;
+        const double hard_radius = guard_config.radius + guard_config.targetRadiusFor(track.size);
+        const Eigen::Vector2d to_ego = ego_pos_field - centre;
+        const double dist = to_ego.norm();
+        const Eigen::Vector2d forward = velocity / velocity.norm();
+        const double head_on_proj = -ego_vel_field.dot(forward);
+        const bool head_on = track.confirmed && dist > 1e-3 && (to_ego / dist).dot(forward) > 0.50 &&
+                             head_on_proj > -0.05 && (speed + std::max(0.0, head_on_proj)) > 0.70;
+        if (head_on) {
+          risk.weight = 180.0 * minco_config.rho;
+        }
+        risk.targets.push_back({centre, velocity, hard_radius + (head_on ? .16 : .06)});
+      }
+    }
+  }
+  const DynamicRisk * risk_ptr = risk.targets.empty() ? nullptr : &risk;
   double final_cost =
-    minco_optimizer_->optimize(sparse_path, start_state, end_state, local_vmaxs, opt_traj);
+    minco_optimizer_->optimize(sparse_path, start_state, end_state, local_vmaxs, opt_traj, risk_ptr);
+  double retry_scale = 1.0;
+  bool validation_ok = std::isfinite(final_cost) &&
+                       validateTrajectory(opt_traj, end_state.col(0), &retry_scale);
+  if (!validation_ok && retry_scale > 1.0) {
+    vec_Vec3f retry_points;
+    for (int i = 1; i < opt_traj.getPieceNum(); ++i) {
+      retry_points.push_back(opt_traj.getJuncPos(i));
+    }
+    minco_optimizer_->setInitPsAndTs(retry_points, opt_traj.getDurations() * retry_scale);
+    RCLCPP_INFO(logger_, "[DynamicsRetry] stretching MINCO seed by %.3f", retry_scale);
+    final_cost = minco_optimizer_->optimize(
+      sparse_path, start_state, end_state, local_vmaxs, opt_traj, risk_ptr, true);
+    validation_ok = std::isfinite(final_cost) && validateTrajectory(opt_traj, end_state.col(0));
+    RCLCPP_INFO(logger_, "[DynamicsRetry] validated=%s", validation_ok ? "true" : "false");
+  }
   if (perf) {
     perf->optimizer_time_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opt_start_steady)
@@ -1665,7 +2191,6 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(const geometry_msgs::msg::Po
             << "cost: " << final_cost << RESET << std::endl;
 
   // 8.5 Quality gating (hard validation) before publishing.
-  const bool validation_ok = validateTrajectory(opt_traj, end_state.col(0));
   if (visualizer_) {
     visualizer_->updateCandidateTrajectory(
       opt_traj, opt_duration, validation_ok, validation_ok ? "NONE" : last_validation_failure_reason_);
@@ -1892,7 +2417,6 @@ std::vector<Eigen::Vector3d> MincoPlanner::extractLocalPath(const Eigen::Vector3
 
 MincoPlanner::PlanningState MincoPlanner::determinePlanningState(
   const geometry_msgs::msg::Pose & start_pose,
-  const std::vector<Eigen::Vector3d> & new_path,
   const traj_opt::Trajectory & previous,
   bool has_previous)
 {
@@ -1925,21 +2449,6 @@ MincoPlanner::PlanningState MincoPlanner::determinePlanningState(
     std::cout << YELLOW << "[MincoPlanner] Large velocity error (" << vel_error
               << "m/s). Restarting from measured state." << RESET << std::endl;
     return PlanningState::COLD_START;
-  }
-
-  if (new_path.size() >= 2) {
-    Eigen::Vector3d pred_vel = previous.getVel(t_dur);
-    if (pred_vel.norm() > 0.1) {
-      Eigen::Vector3d path_dir = (new_path[1] - new_path[0]).normalized();
-      Eigen::Vector3d vel_dir = pred_vel.normalized();
-      double dot = vel_dir.dot(path_dir);
-
-      if (dot < 0.5) {
-        std::cout << YELLOW << "[MincoPlanner] Hot Start Rejected: Direction mismatch (dot=" << dot
-                  << ", angle=" << std::acos(dot) * 180.0 / M_PI << " deg)" << RESET << std::endl;
-        return PlanningState::COLD_START;
-      }
-    }
   }
 
   return PlanningState::HOT_START;
@@ -2017,12 +2526,16 @@ bool MincoPlanner::optimizeYaw(const Eigen::Matrix3d & start_state,
 // 5) Helpers / callbacks / getters
 // -----------------------------------------------------------------------------
 
-bool MincoPlanner::validateTrajectory(
-  const traj_opt::Trajectory & traj, const Eigen::Vector3d & expected_end_pos)
+bool MincoPlanner::validateTrajectory(const traj_opt::Trajectory & traj,
+  const Eigen::Vector3d & expected_end_pos,
+  double * retry_scale)
 {
+  if (retry_scale) {
+    *retry_scale = 1.0;
+  }
   last_validation_failure_reason_ = "KINEMATIC_VIOLATION";
   constexpr double kDt = 0.05;
-  constexpr double kSevereScale = 1.5;
+  constexpr double kSevereScale = 1.45;
 
   const double dur = traj.getTotalDuration();
   if (!(std::isfinite(dur) && dur > 1e-6)) {
@@ -2043,8 +2556,10 @@ bool MincoPlanner::validateTrajectory(
   const double vmax_severe = kSevereScale * vmax;
   const double amax_severe = kSevereScale * amax;
 
-  // 1) Dynamic feasibility (severe violation gate).
-  for (double t = 0.0; t <= dur; t += kDt) {
+  // Measure the full candidate before sizing the single retry.
+  double peak_v = 0.0;
+  double peak_a = 0.0;
+  for (double t = 0.0;; t = std::min(t + kDt, dur)) {
     PlanningDeadline::check();
     const Eigen::Vector3d v = traj.getVel(t);
     const Eigen::Vector3d a = traj.getAcc(t);
@@ -2053,12 +2568,10 @@ bool MincoPlanner::validateTrajectory(
       last_validation_failure_reason_ = "KINEMATIC_VIOLATION";
       return false;
     }
-    if (v.norm() > vmax_severe || a.norm() > amax_severe) {
-      std::cout << YELLOW << "[MincoPlanner] validateTrajectory: severe dynamics violation."
-                << " |v|=" << v.norm() << " (limit=" << vmax_severe << ")" << ", |a|=" << a.norm()
-                << " (limit=" << amax_severe << ")" << RESET << std::endl;
-      last_validation_failure_reason_ = "KINEMATIC_VIOLATION";
-      return false;
+    peak_v = std::max(peak_v, v.norm());
+    peak_a = std::max(peak_a, a.norm());
+    if (t >= dur) {
+      break;
     }
   }
 
@@ -2086,12 +2599,28 @@ bool MincoPlanner::validateTrajectory(
     return false;
   }
 
+  if (peak_v > vmax_severe || peak_a > amax_severe) {
+    std::cout << YELLOW << "[MincoPlanner] validateTrajectory: severe dynamics violation."
+              << " |v|=" << peak_v << " (limit=" << vmax_severe << ")" << ", |a|=" << peak_a
+              << " (limit=" << amax_severe << ")" << RESET << std::endl;
+    if (retry_scale) {
+      *retry_scale = std::clamp(std::max(peak_v / vmax, std::sqrt(peak_a / amax)) * 1.10, 1.15, 2.5);
+    }
+    return false;
+  }
   return true;
 }
 
 bool MincoPlanner::checkCollision()
 {
+  return checkReference(nullptr);
+}
+
+bool MincoPlanner::checkReference(const char ** failure)
+{
   if (!safety_checker_) {
+    if (failure)
+      *failure = "checker_missing";
     return false;
   }
 
@@ -2107,14 +2636,24 @@ bool MincoPlanner::checkCollision()
 
   const double dur = traj_snapshot.getTotalDuration();
   if (!(std::isfinite(dur) && dur > 1e-6)) {
-    return true;
+    if (failure)
+      *failure = "invalid_duration";
+    return false;
   }
 
   const double elapsed = std::max(0.0, nowSeconds() - traj_snapshot.start_WT);
   if (elapsed >= dur) {
+    if (failure)
+      *failure = "traj_expired";
     return false;
   }
-  return safety_checker_->checkTrajectory(traj_snapshot, elapsed);
+  // Translation tracking selects the spatially nearest sample. Elapsed
+  // time alone cannot prove that an earlier interval is behind the robot.
+  if (failure)
+    *failure = "static_collision";
+  return safety_checker_->checkTrajectory(traj_snapshot) &&
+         (!guarding() ||
+           checkGuard(traj_snapshot, opt_trajectory_id_, traj_snapshot.start_WT, false, failure));
 }
 
 bool MincoPlanner::checkCollision(const traj_opt::Trajectory & traj)
@@ -2125,7 +2664,7 @@ bool MincoPlanner::checkCollision(const traj_opt::Trajectory & traj)
 
   const double dur = traj.getTotalDuration();
   if (!(std::isfinite(dur) && dur > 1e-6)) {
-    return true;
+    return false;
   }
 
   return safety_checker_->checkTrajectory(traj);
@@ -2134,25 +2673,39 @@ bool MincoPlanner::checkCollision(const traj_opt::Trajectory & traj)
 void MincoPlanner::safetyTimerCallback()
 {
   bool safe = false;
+  const char * reason = "safety_check";
   try {
     PlanningDeadline budget(safety_budget_sec_, [] {
       return false;
     });
-    safe = checkCollision();
+    safe = checkReference(guardTrace_ ? &reason : nullptr);
     PlanningDeadline::check();
   } catch (const PlanningInterrupted &) {
+    safe = false;
+    reason = "safety_timeout";
     RCLCPP_WARN(logger_, "Safety check budget exhausted; revoking reference");
   }
   if (!safe) {
     // Do not wait for the next optimization attempt to stop an unsafe reference.
-    invalidateTrajectory();
+    if (guarding())
+      beginBraking(reason);
+    else
+      invalidateTrajectory();
     return;
   }
   // A missing trajectory is not a new safety certificate.
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (has_last_traj_) {
+  traj_opt::Trajectory diagnostic;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!has_last_traj_)
+      return;
     is_traj_safe_.store(true);
+    if (!dynamic_guard_ || guarding())
+      return;
+    diagnostic = last_traj_;
   }
+  // Shadow work is deliberately outside both release and safety deadlines.
+  checkGuard(diagnostic, opt_trajectory_id_, diagnostic.start_WT, false);
 }
 
 void MincoPlanner::publishEmergencyStop(const geometry_msgs::msg::PoseStamped & current_pose)
@@ -2239,6 +2792,7 @@ void MincoPlanner::cancelGoal()
   std::lock_guard<std::mutex> lk(goal_mutex_);
   has_pending_goal_ = false;
   last_accepted_goal_.reset();
+  last_candidate_unsafe_.store(false);
   invalidateTrajectory();
   if (fsm_) {
     fsm_->cancelGoal();
@@ -2248,12 +2802,15 @@ void MincoPlanner::cancelGoal()
 void MincoPlanner::invalidateTrajectory(bool planning_failed)
 {
   std::lock_guard<std::recursive_mutex> control_lock(control_mutex_);
-  ++planning_version_;
+  invalidatePlanning();
+  if (guarding())
+    dynamic_guard_->gate->revoke();
   // The guide path is a computation cache; revocation must not wait for the
   // worker's path copy. A restart/new goal always requests a fresh global search.
   std::lock_guard<std::mutex> lk(mutex_);
   has_last_traj_ = false;
   has_last_yaw_traj_ = false;
+  last_terminal_stop_ = false;
   is_traj_safe_.store(false);
   ++opt_trajectory_id_;
 
@@ -2376,19 +2933,35 @@ double MincoPlanner::getEsdfDistance(const Eigen::Vector3d & pos) const
   return safety_checker_ ? safety_checker_->getDistance(pos) : 0.0;
 }
 
-void MincoPlanner::publishEscapeCommand(
+bool MincoPlanner::publishEscapeCommand(
   const geometry_msgs::msg::PoseStamped & current_pose, const Eigen::Vector2d & escape_vel)
 {
-  if (visualizer_) {
-    visualizer_->publishRecoveryDebug(current_pose, escape_vel, 0.5);
+  // Recovery refreshes this short constant-velocity command each tick.
+  // A direction computed earlier cannot authorize driving out of the map.
+  constexpr double duration = .5;
+  Eigen::MatrixXd coefficients = Eigen::MatrixXd::Zero(3, 6);
+  coefficients(0, 5) = current_pose.pose.position.x;
+  coefficients(1, 5) = current_pose.pose.position.y;
+  coefficients.col(4).head<2>() = escape_vel;
+  traj_opt::Trajectory escape;
+  escape.emplace_back(duration, coefficients);
+  if (!checkCollision(escape)) {
+    clearRecoveryDebugVisualization();
+    invalidateTrajectory();
+    return false;
   }
-
-  std_msgs::msg::Header header_msg;
-  header_msg.frame_id = output_frame_;
-  header_msg.stamp = node_.lock()->now();
-  const double current_yaw = getCurrentYawFromOdom();
-  utils::publishEscapeCommand(
-    current_pose, escape_vel, current_yaw, opt_path_pub_, opt_trajectory_id_, header_msg);
+  if (visualizer_) {
+    visualizer_->publishRecoveryDebug(current_pose, escape_vel, duration);
+  }
+  coefficients.setZero();
+  coefficients(0, 5) = getCurrentYawFromOdom();
+  traj_opt::Trajectory yaw;
+  yaw.emplace_back(duration, coefficients);
+  std_msgs::msg::Header header;
+  header.frame_id = output_frame_;
+  header.stamp = node_.lock()->now();
+  utils::publishOptimizedTrajectory(escape, yaw, opt_path_pub_, opt_trajectory_id_, header, 10, .05);
+  return true;
 }
 
 void MincoPlanner::clearRecoveryDebugVisualization()
@@ -2399,6 +2972,3 @@ void MincoPlanner::clearRecoveryDebugVisualization()
 }
 
 }  // namespace minco_planner
-
-#include "pluginlib/class_list_macros.hpp"
-PLUGINLIB_EXPORT_CLASS(minco_planner::MincoPlanner, nav2_core::GlobalPlanner)

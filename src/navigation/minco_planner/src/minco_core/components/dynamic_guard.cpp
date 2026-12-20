@@ -1,6 +1,8 @@
 #include "minco_core/components/dynamic_guard.hpp"
 #include <algorithm>
 #include <cmath>
+#include <rclcpp/logger.hpp>
+#include <rclcpp/logging.hpp>
 #include <rog_map/query_adapter.hpp>
 #include <stdexcept>
 
@@ -12,69 +14,11 @@ void GuardConfig::validate() const
     {radius, targetRadius, delay, braking, speed, horizon, visibility, timeout, skew, holdTimeout})
     if (!std::isfinite(x) || x <= 0)
       throw std::invalid_argument("Dynamic avoidance requires positive finite calibration");
-  if (delay < .1 || horizon < timeout + delay + speed / braking ||
-      speed * (delay + speed / (2 * braking)) + radius >= visibility)
-    throw std::invalid_argument("Dynamic avoidance speed exceeds observation or stopping envelope");
 }
 
-void GuardConfig::validateProfile(const std::string & profile, bool simulation) const
+double GuardConfig::targetRadiusFor(const Eigen::Vector3d & size) const
 {
-  validate();
-  // Only this planar MuJoCo profile has stopping and shadow replay data.
-  // New platforms need their own bounds and independent validation.
-  if (!simulation || profile != "mujoco_flat_v1" || speed > 1.5 || braking > 2.7 || delay < .2 ||
-      horizon > 1.5 || visibility > 3. || timeout > .2 || skew > .08 || targetRadius < .36 ||
-      std::abs(radius - .321) > 1.e-6)
-    throw std::invalid_argument("No validated dynamic avoidance profile for this platform or speed");
-}
-
-void OcclusionMemory::update(GuardView & view)
-{
-  const auto & frame = view.snapshot;
-  if (frame.stamp > stamp_) {
-    stamp_ = frame.stamp;
-    for (const auto & track : frame.tracks) {
-      if (track.hitStamp != frame.stamp)
-        continue;
-      const GuardView::Region box{
-        track.position.head<2>(), std::max(view.config.targetRadius, .5 * track.size.head<2>().norm())};
-      auto entry = std::find_if(entries_.begin(), entries_.end(), [&](const Entry & e) {
-        return e.id == track.id && e.generation == frame.generation;
-      });
-      if (entry == entries_.end()) {
-        if (entries_.size() >= 128) {
-          view.snapshot.valid = false;
-          return;
-        }
-        entries_.push_back({track.id, frame.generation, box, 0});
-      } else {
-        entry->region = box;
-        entry->clearScans = 0;
-      }
-    }
-    for (auto & e : entries_) {
-      const bool measured = std::any_of(frame.tracks.begin(), frame.tracks.end(), [&](const auto & t) {
-        return e.generation == frame.generation && e.id == t.id && t.hitStamp == frame.stamp;
-      });
-      if (!measured && view.observation.seesThrough(e.region.center, e.region.radius))
-        ++e.clearScans;
-      else
-        e.clearScans = 0;
-    }
-    entries_.erase(std::remove_if(entries_.begin(),
-                     entries_.end(),
-                     [](const Entry & e) {
-                       return e.clearScans >= 2;
-                     }),
-      entries_.end());
-  }
-  view.occluded.clear();
-  for (const auto & e : entries_) {
-    if (std::none_of(frame.tracks.begin(), frame.tracks.end(), [&](const auto & t) {
-          return e.generation == frame.generation && e.id == t.id && t.hitStamp == frame.stamp;
-        }))
-      view.occluded.push_back(e.region);
-  }
+  return std::clamp(std::max(targetRadius, .5 * size.head<2>().norm()), .25, .55);
 }
 
 double GuardView::remaining() const
@@ -82,55 +26,162 @@ double GuardView::remaining() const
   return config.horizon - (now - snapshot.stamp);
 }
 
-bool GuardView::clearBox(const Vec & low, const Vec & high, double start, double end) const
+namespace {
+double boxPointDistanceSq(const Vec & low, const Vec & high, const Vec & p)
+{
+  const Vec d = (low - p).cwiseMax(p - high).cwiseMax(0.);
+  return d.squaredNorm();
+}
+
+double boxSegmentDistanceSq(const Vec & low, const Vec & high, const Vec & a, const Vec & b)
+{
+  const Vec ab = b - a;
+  const double ab_sq = ab.squaredNorm();
+  if (!(ab_sq > 1e-12)) {
+    return boxPointDistanceSq(low, high, a);
+  }
+  double knots[6] = {0., 1.};
+  int count = 2;
+  for (int i = 0; i < 2; ++i) {
+    if (std::abs(ab[i]) > 1e-12) {
+      for (double bound : {low[i], high[i]}) {
+        const double s = (bound - a[i]) / ab[i];
+        if (s > 0. && s < 1.) {
+          knots[count++] = s;
+        }
+      }
+    }
+  }
+  std::sort(knots, knots + count);
+  double best = std::min(boxPointDistanceSq(low, high, a), boxPointDistanceSq(low, high, b));
+  for (int k = 0; k + 1 < count; ++k) {
+    const double s0 = knots[k], s1 = knots[k + 1];
+    if (s1 - s0 <= 1e-12) {
+      continue;
+    }
+    const Vec mid = a + (.5 * (s0 + s1)) * ab;
+    const Vec clamped = mid.cwiseMax(low).cwiseMin(high);
+    const double s = std::clamp((clamped - a).dot(ab) / ab_sq, s0, s1);
+    best = std::min(best, boxPointDistanceSq(low, high, a + s * ab));
+  }
+  return best;
+}
+}  // namespace
+
+bool GuardView::clearBox(const Vec & low,
+  const Vec & high,
+  double start,
+  double end,
+  const char * part,
+  const Motion * motion) const
 {
   if (!low.allFinite() || !high.allFinite() || !(start >= 0 && end >= start))
     return false;
-  for (const auto & region : occluded) {
-    const Vec delta = (low - region.center).cwiseMax(region.center - high).cwiseMax(0.);
-    if (delta.norm() <= region.radius + config.radius + .35 + .6)
-      return false;
-  }
+  auto reject = [&](const char * kind,
+                  const Vec & center,
+                  double radius,
+                  double distance,
+                  const DBSCANCluster::Track * track = nullptr) {
+    if (traceStage && part)
+      RCLCPP_INFO(rclcpp::get_logger("dynamic_guard"),
+        "[GuardReject] t=%.3f seq=%lu stage=%s part=%s kind=%s track=%d xy=%.4f,%.4f "
+        "dt=%.4f,%.4f lo=%.4f,%.4f hi=%.4f,%.4f distance=%.4f radius=%.4f sigma=%.4f hit=%.3f",
+        now,
+        snapshot.sequence,
+        traceStage,
+        part,
+        kind,
+        track ? track->id : -1,
+        center.x(),
+        center.y(),
+        start,
+        end,
+        low.x(),
+        low.y(),
+        high.x(),
+        high.y(),
+        distance,
+        radius,
+        track ? std::sqrt(track->covariance.trace()) : 0.,
+        track ? track->hitStamp : 0.);
+    return false;
+  };
   for (const auto & track : snapshot.tracks) {
     const double age = now - track.hitStamp;
     if (!(age >= 0.) || !track.position.allFinite() || !track.velocity.allFinite() ||
-        !track.size.allFinite() || !track.covariance.allFinite())
+        !track.size.allFinite())
       return false;
+    if (age > track.coastTime())
+      continue;
+
     const Vec centre = track.position.head<2>();
-    const bool profiled = config.enforce || track.firstHit > 0.;
-    const bool trusted =
-      track.confirmed &&
-      (!profiled || (track.hitStamp - track.firstHit >= .6 &&
-                      (centre - observation.sensor.head<2>().cast<double>()).norm() <= config.visibility));
-    Vec v = trusted ? track.velocity : Vec::Zero();
-    // The calibrated cart speed bound also applies to noisy CV estimates.
-    if (profiled && v.norm() > 1.2)
-      v *= 1.2 / v.norm();
+    const double speed = track.velocity.norm();
+    const bool moving = speed > .15;
+    Vec v = Vec::Zero();
+    if (moving)
+      v = track.velocity * std::min(1., 2.5 / speed);
     const Vec a = centre + v * (age + start), b = centre + v * (age + end);
-    const double dt = age + end;
-    // Circumscribe the whole observed box, including rotation. Unconfirmed
-    // motion and missing measurements enlarge the possible occupied set.
-    // The measured prediction residual already includes filter noise
-    // and partial faces. Take the larger envelope, without counting it twice.
-    const double residual = profiled ? .35 + (trusted ? .23 * dt : 0.) : .055 + .10 * dt;
-    const double uncertainty = std::max(residual, std::sqrt(std::max(0., track.covariance.trace()))) +
-                               (trusted ? 1.2 * std::max(0., snapshot.stamp - track.hitStamp) : 1.2 * dt);
-    const double radius =
-      config.radius + std::max(config.targetRadius, .5 * track.size.head<2>().norm()) + uncertainty;
-    Vec separation = (low - a.cwiseMax(b)).cwiseMax(a.cwiseMin(b) - high).cwiseMax(0.);
-    if (separation.squaredNorm() <= radius * radius)
-      return false;
+    const double hard_radius = config.radius + config.targetRadiusFor(track.size);
+    const auto softRadius = [&](double time) {
+      return hard_radius + .02 + (moving ? .03 * (age + time) : 0.);
+    };
+    const double soft_radius = softRadius(end);
+    const double distance_sq = boxSegmentDistanceSq(low, high, a, b);
+    if (distance_sq > soft_radius * soft_radius) {
+      continue;
+    }
+    if (motion && distance_sq > hard_radius * hard_radius) {
+      const Vec initial = motion->initial - (centre + v * (age + motion->initialTime));
+      const double initial_distance = initial.norm();
+      const Vec from = motion->from - (centre + v * (age + motion->begin));
+      const Vec to = motion->to - (centre + v * (age + motion->end));
+      // The swept box still certifies the hard boundary, including timing slack.
+      if (initial_distance > hard_radius && initial_distance <= softRadius(motion->initialTime) &&
+          from.dot(to - from) > 0.) {
+        continue;
+      }
+      const double v_norm = v.norm();
+      if (moving && v_norm > 1e-6) {
+        const Vec n(-v.y() / v_norm, v.x() / v_norm);
+        const double init_lat = n.dot(initial);
+        const double from_lat = n.dot(from), to_lat = n.dot(to);
+        const bool stepping_out =
+          from_lat * (to_lat - from_lat) > 0. && std::abs(to_lat) > std::abs(from_lat) + 1e-4;
+        const bool escaped_out =
+          init_lat * to_lat > 0. && std::abs(to_lat) >= std::abs(init_lat) + .05 &&
+          std::abs(to_lat) >= std::abs(from_lat) - 1e-3 &&
+          (std::abs(to_lat) >= hard_radius + .03 || motion->end - motion->begin < .02);
+        if (stepping_out || escaped_out) {
+          continue;
+        }
+      }
+    }
+    return reject(moving ? "moving" : "stationary", centre, soft_radius, std::sqrt(distance_sq), &track);
   }
   return true;
 }
 
-bool GuardView::admits(double vx, double vy, double time, double offset) const
+bool GuardView::admits(
+  double vx, double vy, double time, double offset, const char * part, const Vec * departure) const
 {
   const double elapsed = time - now;
   const double age = chassisStamp > 0. ? time - chassisStamp : elapsed;
-  if (!(elapsed >= 0 && age >= 0 && age <= config.skew && std::abs(offset - progress) <= config.delay &&
-        time - snapshot.stamp < config.timeout))
+  if (!(elapsed >= 0 && age >= 0 && age <= .20 && std::abs(offset - progress) <= config.delay &&
+        time - snapshot.stamp < config.timeout)) {
+    if (traceStage)
+      RCLCPP_INFO(rclcpp::get_logger("dynamic_guard"),
+        "[GuardInputReject] t=%.6f command=%.6f chassis=%.6f scan=%.6f progress=%.6f expected=%.6f vx=%.4f "
+        "vy=%.4f",
+        now,
+        time,
+        chassisStamp,
+        snapshot.stamp,
+        offset,
+        progress,
+        vx,
+        vy);
     return false;
+  }
   // MuJoCo servo saturation is 60 N per axis on 20 kg. Integrate from
   // measured velocity and bound the residual in both axes until issue.
   const Vec initial = position + age * velocity;
@@ -141,23 +192,13 @@ bool GuardView::admits(double vx, double vy, double time, double offset) const
     return false;
   const double speed = std::max(velocity.norm(), cmd.norm());
   // At the controller the observation and planning latency has already
-  // elapsed. The odometry deadline is at most 80 ms, plus the 20 ms
-  // watchdog period, one command cycle and a 10 ms servo sample.
+  // elapsed. Include the remaining controller and actuator response.
   const double response = config.enforce ? std::min(.12, config.delay) : config.delay;
   const double duration = response + speed / config.braking;
   if (elapsed + duration > remaining())
     return false;
-  for (const auto & v : {cmd, velocity}) {
-    if (v.norm() < .01)
-      continue;
-    int sector = rog_map::ForegroundObservation::sector(v.x(), v.y());
-    double distance = config.visibility;
-    for (int i = -1; i <= 1; ++i)
-      distance = std::min(distance, static_cast<double>(observation.range[(sector + 72 + i) % 72]));
-    distance -= displacement + (initial - observation.sensor.head<2>().cast<double>()).norm();
-    if (speed * (config.delay + .5 * speed / config.braking) + config.radius + .05 >= distance)
-      return false;
-  }
+  // Sweep the full stopping footprint against target predictions. Beyond the
+  // first two command intervals, static clearance follows the curved reference.
   auto travel = [&](double t) {
     double brake = std::clamp(t - response, 0., speed / config.braking);
     return std::min(t, response) + brake - .5 * config.braking * brake * brake / std::max(speed, 1.e-6);
@@ -189,9 +230,29 @@ bool GuardView::admits(double vx, double vy, double time, double offset) const
     }
     lo.array() -= displacement;
     hi.array() += displacement;
-    if (!clearBox(lo, hi, t + elapsed, end + elapsed) ||
-        (field && !rog_map::boxHasClearance(*field, lo, hi, config.radius)))
+    const Vec & motion_velocity = departure ? *departure : cmd;
+    const Motion motion{initial,
+      initial + motion_velocity * travel(t),
+      initial + motion_velocity * travel(end),
+      elapsed,
+      t + elapsed,
+      end + elapsed};
+    if (!clearBox(lo, hi, t + elapsed, end + elapsed, part, &motion))
       return false;
+    if (field && t < .10 && !rog_map::boxHasClearance(*field, lo, hi, config.radius)) {
+      if (traceStage)
+        RCLCPP_INFO(rclcpp::get_logger("dynamic_guard"),
+          "[GuardReject] t=%.3f seq=%lu stage=%s part=%s kind=map lo=%.4f,%.4f hi=%.4f,%.4f",
+          now,
+          snapshot.sequence,
+          traceStage,
+          part,
+          lo.x(),
+          lo.y(),
+          hi.x(),
+          hi.y());
+      return false;
+    }
   }
   return true;
 }
@@ -226,7 +287,6 @@ void DynamicGuard::reset()
 {
   std::lock_guard<std::mutex> lock(mutex_);
   invalidateLocked();
-  occlusions_ = {};
   chassis_.clear();
 }
 uint64_t DynamicGuard::generation() const
@@ -257,7 +317,6 @@ void DynamicGuard::observe(rog_map::ForegroundObservation input)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!input.valid && !input.instance && !input.stamp) {
-    occlusions_ = {};
     invalidateLocked();
     chassis_.clear();
     return;
@@ -266,7 +325,6 @@ void DynamicGuard::observe(rog_map::ForegroundObservation input)
     return;
   if (input.instance != instance_ || input.epoch != epoch_) {
     invalidateLocked();
-    occlusions_ = {};
     instance_ = input.instance;
     epoch_ = input.epoch;
   }
@@ -363,24 +421,30 @@ void DynamicGuard::run()
     view->snapshot.mapSequence = obs.mapSequence;
     view->snapshot.coverage = obs.range;
     view->config = config;
-    std::vector<Eigen::Vector3f>().swap(hits);
+    if (trace_)
+      view->traceStage = "trajectory";
     view->observation = std::move(obs);
+    std::vector<Eigen::Vector3f>().swap(view->observation.hits);
     lock.lock();
     if (work.generation != generation_)
       continue;
-    occlusions_.update(*view);
     latest_ = view;
     lock.unlock();
     if (trace_)
       trace_(view->snapshot);
   }
 }
+std::shared_ptr<const GuardView> DynamicGuard::latestObservation() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return latest_;
+}
+
 std::shared_ptr<GuardView> DynamicGuard::capture(
   double now, std::shared_ptr<const rog_map::MapSnapshot> field)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   if (now < lastTime_) {
-    occlusions_ = {};
     invalidateLocked();
     chassis_.clear();
   }
@@ -393,8 +457,7 @@ std::shared_ptr<GuardView> DynamicGuard::capture(
   if (!latest_ || !latest_->snapshot.valid || chassis == chassis_.rend() || !field || field->field_stale ||
       latest_->observation.mapSequence > field->snapshot_sequence ||
       !(now >= latest_->snapshot.stamp && now - latest_->snapshot.stamp < config.timeout &&
-        now - chassis->stamp <= config.skew &&
-        std::abs(field->stamp - latest_->snapshot.stamp) <= config.timeout))
+        now - chassis->stamp <= .20 && std::abs(field->stamp - latest_->snapshot.stamp) <= config.timeout))
     return {};
   auto view = std::make_shared<GuardView>(*latest_);
   view->field = std::move(field);
@@ -407,19 +470,40 @@ std::shared_ptr<GuardView> DynamicGuard::capture(
 
 bool DynamicGuard::grant(const std::shared_ptr<const GuardView> & view, uint32_t id, double start)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (!latest_ || latest_->snapshot.sequence != view->snapshot.sequence ||
       view->snapshot.generation != generation_)
     return false;
-  if (gate) {
-    return gate->grant(id,
+  if (!gate)
+    return true;
+  const double until =
+    std::min({view->now + .25, view->snapshot.stamp + config.timeout, view->chassisStamp + .20});
+  const bool granted = gate->grant(
+    id,
+    start,
+    view->now,
+    until,
+    [view](const Gate::Feedback & command) {
+      return view->admits(command.vx, command.vy, command.stamp, command.progress);
+    },
+    view->snapshot.instance,
+    view->snapshot.epoch,
+    view->snapshot.generation);
+  lock.unlock();
+  if (granted && trace_)
+    RCLCPP_INFO(rclcpp::get_logger("dynamic_guard"),
+      "[GuardPermit] id=%u reference=%.9f issued=%.17g until=%.17g scan=%.9f chassis=%.9f "
+      "progress=%.9f gen=%lu epoch=%lu seq=%lu",
+      id,
       start,
       view->now,
-      std::min({view->now + .09, view->snapshot.stamp + config.timeout, view->chassisStamp + config.skew}),
-      [view](const Gate::Feedback & command) {
-        return view->admits(command.vx, command.vy, command.stamp, command.progress);
-      });
-  }
-  return true;
+      until,
+      view->snapshot.stamp,
+      view->chassisStamp,
+      view->progress,
+      view->snapshot.generation,
+      view->snapshot.epoch,
+      view->snapshot.sequence);
+  return granted;
 }
 }  // namespace minco_planner

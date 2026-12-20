@@ -1,6 +1,5 @@
 #include "minco_controller/minco_mpc_controller.hpp"
 
-#include "nav2_core/controller_exceptions.hpp"
 #include <functional>
 #include <gtest/gtest.h>
 #include <rcl/time.h>
@@ -41,6 +40,31 @@ public:
       reference->cmds[i].trajectory_id = 1;
     }
     p.onOptPath(reference);
+  }
+  static void enableGuard(MincoMpcController & p)
+  {
+    p.guard_ = std::make_shared<ros_interfaces::DynamicExecution>();
+  }
+  static bool grant(MincoMpcController & p)
+  {
+    const double now = p.node_.lock()->now().seconds();
+    return p.guard_->grant(1, now, now, now + 0.1, [](const auto &) {
+      return true;
+    });
+  }
+  static void pushOdom(MincoMpcController & p,
+    int64_t ns,
+    std::string frame = "map",
+    std::string child = "base",
+    double x = 0.)
+  {
+    auto msg = std::make_shared<nav_msgs::msg::Odometry>();
+    msg->header.stamp = rclcpp::Time(ns, RCL_ROS_TIME);
+    msg->header.frame_id = frame;
+    msg->child_frame_id = child;
+    msg->pose.pose.orientation.w = 1.;
+    msg->pose.pose.position.x = x;
+    p.onOdom(msg);
   }
   static void receiveStationaryRotation(MincoMpcController & p)
   {
@@ -172,6 +196,14 @@ public:
     std::vector<ReferencePoint> ref;
     return p.buildReferenceFromOptPath({}, ref);
   }
+  static double referenceProgress(MincoMpcController & p, double x)
+  {
+    State current;
+    current.x = x;
+    std::vector<ReferencePoint> reference;
+    EXPECT_TRUE(p.buildReferenceFromOptPath(current, reference));
+    return p.tracked_ref_idx_ / p.mpc_config_.planner_freq;
+  }
   static void restart(MincoMpcController & p)
   {
     p.reset();
@@ -183,15 +215,10 @@ public:
 };
 
 namespace {
-class CallbackGoalChecker : public nav2_core::GoalChecker
+class CallbackGoalChecker : public GoalChecker
 {
 public:
   explicit CallbackGoalChecker(std::function<void()> callback) : callback_(std::move(callback)) {}
-  void initialize(const rclcpp_lifecycle::LifecycleNode::WeakPtr &,
-    const std::string &,
-    const std::shared_ptr<nav2_costmap_2d::Costmap2DROS>) override
-  {
-  }
   void reset() override {}
   bool isGoalReached(const geometry_msgs::msg::Pose &,
     const geometry_msgs::msg::Pose &,
@@ -200,7 +227,6 @@ public:
     callback_();
     return false;
   }
-  bool getTolerances(geometry_msgs::msg::Pose &, geometry_msgs::msg::Twist &) override { return false; }
 
 private:
   std::function<void()> callback_;
@@ -218,7 +244,7 @@ protected:
     MincoMpcControllerTestPeer::receive(controller);
     pose.pose.orientation.w = 1.0;
   }
-  void expectStopped(nav2_core::GoalChecker * checker = nullptr)
+  void expectStopped(GoalChecker * checker = nullptr)
   {
     const auto cmd = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, checker);
     EXPECT_DOUBLE_EQ(cmd.twist.linear.x, 0.0);
@@ -284,6 +310,138 @@ TEST_F(ControllerFreshnessTest, CancelAndRestartClearsQpHistory)
   const auto restarted = controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr);
   EXPECT_NEAR(MincoMpcControllerTestPeer::qpControl(controller).x(), 0.1, 1e-6);
   EXPECT_DOUBLE_EQ(restarted.twist.linear.x, 0.0);
+}
+
+class GuardOdomTest : public ControllerFreshnessTest
+{
+protected:
+  using Peer = MincoMpcControllerTestPeer;
+  static constexpr int64_t now = 251000000000LL;
+  static constexpr int64_t tick = 10000000;
+  nav_msgs::msg::Odometry selected;
+  void setTime(int64_t ns)
+  {
+    ASSERT_EQ(rcl_set_ros_time_override(node->get_clock()->get_clock_handle(), ns), RCL_RET_OK);
+  }
+  void start(bool guarded = true)
+  {
+    node->set_parameter(rclcpp::Parameter("use_sim_time", true));
+    ASSERT_EQ(rcl_enable_ros_time_override(node->get_clock()->get_clock_handle()), RCL_RET_OK);
+    setTime(now);
+    if (guarded)
+      Peer::enableGuard(controller);
+    Peer::restart(controller);
+    Peer::pushOdom(controller, now);
+  }
+};
+
+TEST_F(GuardOdomTest, UsesExactPreviousThenLatestAfterClockCatchesUp)
+{
+  start();
+  Peer::pushOdom(controller, now + tick, "map", "base", 2.);
+  EXPECT_TRUE(controller.getLatestOdom(selected));
+  EXPECT_EQ(rclcpp::Time(selected.header.stamp).nanoseconds(), now);
+  EXPECT_DOUBLE_EQ(selected.pose.pose.position.x, 0.);
+  EXPECT_TRUE(Peer::hasReference(controller));
+  ASSERT_TRUE(Peer::grant(controller));
+  EXPECT_GT(
+    controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr).twist.linear.x, 0.);
+  setTime(now + tick);
+  ASSERT_TRUE(controller.getLatestOdom(selected));
+  EXPECT_DOUBLE_EQ(selected.pose.pose.position.x, 2.);
+}
+
+TEST_F(GuardOdomTest, RequiresExactMatchAndBoundedLead)
+{
+  start();
+  Peer::pushOdom(controller, now + tick + 1);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+  EXPECT_FALSE(Peer::hasReference(controller));
+  setTime(now + 1);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+  setTime(now + tick + 1);
+  Peer::pushOdom(controller, now + tick + 2);
+  EXPECT_TRUE(controller.getLatestOdom(selected));
+  EXPECT_EQ(rclcpp::Time(selected.header.stamp).nanoseconds(), now + tick + 1);
+}
+
+TEST_F(GuardOdomTest, RejectsExpiredInputs)
+{
+  start();
+  Peer::pushOdom(controller, now + tick);
+  Peer::expireReferenceStamp(controller);
+  EXPECT_FALSE(Peer::hasReference(controller));
+  setTime(now + 1000000000);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+}
+
+TEST_F(GuardOdomTest, DropsHistoryAcrossReset)
+{
+  start();
+  controller.reset();
+  nav_msgs::msg::Path path;
+  path.poses.resize(1);
+  controller.setPlan(path);
+  Peer::pushOdom(controller, now + tick);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+}
+
+TEST_F(GuardOdomTest, DropsHistoryAcrossClockRewind)
+{
+  start();
+  Peer::pushOdom(controller, now + tick);
+  setTime(now + tick);
+  setTime(now);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+  EXPECT_FALSE(Peer::hasReference(controller));
+}
+
+TEST_F(GuardOdomTest, RejectsChangedFramesAndInvalidSamples)
+{
+  start();
+  Peer::pushOdom(controller, now + tick, "odom");
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+  setTime(now + tick);
+  Peer::pushOdom(controller, now + 2 * tick, "odom", "other");
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+  setTime(now + 2 * tick);
+  Peer::pushOdom(controller, now + 3 * tick, "odom", "other", NAN);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+}
+
+TEST_F(GuardOdomTest, OutOfOrderArrivalCannotBecomeFallback)
+{
+  start();
+  Peer::pushOdom(controller, now + tick);
+  Peer::pushOdom(controller, now);
+  EXPECT_TRUE(controller.getLatestOdom(selected));
+  Peer::pushOdom(controller, now + tick);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+}
+
+TEST_F(GuardOdomTest, DiscardsFallbackIfFrameChangesDuringSolve)
+{
+  start();
+  Peer::pushOdom(controller, now + tick);
+  ASSERT_TRUE(Peer::grant(controller));
+  bool changed = false;
+  CallbackGoalChecker checker([&] {
+    setTime(now + tick);
+    Peer::pushOdom(controller, now + tick, "map", "other");
+    changed = true;
+  });
+  expectStopped(&checker);
+  EXPECT_TRUE(changed);
+  EXPECT_TRUE(Peer::hasReference(controller));
+}
+
+TEST_F(GuardOdomTest, WithoutGuardKeepsLatestAndRejectsFutureForControl)
+{
+  start(false);
+  Peer::pushOdom(controller, now + tick);
+  ASSERT_TRUE(controller.getLatestOdom(selected));
+  EXPECT_EQ(rclcpp::Time(selected.header.stamp).nanoseconds(), now + tick);
+  EXPECT_FALSE(Peer::hasReference(controller));
 }
 
 TEST_F(ControllerFreshnessTest, PausedSimulationDoesNotExpireInputsByWallReceiptAge)
@@ -472,7 +630,7 @@ TEST_F(ControllerFreshnessTest, PlanningFailureStopsAndFailsFollowPath)
   MincoMpcControllerTestPeer::failPlanning(controller);
   EXPECT_FALSE(MincoMpcControllerTestPeer::hasReference(controller));
   EXPECT_THROW(controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr),
-    nav2_core::NoValidControl);
+    NoValidControl);
 }
 
 TEST_F(ControllerFreshnessTest, SpeedLimitChangeDuringComputationDiscardsCommand)
@@ -525,5 +683,18 @@ TEST_F(ControllerFreshnessTest, RestartDuringComputationDiscardsPreviousCommand)
   EXPECT_GT(
     controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, nullptr).twist.linear.x, 0.0);
 }
+
+TEST_F(ControllerFreshnessTest, GuardedShoulderProgressDoesNotJumpOrReverse)
+{
+  using Peer = MincoMpcControllerTestPeer;
+  Peer::enableGuard(controller);
+  const double initial = Peer::referenceProgress(controller, 0.);
+  EXPECT_LE(initial, .1);
+  const double ahead = Peer::referenceProgress(controller, .8);
+  EXPECT_GT(ahead, 0.);
+  EXPECT_LE(ahead - initial, .05 + 1.e-12);
+  EXPECT_DOUBLE_EQ(Peer::referenceProgress(controller, 0.), ahead);
+}
+
 }  // namespace
 }  // namespace minco_controller

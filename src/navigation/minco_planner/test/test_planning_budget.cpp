@@ -1,7 +1,12 @@
+#include "minco_core/components/dynamic_guard.hpp"
+#include "minco_core/components/velocity_field.hpp"
 #include "minco_core/minco_planner.hpp"
 #include "minco_core/planning_deadline.hpp"
+#include "rog_map/query_adapter.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <gtest/gtest.h>
@@ -9,6 +14,7 @@
 #include <limits>
 #include <numeric>
 #include <rcl/time.h>
+#include <rcutils/logging.h>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -22,7 +28,7 @@ class MincoPlannerTestPeer
 {
 public:
   static void initialize(
-    MincoPlanner & p, const nav2_util::LifecycleNode::SharedPtr & node, bool start_worker = true)
+    MincoPlanner & p, const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, bool start_worker = true)
   {
     p.node_ = node;
     p.output_frame_ = p.planning_frame_ = "map";
@@ -30,9 +36,26 @@ public:
     auto publisher = node->create_publisher<ros_interfaces::msg::MpcPositionCommand>("test_reference", 1);
     publisher->on_activate();
     p.opt_path_pub_ = publisher;
+    // Simulated candidate commits also require a valid, current map.
+    installSafety(p, std::make_shared<StaticPriorCostmap>(40, 40, 1., -5., -5.));
     if (start_worker) {
       p.startPlanningWorker();
     }
+  }
+
+  static bool updateDuringComputation(MincoPlanner & p, bool tune)
+  {
+    p.name_ = "planner";
+    std::lock_guard<std::mutex> lock(p.computation_mutex_);
+    return std::async(std::launch::async, [&] {
+      std::vector<rclcpp::Parameter> update = {rclcpp::Parameter("prior_map.yaml_filename", "new.yaml"),
+        rclcpp::Parameter("planner.rog_map.projection.prior_map.yaml_path", "new.yaml"),
+        rclcpp::Parameter("planner.rog_map.projection.prior_map.pgm_path", "")};
+      if (tune) {
+        update.emplace_back("planner.minco_optimizer.max_velocity", 1.5);
+      }
+      return p.onSetParameters(update).successful;
+    }).get();
   }
 
   static void readyCandidate(MincoPlanner & p,
@@ -59,6 +82,7 @@ public:
     p.computing_version_ = p.planning_version_.load();
     p.computed_at_ = std::chrono::steady_clock::now() - (old ? 200ms : 0ms);
     p.planning_result_ = MincoPlanner::PlanOutcome::COMMITTED;
+    p.planning_result_ready_.store(true);
   }
 
   // Simulates the worker finishing the pending request without a candidate.
@@ -71,9 +95,10 @@ public:
     p.computing_global_search_ = global_search;
     p.computed_at_ = std::chrono::steady_clock::now();
     p.planning_result_ = outcome;
+    p.planning_result_ready_.store(p.planning_result_.has_value());
   }
 
-  static void generateTrajectory(MincoPlanner & p)
+  static void generateTrajectory(MincoPlanner & p, double goalX = 10.)
   {
     p.latest_odom_.header.frame_id = "map";
     p.latest_odom_.pose.pose.position.x = 1.0;
@@ -85,7 +110,7 @@ public:
     p.fsm_ = std::make_unique<MincoFsm>(p.planner_handle_, p.recovery_server_);
     geometry_msgs::msg::PoseStamped goal;
     goal.header.frame_id = "map";
-    goal.pose.position.x = 10.0;
+    goal.pose.position.x = goalX;
     goal.pose.orientation.w = 1.0;
     ASSERT_EQ(p.createPlan(goal, goal, {}).poses.size(), 2U);
     p.fsm_->callMainFsmOnce();
@@ -133,7 +158,7 @@ public:
   static void setRobotX(MincoPlanner & p, double x) { p.latest_odom_.pose.pose.position.x = x; }
   static bool usesColdStart(MincoPlanner & p)
   {
-    return p.determinePlanningState(p.latest_odom_.pose.pose, {}, p.last_traj_, true) ==
+    return p.determinePlanningState(p.latest_odom_.pose.pose, p.last_traj_, true) ==
            MincoPlanner::PlanningState::COLD_START;
   }
   static void markUnsafe(MincoPlanner & p) { p.is_traj_safe_.store(false); }
@@ -142,10 +167,11 @@ public:
 
   static bool hasTrajectory(const MincoPlanner & p) { return p.has_last_traj_; }
   static void enable(MincoPlanner & p) { p.execution_enabled_ = true; }
-  static void startCallbacks(MincoPlanner & p, const nav2_util::LifecycleNode::SharedPtr & node)
+  static void startCallbacks(MincoPlanner & p, const rclcpp_lifecycle::LifecycleNode::SharedPtr & node)
   {
     p.configureControlCallbacks(node);
     p.fsm_timer_->reset();
+    p.result_poll_timer_->reset();
     p.safety_timer_->reset();
   }
   static bool stopped(MincoPlanner & p)
@@ -230,18 +256,51 @@ public:
   }
 
   static void configureGlobalSearch(MincoPlanner & p,
-    const nav2_util::LifecycleNode::SharedPtr & node,
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
     const std::shared_ptr<rog_map::MapQueryInterface> & query)
   {
     configureOptimization(p, query, 6.0);
     p.astar_planner_ = std::make_unique<Astar>(query->sizeX(), query->sizeY());
     p.smac_planner_ = std::make_unique<smac::SmacPlanner2DSimple>();
-    p.smac_planner_->configure(node, nullptr);
+    p.smac_planner_->configure(node);
     p.smac_planner_->setParameters(false, 1000000, 0.3);
     p.global_path_searcher_ = std::make_unique<GlobalPathSearcher>();
     p.global_path_searcher_->configure(
       nullptr, p.astar_planner_.get(), p.smac_planner_.get(), true, false, 0.3, p.logger_);
     p.global_path_searcher_->setQuery(query);
+  }
+
+  static PlannerModeContext velocityContext(MincoPlanner & p, const VelocityTarget & target)
+  {
+    p.mode_params_.collisionDistance = .321;
+    auto map = p.mode_context_->dynamicQuery();
+    p.mode_context_->configure(p.mode_params_, map, nullptr, nullptr, p.logger_);
+    p.smac_planner_->setCollisionDistance(.321);
+    p.safety_checker_->configure(.321, .05, p.logger_);
+    auto context = *p.mode_context_;
+    EXPECT_TRUE(context.pinQueries());
+    context.bindVelocityField({target});
+    return context;
+  }
+
+  static bool search(MincoPlanner & p,
+    const geometry_msgs::msg::PoseStamped & start,
+    const geometry_msgs::msg::PoseStamped & goal,
+    const PlannerModeContext & context)
+  {
+    return p.PlanGlobalPath(start, goal, context);
+  }
+
+  static LocalPathSeed seed(
+    MincoPlanner & p, const geometry_msgs::msg::PoseStamped & start, const PlannerModeContext & context)
+  {
+    return p.local_path_processor_->buildSeed(p.latest_global_path_, start, context);
+  }
+
+  static auto replanFromBraking(
+    MincoPlanner & p, const geometry_msgs::msg::PoseStamped & start, const PlannerModeContext & context)
+  {
+    return p.ReplanLocal(start, context, true);
   }
 
   static void setMotion(MincoPlanner & p, double yaw, double speed = 0.0)
@@ -251,6 +310,153 @@ public:
     p.latest_odom_.pose.pose.orientation.z = std::sin(yaw / 2.0);
     p.latest_odom_.pose.pose.orientation.w = std::cos(yaw / 2.0);
     p.latest_odom_.twist.twist.linear.x = speed;
+  }
+  static void terminalGuard(MincoPlanner & p, bool enforce = true)
+  {
+    GuardConfig config{.321, .36, .2, 2.7, 1.5, 1.5, 3.};
+    config.enforce = enforce;
+    p.dynamic_guard_ = std::make_shared<DynamicGuard>(config, std::make_shared<DynamicGuard::Gate>());
+  }
+
+  static MincoPlanner::PlanOutcome terminal(MincoPlanner & p,
+    Eigen::Vector2d start,
+    Eigen::Vector2d velocity,
+    Eigen::Vector2d end,
+    double max_velocity = 1.25)
+  {
+    p.candidate_.reset();
+    p.minco_config.max_vel = max_velocity;
+    p.minco_config.max_acc = 1.8;
+    setMotion(p, 0., velocity.x());
+    p.latest_odom_.twist.twist.linear.y = velocity.y();
+    geometry_msgs::msg::PoseStamped pose, goal;
+    pose.header.frame_id = goal.header.frame_id = "map";
+    pose.pose.orientation.w = goal.pose.orientation.w = 1.;
+    pose.pose.position.x = start.x();
+    pose.pose.position.y = start.y();
+    goal.pose.position.x = end.x();
+    goal.pose.position.y = end.y();
+    return p.planTerminalPose(pose, goal);
+  }
+
+  static const auto & terminalCandidate(const MincoPlanner & p) { return p.candidate_; }
+
+  // Use the real foreground worker, pinned map, execution gate and control-side poll.
+  static bool configureGuardedScene(MincoPlanner & p,
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
+    const std::shared_ptr<rog_map::MapQueryInterface> & prior)
+  {
+    initialize(p, node, false);
+    configureOptimization(p, prior, 6.);
+    terminalGuard(p);
+    setMotion(p, 0.);
+    p.full_ = true;
+    auto field = std::make_shared<rog_map::MapSnapshot>();
+    field->width = field->height = 120;
+    field->resolution = .1;
+    field->origin_x = field->origin_y = -4.;
+    field->field_stale = false;
+    field->stamp = field->field_stamp = 10.;
+    field->snapshot_sequence = field->field_sequence = 1;
+    field->values.assign(120 * 120, 0);
+    field->distances.assign(120 * 120, 3.);
+    auto map = std::make_shared<rog_map::QueryAdapter>();
+    map->update(field, nullptr);
+    p.map_ = map;
+    p.mode_params_.planner_mode = "PRIORMAP";
+    p.mode_context_->configure(p.mode_params_, map, prior, nullptr, p.logger_);
+    rog_map::ForegroundObservation scan;
+    scan.valid = true;
+    scan.instance = scan.mapSequence = 1;
+    scan.stamp = scan.odomStamp = 10.;
+    scan.sensor = {1.f, 0.f, 0.f};
+    scan.range.fill(6.f);
+    auto & guard = *p.dynamic_guard_;
+    guard.chassis(10., scan.sensor, Eigen::Vector2d::Zero());
+    guard.observe(std::move(scan));
+    const auto until = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < until) {
+      if (auto view = guard.capture(10., field)) {
+        p.requestGeneration_ = view->snapshot.generation;
+        return view->snapshot.tracks.empty();
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+    return false;
+  }
+
+  static PlanningQuery fieldWith(MincoPlanner & p, std::initializer_list<Eigen::Vector3d> obstacles)
+  {
+    auto field = std::make_shared<rog_map::MapSnapshot>(*PlanningQuery::capture(p.map_).field);
+    field->field_stamp = field->stamp = p.nowSeconds();
+    field->field_sequence = ++field->snapshot_sequence;
+    for (int y = 0; y < field->height; ++y)
+      for (int x = 0; x < field->width; ++x) {
+        const Eigen::Vector3d point(field->origin_x + (x + .5) * field->resolution,
+          field->origin_y + (y + .5) * field->resolution,
+          0.);
+        double distance = 3.;
+        for (const auto & obstacle : obstacles)
+          distance = std::min(distance, (point - obstacle).norm());
+        field->distances[y * field->width + x] = distance;
+      }
+    std::dynamic_pointer_cast<rog_map::QueryAdapter>(p.map_)->update(field, nullptr);
+    return PlanningQuery::capture(p.map_);
+  }
+
+  static bool nextFrame(MincoPlanner & p, Eigen::Vector3d position, double speed = 0.)
+  {
+    const auto field = PlanningQuery::capture(p.map_).field;
+    rog_map::ForegroundObservation scan;
+    scan.valid = true;
+    scan.instance = 1;
+    scan.mapSequence = field->snapshot_sequence;
+    scan.stamp = scan.odomStamp = p.nowSeconds();
+    scan.sensor = position.cast<float>();
+    scan.range.fill(6.f);
+    auto & guard = *p.dynamic_guard_;
+    guard.chassis(scan.stamp, scan.sensor, {speed, 0.});
+    guard.observe(std::move(scan));
+    const auto until = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < until) {
+      auto view = guard.capture(p.nowSeconds(), field);
+      if (view && view->snapshot.mapSequence == field->snapshot_sequence)
+        return view->snapshot.generation == p.requestGeneration_;
+      std::this_thread::sleep_for(1ms);
+    }
+    return false;
+  }
+
+  static const auto & reference(const MincoPlanner & p) { return p.last_traj_; }
+  static bool gate(MincoPlanner & p, uint32_t id, double stamp)
+  {
+    bool allowed = false;
+    p.dynamic_guard_->gate->publish(id, stamp, p.nowSeconds(), 0., 0., 0., [&](bool ok) {
+      allowed = ok;
+    });
+    return allowed;
+  }
+
+  static uint32_t referenceId(const MincoPlanner & p) { return p.opt_trajectory_id_; }
+  static void brake(MincoPlanner & p) { p.beginBraking("test"); }
+  static void startWorker(MincoPlanner & p) { p.startPlanningWorker(); }
+
+  static void invalidateVersion(MincoPlanner & p) { ++p.planning_version_; }
+  static bool resultReady(const MincoPlanner & p)
+  {
+    return p.planning_result_ready_.load(std::memory_order_acquire);
+  }
+  static void prompt(MincoPlanner & p) { p.runFsmTick(true); }
+  static void configureTimers(MincoPlanner & p, const rclcpp_lifecycle::LifecycleNode::SharedPtr & node)
+  {
+    p.configureControlCallbacks(node);
+    EXPECT_TRUE(p.result_poll_timer_->is_canceled());
+    p.activate();
+    EXPECT_FALSE(p.result_poll_timer_->is_canceled());
+    p.deactivate();
+    EXPECT_TRUE(p.result_poll_timer_->is_canceled());
+    p.cleanup();
+    EXPECT_FALSE(p.result_poll_timer_);
   }
   static void enableYawOptimization(MincoPlanner & p)
   {
@@ -295,7 +501,7 @@ public:
     geometry_msgs::msg::PoseStamped current;
     current.pose.position.x = current_x;
     current.pose.position.y = 1.0;
-    if (p.ReplanLocal(current) != MincoPlanner::PlanOutcome::COMMITTED || !p.candidate_) {
+    if (p.ReplanLocal(current, *p.mode_context_) != MincoPlanner::PlanOutcome::COMMITTED || !p.candidate_) {
       return {};
     }
     return p.candidate_->position;
@@ -304,11 +510,16 @@ public:
   static traj_opt::Trajectory optimizePath(MincoPlanner & p,
     const std::shared_ptr<rog_map::MapQueryInterface> & query,
     double lookahead,
-    const std::vector<geometry_msgs::msg::PoseStamped> & path)
+    const std::vector<geometry_msgs::msg::PoseStamped> & path,
+    MincoPlanner::PlanOutcome * outcome = nullptr)
   {
     configureOptimization(p, query, lookahead);
     p.latest_global_path_ = path;
-    if (p.ReplanLocal(path.front()) != MincoPlanner::PlanOutcome::COMMITTED || !p.candidate_) {
+    const auto result = p.ReplanLocal(path.front(), *p.mode_context_);
+    if (outcome) {
+      *outcome = result;
+    }
+    if (result != MincoPlanner::PlanOutcome::COMMITTED || !p.candidate_) {
       return {};
     }
     return p.candidate_->position;
@@ -328,7 +539,7 @@ public:
   }
 
   static traj_opt::Trajectory optimizeYawFromCachedState(MincoPlanner & p,
-    const nav2_util::LifecycleNode::SharedPtr & node,
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node,
     const traj_opt::Trajectory & position,
     const traj_opt::Trajectory & previous_yaw)
   {
@@ -359,22 +570,74 @@ double percentileMs(std::vector<double> samples, double percentile)
   const double fraction = rank - static_cast<double>(lower);
   return samples[lower] + fraction * (samples[upper] - samples[lower]);
 }
-class CountingQuery : public Nav2CostmapQuery
+class GridQueryRef : public rog_map::MapQueryInterface
 {
 public:
-  explicit CountingQuery(nav2_costmap_2d::Costmap2D * costmap) : Nav2CostmapQuery(costmap) {}
+  explicit GridQueryRef(StaticPriorCostmap * costmap) : costmap_(costmap) {}
+  bool worldToMap(double wx, double wy, unsigned int & mx, unsigned int & my) const override
+  {
+    return costmap_ && costmap_->worldToMap(wx, wy, mx, my);
+  }
+  void mapToWorld(unsigned int mx, unsigned int my, double & wx, double & wy) const override
+  {
+    if (costmap_) {
+      costmap_->mapToWorld(mx, my, wx, wy);
+    } else {
+      wx = 0.0;
+      wy = 0.0;
+    }
+  }
+  unsigned int sizeX() const override { return costmap_ ? costmap_->sizeX() : 0u; }
+  unsigned int sizeY() const override { return costmap_ ? costmap_->sizeY() : 0u; }
+  double resolution() const override { return costmap_ ? costmap_->resolution() : 0.0; }
+  double originX() const override { return costmap_ ? costmap_->originX() : 0.0; }
+  double originY() const override { return costmap_ ? costmap_->originY() : 0.0; }
+  uint8_t value(unsigned int mx, unsigned int my) const override
+  {
+    return costmap_ ? costmap_->value(mx, my) : cost_values::LETHAL_OBSTACLE;
+  }
+  const unsigned char * values() const override { return costmap_ ? costmap_->values() : nullptr; }
+  bool copyValues(std::vector<unsigned char> & out) const override
+  {
+    return costmap_ && costmap_->copyValues(out);
+  }
+  bool isValid(unsigned int mx, unsigned int my) const override
+  {
+    return costmap_ && costmap_->isValid(mx, my);
+  }
+  bool isFree(unsigned int mx, unsigned int my) const override
+  {
+    return costmap_ && costmap_->isFree(mx, my);
+  }
+  rog_map::QueryResult query(const Eigen::Vector3d & pos) const override
+  {
+    return costmap_ ? costmap_->query(pos) : rog_map::QueryResult{};
+  }
+  bool evaluate(const Eigen::Vector3d & pos, double & dist, Eigen::Vector3d & grad) const override
+  {
+    return costmap_ && costmap_->evaluate(pos, dist, grad);
+  }
+
+private:
+  StaticPriorCostmap * costmap_{nullptr};
+};
+
+class CountingQuery : public GridQueryRef
+{
+public:
+  explicit CountingQuery(StaticPriorCostmap * costmap) : GridQueryRef(costmap) {}
   rog_map::QueryResult query(const Eigen::Vector3d & pos) const override
   {
     ++calls;
-    return Nav2CostmapQuery::query(pos);
+    return GridQueryRef::query(pos);
   }
   mutable std::atomic_int calls{0};
 };
 
-class SlowQuery : public Nav2CostmapQuery
+class SlowQuery : public GridQueryRef
 {
 public:
-  explicit SlowQuery(nav2_costmap_2d::Costmap2D * costmap) : Nav2CostmapQuery(costmap) {}
+  explicit SlowQuery(StaticPriorCostmap * costmap) : GridQueryRef(costmap) {}
   rog_map::QueryResult query(const Eigen::Vector3d &) const override
   {
     ++calls;
@@ -389,13 +652,13 @@ public:
   mutable int calls{0};
 };
 
-class ClearanceQuery : public Nav2CostmapQuery
+class ClearanceQuery : public GridQueryRef
 {
 public:
-  explicit ClearanceQuery(nav2_costmap_2d::Costmap2D * costmap) : Nav2CostmapQuery(costmap) {}
+  explicit ClearanceQuery(StaticPriorCostmap * costmap) : GridQueryRef(costmap) {}
   rog_map::QueryResult query(const Eigen::Vector3d & pos) const override
   {
-    auto result = Nav2CostmapQuery::query(pos);
+    auto result = GridQueryRef::query(pos);
     if (result.ok) {
       result.distance = 5.0;
     }
@@ -406,7 +669,7 @@ public:
 class SlowSnapshotQuery : public ClearanceQuery
 {
 public:
-  explicit SlowSnapshotQuery(nav2_costmap_2d::Costmap2D * costmap) : ClearanceQuery(costmap) {}
+  explicit SlowSnapshotQuery(StaticPriorCostmap * costmap) : ClearanceQuery(costmap) {}
   bool copyValues(std::vector<unsigned char> & out) const override
   {
     // The live rmuc_2025 global search takes about 90 ms. Even a 40 ms
@@ -430,7 +693,8 @@ protected:
       RCL_RET_OK);
     ASSERT_NEAR(node->now().seconds(), seconds, 1e-9);
   }
-  nav2_util::LifecycleNode::SharedPtr node = std::make_shared<nav2_util::LifecycleNode>("budget_test");
+  rclcpp_lifecycle::LifecycleNode::SharedPtr node =
+    std::make_shared<rclcpp_lifecycle::LifecycleNode>("budget_test");
 };
 
 std::vector<geometry_msgs::msg::PoseStamped> makePath(
@@ -567,8 +831,8 @@ TEST_F(PlanningBudgetTest, HandoffSeedRejectsDistantAnchorsAndHandlesRepeatedPoi
 
 TEST_F(PlanningBudgetTest, HandoffSeedRejectsBlockedConnectionToRoute)
 {
-  nav2_costmap_2d::Costmap2D costmap(100, 100, 0.1, -1.0, -1.0);
-  auto query = std::make_shared<Nav2CostmapQuery>(&costmap);
+  StaticPriorCostmap costmap(100, 100, 0.1, -1.0, -1.0);
+  auto query = std::make_shared<GridQueryRef>(&costmap);
   PlannerModeParams params;
   params.planner_mode = "EXPLORATION";
   params.rog_frame = "map";
@@ -587,15 +851,15 @@ TEST_F(PlanningBudgetTest, HandoffSeedRejectsBlockedConnectionToRoute)
   unsigned int my = 0;
   ASSERT_TRUE(costmap.worldToMap(1.0, 0.25, mx, my));
   for (unsigned int y = my - 1; y <= my + 1; ++y) {
-    costmap.setCost(mx, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    costmap.setCost(mx, y, cost_values::LETHAL_OBSTACLE);
   }
   EXPECT_FALSE(processor.buildSeedFromHandoff(path, robot, handoff, mode).valid);
 }
 
 TEST_F(PlanningBudgetTest, LocalEndIndexTracksClippingAndRepeatedCoordinates)
 {
-  nav2_costmap_2d::Costmap2D costmap(45, 30, 0.1, 0.0, 0.0);
-  auto query = std::make_shared<Nav2CostmapQuery>(&costmap);
+  StaticPriorCostmap costmap(45, 30, 0.1, 0.0, 0.0);
+  auto query = std::make_shared<GridQueryRef>(&costmap);
   PlannerModeParams params;
   params.planner_mode = "EXPLORATION";
   params.rog_frame = "map";
@@ -638,6 +902,80 @@ TEST_F(PlanningBudgetTest, SafeTrajectoryReplansEverySecond)
   setTime(2.02);
   MincoPlannerTestPeer::tick(p);
   EXPECT_EQ(MincoPlannerTestPeer::requestedGlobalSearch(p), std::optional<bool>(false));
+}
+
+TEST_F(PlanningBudgetTest, RecoveryRevokesInsteadOfCrossingAnObstacleOrLeavingMap)
+{
+  using Command = ros_interfaces::msg::MpcPositionCommand;
+  MincoPlanner planner;
+  MincoPlannerTestPeer::initialize(planner, node, false);
+  StaticPriorCostmap grid(100, 100, .05, 0., 0.);
+  MincoPlannerTestPeer::installSafety(planner, std::make_shared<ClearanceQuery>(&grid));
+  geometry_msgs::msg::PoseStamped pose;
+  pose.pose.position.x = pose.pose.position.y = 1.025;
+  std::optional<Command> result;
+  auto sub = node->create_subscription<Command>("test_reference", 1, [&](const Command & command) {
+    result = command;
+  });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  auto send = [&] {
+    result.reset();
+    planner.publishEscapeCommand(pose, Eigen::Vector2d(.5, 0.));
+    const auto until = std::chrono::steady_clock::now() + 1s;
+    while (!result && std::chrono::steady_clock::now() < until) {
+      executor.spin_some();
+      std::this_thread::sleep_for(1ms);
+    }
+    return result ? int(result->command_flag) : -1;
+  };
+  EXPECT_EQ(send(), Command::NORMAL_COMMAND);
+  grid.setCost(23, 20, cost_values::LETHAL_OBSTACLE);
+  EXPECT_EQ(send(), Command::BLOCK_COMMAND);
+  grid.setCost(23, 20, cost_values::FREE_SPACE);
+  EXPECT_EQ(send(), Command::NORMAL_COMMAND);
+  pose.pose.position.x = 4.9;
+  EXPECT_EQ(send(), Command::BLOCK_COMMAND);
+  pose.pose.position.x = 5.1;
+  EXPECT_EQ(send(), Command::BLOCK_COMMAND);
+}
+
+TEST_F(PlanningBudgetTest, BlockedEscapeReturnsToSearchAndRespectsRecoveryCooldown)
+{
+  setTime(1.);
+  MincoPlanner p;
+  MincoPlannerTestPeer::initialize(p, node, false);
+  MincoPlannerTestPeer::generateTrajectory(p);
+  // Flat field: the recovery server chooses +x. The robot is in cell (5,5).
+  auto grid = std::make_shared<StaticPriorCostmap>(20, 20, .2, -.1, -1.1);
+  MincoPlannerTestPeer::installSafety(p, grid);
+  auto failSearch = [&](double time) {
+    setTime(time);
+    MincoPlannerTestPeer::readyOutcome(p, MincoPlanner::PlanOutcome::INFEASIBLE, true);
+    MincoPlannerTestPeer::tick(p);
+  };
+  for (double time : {1.1, 1.2, 1.3}) {
+    failSearch(time);
+  }
+  ASSERT_EQ(MincoPlannerTestPeer::state(p), MincoFsm::State::RECOVERING);
+  setTime(1.35);
+  MincoPlannerTestPeer::tick(p);
+  ASSERT_EQ(MincoPlannerTestPeer::state(p), MincoFsm::State::RECOVERING);
+
+  grid->setCost(6, 5, cost_values::LETHAL_OBSTACLE);
+  setTime(1.4);
+  MincoPlannerTestPeer::tick(p);
+  ASSERT_EQ(MincoPlannerTestPeer::state(p), MincoFsm::State::GENERATE_TRAJ);
+  setTime(1.45);
+  MincoPlannerTestPeer::tick(p);
+  EXPECT_EQ(MincoPlannerTestPeer::requestedGlobalSearch(p), std::optional<bool>(true));
+  for (double time : {1.5, 1.65, 1.8}) {
+    failSearch(time);
+    EXPECT_EQ(MincoPlannerTestPeer::state(p), MincoFsm::State::GENERATE_TRAJ);
+  }
+  grid->setCost(6, 5, cost_values::FREE_SPACE);
+  failSearch(3.5);
+  EXPECT_EQ(MincoPlannerTestPeer::state(p), MincoFsm::State::RECOVERING);
 }
 
 TEST_F(PlanningBudgetTest, RecoveryReferencesUseNodeClock)
@@ -710,7 +1048,7 @@ TEST_F(PlanningBudgetTest, RecoveryReferencesUseNodeClock)
 TEST_F(PlanningBudgetTest, ComplexGlobalSearchProducesExecutableReference)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.1, 0.0, 0.0);
+  StaticPriorCostmap costmap(200, 200, 0.1, 0.0, 0.0);
   auto query = std::make_shared<SlowSnapshotQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
@@ -742,10 +1080,67 @@ TEST_F(PlanningBudgetTest, ComplexGlobalSearchProducesExecutableReference)
   EXPECT_GT(result.get().cmds.size(), 2U);
 }
 
+TEST_F(PlanningBudgetTest, VelocityFieldKeepsTheRearRouteThroughMinco)
+{
+  using Peer = MincoPlannerTestPeer;
+  setTime(10.);
+  auto snapshot = std::make_shared<rog_map::MapSnapshot>();
+  snapshot->width = snapshot->height = 70;
+  snapshot->resolution = .1;
+  snapshot->origin_x = snapshot->origin_y = -1.;
+  snapshot->field_stale = false;
+  snapshot->values.assign(70 * 70, 0);
+  snapshot->distances.assign(70 * 70, 3.);
+  auto map = std::make_shared<rog_map::QueryAdapter>();
+  map->update(snapshot, nullptr);
+
+  MincoPlanner p;
+  Peer::initialize(p, node, false);
+  Peer::configureGlobalSearch(p, node, map);
+  const VelocityTarget target{{2.05, 1.05}, {0., 1.3}};
+  const auto context = Peer::velocityContext(p, target);
+  const auto query = std::dynamic_pointer_cast<const VelocityMapQuery>(context.dynamicQuery());
+  ASSERT_TRUE(query);
+
+  auto poses = makePath({{2.05, 1.75}, {4.05, 1.35}, {.55, 1.35}});
+  for (auto & pose : poses) {
+    pose.header.frame_id = "map";
+    pose.pose.orientation.w = 1.;
+  }
+  const Eigen::Vector3d in_halo(2.05, 1.75, 0.);
+  double physical, delta;
+  ASSERT_TRUE(query->queryPhysicalAndDelta(in_halo, physical, delta));
+  EXPECT_GT(physical, .321);
+  EXPECT_LT(query->query(in_halo).distance, 0.);
+  ASSERT_TRUE(Peer::search(p, poses[0], poses[1], context));
+  EXPECT_TRUE(Peer::seed(p, poses[0], context).valid);
+
+  ASSERT_TRUE(Peer::search(p, poses[2], poses[1], context));
+  const auto seed = Peer::seed(p, poses[2], context);
+  ASSERT_TRUE(seed.valid);
+  EXPECT_TRUE(std::any_of(
+    seed.sparse_waypoints.begin(), seed.sparse_waypoints.end(), [&](const Eigen::Vector3d & point) {
+      return point.y() < target.center.y() - .6;
+    }));
+  Peer::setMotion(p, 0., .3);
+  ASSERT_EQ(Peer::replanFromBraking(p, poses[2], context), MincoPlanner::PlanOutcome::COMMITTED);
+  const auto & trajectory = Peer::terminalCandidate(p)->position;
+  EXPECT_NEAR(trajectory.getVel(0.).x(), .3, 1e-8);
+  EXPECT_TRUE(p.checkCollision(trajectory));
+  double min_y = 1.35;
+  for (double t = 0.; t < trajectory.getTotalDuration(); t += .025) {
+    const auto point = trajectory.getPos(t);
+    ASSERT_TRUE(query->queryPhysicalAndDelta(point, physical, delta));
+    EXPECT_GT(physical, .321);
+    min_y = std::min(min_y, point.y());
+  }
+  EXPECT_LT(min_y, target.center.y() - .6);
+}
+
 TEST_F(PlanningBudgetTest, SamePositionYawGoalProducesExecutableTerminalReference)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.1, 0.0, 0.0);
+  StaticPriorCostmap costmap(200, 200, 0.1, 0.0, 0.0);
   auto query = std::make_shared<ClearanceQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
@@ -790,7 +1185,7 @@ class TerminalPoseTest
 TEST_P(TerminalPoseTest, PublishedReferenceHonorsGoalPose)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.1, 0.0, 0.0);
+  StaticPriorCostmap costmap(200, 200, 0.1, 0.0, 0.0);
   auto query = std::make_shared<ClearanceQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
@@ -850,11 +1245,322 @@ INSTANTIATE_TEST_SUITE_P(Arrival,
   ::testing::Values(
     std::make_tuple(0.0, 3.0, -3.0), std::make_tuple(0.2, 0.0, M_PI), std::make_tuple(2.0, 0.0, M_PI_2)));
 
+TEST_F(PlanningBudgetTest, PromptPollDropsLateResultWithoutAdvancingPeriodicClock)
+{
+  using Peer = MincoPlannerTestPeer;
+  MincoPlanner p;
+  setTime(.1);
+  Peer::initialize(p, node, false);
+  Peer::followTrajectory(p);
+  setTime(1.01);
+  Peer::readyCandidate(p, true);
+  Peer::prompt(p);
+  EXPECT_FALSE(Peer::resultReady(p));
+  EXPECT_FALSE(p.planningInProgress());
+  Peer::prompt(p);
+  EXPECT_FALSE(p.planningInProgress());
+  Peer::tick(p);
+  EXPECT_EQ(Peer::requestedGlobalSearch(p), std::optional<bool>(false));
+}
+
+TEST_F(PlanningBudgetTest, PromptPollOnlyCommitsCurrentGenerationRequest)
+{
+  using Peer = MincoPlannerTestPeer;
+  MincoPlanner p;
+  setTime(1.);
+  Peer::initialize(p, node, false);
+  Peer::generateTrajectory(p);
+  Peer::readyCandidate(p);
+  Peer::invalidateVersion(p);
+  Peer::prompt(p);
+  EXPECT_FALSE(Peer::resultReady(p));
+  EXPECT_FALSE(p.planningInProgress());
+  EXPECT_EQ(Peer::state(p), MincoFsm::State::GENERATE_TRAJ);
+  Peer::tick(p);
+  ASSERT_TRUE(p.planningInProgress());
+  Peer::readyCandidate(p);
+  Peer::prompt(p);
+  EXPECT_FALSE(Peer::resultReady(p));
+  EXPECT_FALSE(p.planningInProgress());
+  EXPECT_EQ(Peer::state(p), MincoFsm::State::FOLLOW_TRAJ);
+}
+
+TEST_F(PlanningBudgetTest, PromptPollCancelledByMapGoalOrExecutionChange)
+{
+  using Peer = MincoPlannerTestPeer;
+  MincoPlanner p;
+  setTime(1.);
+  Peer::initialize(p, node, false);
+  Peer::generateTrajectory(p);
+  Peer::readyCandidate(p);
+  p.setMap(nullptr);
+  EXPECT_FALSE(Peer::resultReady(p));
+  EXPECT_FALSE(p.planningInProgress());
+  Peer::readyCandidate(p);
+  geometry_msgs::msg::PoseStamped goal;
+  goal.header.frame_id = "map";
+  goal.pose.position.x = 2.;
+  goal.pose.orientation.w = 1.;
+  ASSERT_EQ(p.createPlan(goal, goal, {}).poses.size(), 2u);
+  EXPECT_FALSE(Peer::resultReady(p));
+  Peer::prompt(p);
+  EXPECT_FALSE(p.planningInProgress());
+  Peer::readyCandidate(p);
+  p.setExecutionEnabled(false);
+  EXPECT_FALSE(Peer::resultReady(p));
+  EXPECT_FALSE(p.planningInProgress());
+  EXPECT_EQ(Peer::state(p), MincoFsm::State::WAIT_GOAL);
+}
+
+TEST_F(PlanningBudgetTest, PromptPollFollowsTimerLifecycle)
+{
+  MincoPlanner p;
+  MincoPlannerTestPeer::initialize(p, node, false);
+  MincoPlannerTestPeer::configureTimers(p, node);
+}
+
+TEST_F(PlanningBudgetTest, GuardedTerminalStopsAndHoldsWithContinuousPva)
+{
+  setTime(10.);
+  StaticPriorCostmap grid(200, 200, .1, -5., -5.);
+  MincoPlanner p;
+  using Peer = MincoPlannerTestPeer;
+  Peer::initialize(p, node, false);
+  Peer::configureGlobalSearch(p, node, std::make_shared<ClearanceQuery>(&grid));
+  Peer::terminalGuard(p);
+  const auto check = [&](Eigen::Vector2d start, Eigen::Vector2d velocity, Eigen::Vector2d end) {
+    SCOPED_TRACE(start.transpose());
+    ASSERT_EQ(Peer::terminal(p, start, velocity, end), MincoPlanner::PlanOutcome::COMMITTED);
+    const auto & candidate = Peer::terminalCandidate(p).value();
+    const auto & path = candidate.position;
+    ASSERT_EQ(path.getPieceNum(), 2);
+    const double t = 2. * (end - start).dot(velocity) / velocity.squaredNorm();
+    EXPECT_NEAR(path[0].getDuration(), t, 1e-10);
+    EXPECT_NEAR(path.getTotalDuration(), 2., 1e-12);
+    EXPECT_TRUE(path.getPos(0.).head<2>().isApprox(start));
+    EXPECT_TRUE(path.getVel(0.).head<2>().isApprox(velocity));
+    EXPECT_TRUE(path.getAcc(0.).isZero());
+    EXPECT_TRUE(path[0].getPos(t).isApprox(path[1].getPos(0.)));
+    EXPECT_TRUE(path[0].getVel(t).isZero(1e-10));
+    EXPECT_TRUE(path[0].getAcc(t).isZero(1e-10));
+    for (double time : {0., path[1].getDuration()}) {
+      EXPECT_TRUE(path[1].getPos(time).head<2>().isApprox(end));
+      EXPECT_TRUE(path[1].getVel(time).isZero());
+      EXPECT_TRUE(path[1].getAcc(time).isZero());
+      EXPECT_TRUE(path[1].getJer(time).isZero());
+    }
+    EXPECT_TRUE(candidate.command.terminal_pose);
+    ASSERT_EQ(candidate.command.cmds.size(), 41u);
+    for (const auto & cmd : candidate.command.cmds) {
+      const Eigen::Vector2d offset(cmd.position.x - end.x(), cmd.position.y - end.y());
+      EXPECT_LE(offset.dot(velocity.normalized()), 1e-10);
+    }
+  };
+  // Late 15, 01 and 09, then oblique motion with a lateral residual.
+  check({3.965247060063513, -5.164995230998958e-06}, {.21178659625285148, -.0027507419067900264}, {4., 0.});
+  check({3.9601705865551757, 7.222200980497708e-05}, {.23133101568303904, -.005125116589014081}, {4., 0.});
+  check({3.9692820681132086, 8.191765012156576e-05}, {.18618866529449982, -.007866774559901502}, {4., 0.});
+  check({2., 2.}, {.15, .2}, {2.0295, 2.056});
+}
+
+TEST_F(PlanningBudgetTest, GuardedTerminalBoundsPeakBrakingAndMpcInterpolation)
+{
+  setTime(10.);
+  StaticPriorCostmap grid(200, 200, .1, -5., -5.);
+  MincoPlanner p;
+  using Peer = MincoPlannerTestPeer;
+  Peer::initialize(p, node, false);
+  Peer::configureGlobalSearch(p, node, std::make_shared<ClearanceQuery>(&grid));
+  Peer::terminalGuard(p);
+  // Two M4 poses. The quintic exceeds the acceleration limit on the
+  // continuous curve in the first, and on the MPC cubic in the second.
+  const auto check = [&](Eigen::Vector2d start, Eigen::Vector2d velocity) {
+    SCOPED_TRACE(start.transpose());
+    const Eigen::Vector2d goal(4., 0.);
+    ASSERT_EQ(Peer::terminal(p, start, velocity, goal), MincoPlanner::PlanOutcome::COMMITTED);
+    const auto & path = Peer::terminalCandidate(p)->position;
+    ASSERT_EQ(path.getPieceNum(), 2);
+    const double t = path[0].getDuration();
+    EXPECT_NEAR(t, 2. * (goal - start).dot(velocity) / velocity.squaredNorm(), 1e-10);
+    EXPECT_TRUE(path.getVel(0.).head<2>().isApprox(velocity));
+    EXPECT_TRUE(path.getAcc(0.).isZero());
+    EXPECT_TRUE(path[0].getPos(t).head<2>().isApprox(goal));
+    EXPECT_TRUE(path[0].getVel(t).isZero(1e-9));
+    EXPECT_TRUE(path[0].getAcc(t).isZero(1e-9));
+    for (double u = 0.; u < t; u += .001) {
+      EXPECT_GE(path.getVel(u).head<2>().dot(velocity), -1e-10);
+      EXPECT_LE(path.getVel(u).norm(), 1.25);
+      EXPECT_LE(path.getAcc(u).norm(), 1.8);
+    }
+    for (double u = 0.; u <= t; u += .05) {
+      const auto v = path.getVel(u), a = path.getAcc(u), j = path.getJer(u);
+      EXPECT_LE((a + .05 * j).norm(), 1.8);
+      EXPECT_LE((v + .025 * a).norm(), 1.25);
+      EXPECT_LE((v + .05 * a + .00125 * j).norm(), 1.25);
+    }
+  };
+  check({3.825176647, .089181357}, {.627462736, -.333307513});
+  check({3.864923732, .069399672}, {.543943259, -.257004882});
+}
+
+TEST_F(PlanningBudgetTest, GuardedTerminalChecksInterpolationAndLeftJerk)
+{
+  setTime(10.);
+  StaticPriorCostmap grid(200, 200, .1, -5., -5.);
+  MincoPlanner p;
+  using Peer = MincoPlannerTestPeer;
+  Peer::initialize(p, node, false);
+  Peer::configureGlobalSearch(p, node, std::make_shared<ClearanceQuery>(&grid));
+  Peer::terminalGuard(p);
+  for (double t : {.25, .251}) {
+    const double x = .125 * t / 2.;
+    ASSERT_EQ(Peer::terminal(p, {0., 0.}, {.125, 0.}, {x, .005}), MincoPlanner::PlanOutcome::COMMITTED);
+    const auto & candidate = Peer::terminalCandidate(p).value();
+    ASSERT_EQ(candidate.position.getPieceNum(), 2);
+    ASSERT_EQ(candidate.command.cmds.size(), 41u);
+    EXPECT_NEAR(candidate.command.cmds[5].jerk.x, candidate.position[0].getJer(.25).x(), 1e-10);
+    EXPECT_GT(candidate.command.cmds[5].jerk.x, 1.);
+    EXPECT_DOUBLE_EQ(candidate.command.cmds[6].jerk.x, 0.);
+    // Continuous envelope passes, but the first cubic exceeds the acceleration limit.
+    EXPECT_LT(std::hypot(1.5 * .125 / t, 10. * .012 / (std::sqrt(3.) * t * t)), 1.8);
+    EXPECT_GT(.05 * 60. * .012 / (t * t * t), 1.8);
+    ASSERT_EQ(Peer::terminal(p, {0., 0.}, {.125, 0.}, {x, .012}), MincoPlanner::PlanOutcome::COMMITTED);
+    EXPECT_EQ(Peer::terminalCandidate(p)->position.getPieceNum(), 1);
+  }
+}
+
+TEST_F(PlanningBudgetTest, GuardedTerminalPreservesOriginalOutsideEnvelope)
+{
+  setTime(10.);
+  StaticPriorCostmap grid(200, 200, .1, -5., -5.);
+  MincoPlanner p;
+  using Peer = MincoPlannerTestPeer;
+  Peer::initialize(p, node, false);
+  Peer::configureGlobalSearch(p, node, std::make_shared<ClearanceQuery>(&grid));
+  const auto original = [&](double speed, Eigen::Vector2d end, double limit = 1.25) {
+    ASSERT_EQ(Peer::terminal(p, {0., 0.}, {speed, 0.}, end, limit), MincoPlanner::PlanOutcome::COMMITTED);
+    const auto & path = Peer::terminalCandidate(p)->position;
+    ASSERT_EQ(path.getPieceNum(), 1);
+    EXPECT_DOUBLE_EQ(path.getTotalDuration(), 2.);
+    EXPECT_NEAR(path.getPos(1.).x(), .5 * end.x() + .3125 * speed, 1e-10);
+  };
+  original(.125, {.015625, 0.});  // Off
+  Peer::terminalGuard(p, false);
+  original(.125, {.015625, 0.});  // Shadow
+  Peer::terminalGuard(p);
+  original(.3125, {.25, 0.});  // H == 1.25 T
+  original(.25, {.25, 0.});
+  original(0., {.03, 0.});
+  original(-.125, {.03, 0.});
+  original(.125, {.01, 0.});              // Too short
+  original(.5, {.0625, 0.});              // Acceleration
+  original(.125, {.015625, .005}, .126);  // Speed envelope
+}
+
+TEST_F(PlanningBudgetTest, GuardedRefreshDoesNotReplaceAStopWithAnOvershoot)
+{
+  using Peer = MincoPlannerTestPeer;
+  using Outcome = MincoPlanner::PlanOutcome;
+  setTime(10.);
+  StaticPriorCostmap grid(160, 160, .1, -4., -4.);
+  MincoPlanner p;
+  ASSERT_TRUE(Peer::configureGuardedScene(p, node, std::make_shared<ClearanceQuery>(&grid)));
+  // Measured M4 handoff and refresh, translated so the first pose is (1, 0).
+  const Eigen::Vector2d goal(1.252628703, -.125340823);
+  const Eigen::Vector2d updated(1.117552435, -.055941151);
+  const Eigen::Vector2d velocity(.543943259, -.257004882);
+  Peer::readyCandidate(p);
+  ASSERT_EQ(Peer::terminal(p, {1., 0.}, {.691470511, -.338381304}, goal), Outcome::COMMITTED);
+  ASSERT_EQ(Peer::terminalCandidate(p)->position.getPieceNum(), 2);
+  ASSERT_EQ(Peer::poll(p), Outcome::COMMITTED);
+  ASSERT_TRUE(Peer::gate(p, 1, 10.));
+  const auto refresh = [&](double time) {
+    setTime(time);
+    const auto point = Peer::reference(p).getPos(time - 10.);
+    Peer::fieldWith(p, {});
+    ASSERT_TRUE(Peer::nextFrame(p, point));
+    p.safetyTimerCallback();
+    ASSERT_TRUE(Peer::gate(p, 1, 10.));
+  };
+  for (double time : {10.05, 10.10, 10.15})
+    ASSERT_NO_FATAL_FAILURE(refresh(time));
+  setTime(10.20);
+  Peer::fieldWith(p, {});
+  ASSERT_TRUE(Peer::nextFrame(p, {updated.x(), updated.y(), 0.}));
+  Peer::readyCandidate(p);
+  ASSERT_EQ(Peer::terminal(p, updated, velocity, goal), Outcome::COMMITTED);
+  ASSERT_EQ(Peer::poll(p), Outcome::KEPT_PREVIOUS);
+  for (double time : {10.25, 10.30, 10.35})
+    ASSERT_NO_FATAL_FAILURE(refresh(time));
+  // At the next refresh even a bounded stop cannot fit the remaining space.
+  setTime(10.40);
+  const Eigen::Vector2d late(1.212125076, -.099112851);
+  const Eigen::Vector2d late_velocity(.461295947, -.208157044);
+  Peer::fieldWith(p, {});
+  ASSERT_TRUE(Peer::nextFrame(p, {late.x(), late.y(), 0.}));
+  Peer::readyCandidate(p);
+  ASSERT_EQ(Peer::terminal(p, late, late_velocity, goal), Outcome::COMMITTED);
+  ASSERT_GT(Peer::terminalCandidate(p)->position.getPos(.6).x(), goal.x() + .05);
+  ASSERT_EQ(Peer::poll(p), Outcome::KEPT_PREVIOUS);
+  EXPECT_TRUE(Peer::gate(p, 1, 10.));
+  const auto & reference = Peer::reference(p);
+  EXPECT_DOUBLE_EQ(reference.start_WT, 10.);
+  EXPECT_TRUE(reference.getPos(1.).head<2>().isApprox(goal));
+  EXPECT_TRUE(reference.getVel(1.).isZero(1e-8));
+  // The refresh must recheck the retained reference against new obstacles.
+  Peer::readyCandidate(p);
+  ASSERT_EQ(Peer::terminal(p, updated, velocity, goal), Outcome::COMMITTED);
+  Peer::fieldWith(p, {{goal.x(), goal.y(), 0.}});
+  EXPECT_EQ(Peer::poll(p), Outcome::UNSAFE);
+  EXPECT_TRUE(p.guardBlocked());
+  EXPECT_FALSE(Peer::gate(p, 1, 10.));
+}
+
+TEST_F(PlanningBudgetTest, BrakingCommitsBeforeTheChassisStops)
+{
+  using Peer = MincoPlannerTestPeer;
+  setTime(10.);
+  StaticPriorCostmap grid(160, 160, .1, -4., -4.);
+  MincoPlanner p;
+  ASSERT_TRUE(Peer::configureGuardedScene(p, node, std::make_shared<ClearanceQuery>(&grid)));
+  Peer::generateTrajectory(p, 1.07);
+  Peer::brake(p);
+  setTime(10.05);
+  Peer::setMotion(p, 0., .19);
+  Peer::fieldWith(p, {});
+  ASSERT_TRUE(Peer::nextFrame(p, {1., 0., 0.}, .19));
+  Peer::tick(p);
+  ASSERT_EQ(Peer::state(p), MincoFsm::State::BRAKING);
+  ASSERT_EQ(Peer::requestedGlobalSearch(p), std::optional(true));
+  Peer::startWorker(p);
+  ASSERT_TRUE(Peer::waitForResult(p));
+  Peer::prompt(p);
+  ASSERT_EQ(Peer::state(p), MincoFsm::State::FOLLOW_TRAJ);
+  EXPECT_TRUE(Peer::gate(p, Peer::referenceId(p), 10.05));
+  EXPECT_NEAR(Peer::reference(p).getVel(0.).x(), .19, 1e-8);
+}
+
+TEST_F(PlanningBudgetTest, GuardedTerminalStillRejectsBlockedGoal)
+{
+  setTime(10.);
+  StaticPriorCostmap grid(200, 200, .1, 0., 0.);
+  StaticPriorCostmap free_grid(200, 200, .1, 0., 0.);
+  grid.setCost(21, 20, cost_values::LETHAL_OBSTACLE);
+  MincoPlanner p;
+  using Peer = MincoPlannerTestPeer;
+  Peer::initialize(p, node, false);
+  Peer::configureGlobalSearch(p, node, std::make_shared<ClearanceQuery>(&grid));
+  Peer::installSafety(p, std::make_shared<ClearanceQuery>(&free_grid));
+  Peer::terminalGuard(p);
+  EXPECT_EQ(Peer::terminal(p, {2.09, 2.05}, {.125, 0.}, {2.11, 2.05}), MincoPlanner::PlanOutcome::UNSAFE);
+  EXPECT_FALSE(Peer::terminalCandidate(p));
+}
+
 TEST_F(PlanningBudgetTest, BlockedTerminalPoseIsRejected)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.1, 0.0, 0.0);
-  costmap.setCost(20, 20, nav2_costmap_2d::LETHAL_OBSTACLE);
+  StaticPriorCostmap costmap(200, 200, 0.1, 0.0, 0.0);
+  costmap.setCost(20, 20, cost_values::LETHAL_OBSTACLE);
   auto query = std::make_shared<ClearanceQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
@@ -873,9 +1579,9 @@ TEST_F(PlanningBudgetTest, BlockedTerminalPoseIsRejected)
 TEST_F(PlanningBudgetTest, StaticObstacleRejectsTerminalPoseEvenWhenDynamicMapIsFree)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D static_map(200, 200, 0.1, 0.0, 0.0);
-  nav2_costmap_2d::Costmap2D dynamic_map(200, 200, 0.1, 0.0, 0.0);
-  static_map.setCost(22, 20, nav2_costmap_2d::LETHAL_OBSTACLE);
+  StaticPriorCostmap static_map(200, 200, 0.1, 0.0, 0.0);
+  StaticPriorCostmap dynamic_map(200, 200, 0.1, 0.0, 0.0);
+  static_map.setCost(22, 20, cost_values::LETHAL_OBSTACLE);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
   MincoPlannerTestPeer::configureGlobalSearch(p, node, std::make_shared<ClearanceQuery>(&static_map));
@@ -895,7 +1601,7 @@ TEST_F(PlanningBudgetTest, StaticObstacleRejectsTerminalPoseEvenWhenDynamicMapIs
 TEST_F(PlanningBudgetTest, CancelDiscardsReadyTerminalPose)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.1, 0.0, 0.0);
+  StaticPriorCostmap costmap(200, 200, 0.1, 0.0, 0.0);
   auto query = std::make_shared<ClearanceQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
@@ -911,18 +1617,17 @@ TEST_F(PlanningBudgetTest, CancelDiscardsReadyTerminalPose)
   EXPECT_FALSE(MincoPlannerTestPeer::hasTrajectory(p));
 }
 
-TEST_F(PlanningBudgetTest, ShortTrajectoryReplansWhenExpiredBeforePeriodicTrigger)
+TEST_F(PlanningBudgetTest, ShortTrajectoryReplansWithinRenewalWindow)
 {
   setTime(0.1);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::followTrajectory(p, 0.5);
-  setTime(0.55);
+  setTime(0.39);
   MincoPlannerTestPeer::tick(p);
   EXPECT_FALSE(p.planningInProgress());
-  EXPECT_FALSE(p.isTrajectoryTimeExpired(p.nowSeconds()));
-  setTime(0.61);
-  ASSERT_TRUE(p.isTrajectoryTimeExpired(p.nowSeconds()));
+  setTime(0.41);
+  ASSERT_FALSE(p.isTrajectoryTimeExpired(p.nowSeconds()));
   MincoPlannerTestPeer::tick(p);
   EXPECT_EQ(MincoPlannerTestPeer::requestedGlobalSearch(p), std::optional<bool>(false));
 }
@@ -930,7 +1635,7 @@ TEST_F(PlanningBudgetTest, ShortTrajectoryReplansWhenExpiredBeforePeriodicTrigge
 TEST_F(PlanningBudgetTest, LocalEndpointBrakesUsingRemainingArcLength)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   auto query = std::make_shared<ClearanceQuery>(&costmap);
   for (double lookahead : {3.5, 4.0, 4.5, 4.8}) {
     MincoPlanner p;
@@ -947,7 +1652,7 @@ TEST_F(PlanningBudgetTest, LocalEndpointBrakesUsingRemainingArcLength)
 TEST_F(PlanningBudgetTest, DetourNearGoalKeepsNonzeroTerminalSpeedEvenOnHotStart)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   auto query = std::make_shared<ClearanceQuery>(&costmap);
   const auto path = makePath({{1, 1}, {2, 1}, {3, 1}, {4, 1}, {4, 4}, {3, 4}, {3, 1.8}});
   for (bool hot_start : {false, true}) {
@@ -969,22 +1674,25 @@ TEST_F(PlanningBudgetTest, DetourNearGoalKeepsNonzeroTerminalSpeedEvenOnHotStart
   }
 }
 
-TEST_F(PlanningBudgetTest, ShortLocalPathLimitsReachableTerminalSpeed)
+TEST_F(PlanningBudgetTest, ShortLocalPathRejectsUnreachableFixedBoundaryAfterRetry)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
+  MincoPlanner::PlanOutcome outcome;
   const auto trajectory = MincoPlannerTestPeer::optimizePath(
-    p, std::make_shared<ClearanceQuery>(&costmap), 0.5, makePath({{1, 1}, {1.5, 1}, {10, 1}}));
-  ASSERT_FALSE(trajectory.empty());
-  EXPECT_NEAR(trajectory.getVel(trajectory.getTotalDuration()).x(), std::sqrt(3.0), 1e-6);
+    p, std::make_shared<ClearanceQuery>(&costmap), 0.5, makePath({{1, 1}, {1.5, 1}, {10, 1}}), &outcome);
+  // The fixed terminal speed and zero boundary acceleration force this short
+  // quintic above the 1.45 * max_acc gate, even after retiming.
+  EXPECT_TRUE(trajectory.empty());
+  EXPECT_EQ(outcome, MincoPlanner::PlanOutcome::UNSAFE);
 }
 
 TEST_F(PlanningBudgetTest, TurningLocalEndpointRespectsLastSegmentSpeedLimit)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   const auto path = makePath({{1, 1},
@@ -1021,7 +1729,7 @@ TEST_F(PlanningBudgetTest, TimeAllocationUsesTheRequestedTerminalSpeed)
 TEST_F(PlanningBudgetTest, FinalGoalUsesZeroTerminalVelocity)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   const auto trajectory =
@@ -1035,7 +1743,7 @@ TEST_F(PlanningBudgetTest, FinalGoalUsesZeroTerminalVelocity)
 TEST_F(PlanningBudgetTest, HotStartReplansFromCurrentPoseWithOldDynamics)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::readyCandidate(p, false, 5.0, 0.5, 0.5, 1.0);
@@ -1081,7 +1789,7 @@ TEST_F(PlanningBudgetTest, HotStartYawTrajectoryInheritsOldYawPositionRateAndAcc
 TEST_F(PlanningBudgetTest, HotStartRegeneratesRemainingRouteFromCurrentPose)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::readyCandidate(p, false, 5.0, 0.5, 0.5, 1.0);
@@ -1111,7 +1819,7 @@ TEST_F(PlanningBudgetTest, HotStartRegeneratesRemainingRouteFromCurrentPose)
 TEST_F(PlanningBudgetTest, HotStartNearPreviousEndStillStartsAtCurrentPose)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::readyCandidate(p, false, 2.4, 0.5, 0.5, 1.0);
@@ -1131,7 +1839,7 @@ TEST_F(PlanningBudgetTest, HotStartNearPreviousEndStillStartsAtCurrentPose)
 TEST_F(PlanningBudgetTest, DistantRobotRestartsFromMeasuredVelocity)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::readyCandidate(p, false, 5.0, 0.5, 0.0, 1.0);
@@ -1148,7 +1856,7 @@ TEST_F(PlanningBudgetTest, DistantRobotRestartsFromMeasuredVelocity)
 TEST_F(PlanningBudgetTest, VelocityMismatchRestartsFromMeasuredVelocity)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::readyCandidate(p, false, 5.0, 3.0, 0.0, 1.0);
@@ -1164,7 +1872,7 @@ TEST_F(PlanningBudgetTest, VelocityMismatchRestartsFromMeasuredVelocity)
 TEST_F(PlanningBudgetTest, DistantRobotDoesNotSpliceOldTrajectory)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::readyCandidate(p, false, 5.0, 0.5, 0.0, 1.0);
@@ -1241,7 +1949,7 @@ TEST_F(PlanningBudgetTest, PollsReadyResultBeforeNextPeriodicTrigger)
 TEST_F(PlanningBudgetTest, ExpiredTrajectoryRevokesReference)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::followTrajectory(p);
@@ -1258,15 +1966,50 @@ TEST_F(PlanningBudgetTest, ExpiredTrajectoryRevokesReference)
 TEST_F(PlanningBudgetTest, CollisionRevokesReference)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::followTrajectory(p);
   MincoPlannerTestPeer::installSafety(p, std::make_shared<ClearanceQuery>(&costmap));
-  costmap.setCost(1, 0, nav2_costmap_2d::LETHAL_OBSTACLE);
+  costmap.setCost(1, 0, cost_values::LETHAL_OBSTACLE);
   p.safetyTimerCallback();
   EXPECT_FALSE(p.isTrajSafe());
   EXPECT_FALSE(MincoPlannerTestPeer::hasTrajectory(p));
+}
+
+TEST_F(PlanningBudgetTest, MapMetadataCanChangeWhilePlannerIsComputing)
+{
+  MincoPlanner p;
+  EXPECT_TRUE(MincoPlannerTestPeer::updateDuringComputation(p, false));
+  EXPECT_FALSE(MincoPlannerTestPeer::updateDuringComputation(p, true));
+}
+
+TEST_F(PlanningBudgetTest, RechecksPendingCandidateAndRetainsOnlyVerifiedPreviousReference)
+{
+  setTime(10.);
+  const geometry_msgs::msg::PoseStamped pose;
+  StaticPriorCostmap grid(50, 30, .1, 0., 0.);
+  MincoPlanner p;
+  MincoPlannerTestPeer::initialize(p, node, false);
+  MincoPlannerTestPeer::installSafety(p, std::make_shared<ClearanceQuery>(&grid));
+  MincoPlannerTestPeer::readyCandidate(p, false, 3., .5, 0., .55);
+  ASSERT_EQ(p.planAsync(pose, pose, false), MincoPlanner::PlanOutcome::COMMITTED);
+
+  setTime(11.);
+  MincoPlannerTestPeer::readyCandidate(p, false, 2., .5, 0., 1.55);
+  grid.setCost(12, 15, cost_values::LETHAL_OBSTACLE);
+  EXPECT_EQ(p.planAsync(pose, pose, false), MincoPlanner::PlanOutcome::KEPT_PREVIOUS);
+  EXPECT_DOUBLE_EQ(MincoPlannerTestPeer::trajectoryStart(p), 10.);
+  EXPECT_TRUE(p.isTrajSafe());
+  MincoPlannerTestPeer::readyOutcome(p, MincoPlanner::PlanOutcome::UNSAFE, false);
+  EXPECT_EQ(p.planAsync(pose, pose, false), MincoPlanner::PlanOutcome::KEPT_PREVIOUS);
+
+  // The position-based controller may still track this part despite elapsed ROS time.
+  grid.setCost(12, 5, cost_values::LETHAL_OBSTACLE);
+  MincoPlannerTestPeer::readyOutcome(p, MincoPlanner::PlanOutcome::UNSAFE, false);
+  EXPECT_EQ(p.planAsync(pose, pose, false), MincoPlanner::PlanOutcome::UNSAFE);
+  EXPECT_FALSE(MincoPlannerTestPeer::hasTrajectory(p));
+  EXPECT_FALSE(p.isTrajSafe());
 }
 
 TEST_F(PlanningBudgetTest, CommitsOnlyCurrentExecutionAndGoal)
@@ -1383,6 +2126,12 @@ TEST_F(PlanningBudgetTest, GenerateInfeasibleRetriesEveryTick)
   setTime(0.25);
   MincoPlannerTestPeer::tick(p);
   EXPECT_EQ(MincoPlannerTestPeer::recoveryFailures(p), 2);
+  // A global commit ends this streak, just like a successful local refresh.
+  setTime(0.35);
+  MincoPlannerTestPeer::readyCandidate(p);
+  MincoPlannerTestPeer::tick(p);
+  ASSERT_EQ(MincoPlannerTestPeer::state(p), MincoFsm::State::FOLLOW_TRAJ);
+  EXPECT_EQ(MincoPlannerTestPeer::recoveryFailures(p), 0);
 }
 
 TEST_F(PlanningBudgetTest, NewGoalInterruptsTimeoutCooldown)
@@ -1433,8 +2182,8 @@ TEST_F(PlanningBudgetTest, RepeatedRecoveryWithoutCommitFailsGoal)
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node, false);
   MincoPlannerTestPeer::generateTrajectory(p);
-  // Leaving RECOVERING resets RecoverServer, so without a per-goal bound the
-  // fail -> escape -> fail cycle never ends. Defaults: 3 failures, 1.5 s window, 3 attempts.
+  // The recovery cooldown bounds the rate, and the per-goal attempt limit
+  // must still terminate repeated escapes without a committed reference.
   const auto failed_at = MincoPlannerTestPeer::failUntilGoalFails(
     p,
     [this](double t) {
@@ -1508,7 +2257,7 @@ TEST(RecoverServerTest, StopWithoutEscapeDirectionDoesNotDisableLaterRecovery)
 TEST_F(PlanningBudgetTest, ExhaustedBudgetReportsTimeout)
 {
   setTime(10.0);
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
   MincoPlannerTestPeer::configureOptimization(p, std::make_shared<SlowQuery>(&costmap), 6.0);
@@ -1537,7 +2286,7 @@ TEST_F(PlanningBudgetTest, DeactivationDoesNotWaitForLongComputation)
 
 TEST_F(PlanningBudgetTest, ExecutionSubscriptionRunsWhilePlanningWithoutParentExecutor)
 {
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   auto query = std::make_shared<CountingQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
@@ -1577,7 +2326,7 @@ TEST_F(PlanningBudgetTest, ExecutionSubscriptionRunsWhilePlanningWithoutParentEx
 
 TEST_F(PlanningBudgetTest, SafetyBudgetExhaustionRevokesReference)
 {
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   auto query = std::make_shared<SlowQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);
@@ -1612,7 +2361,7 @@ TEST(PlanningDeadlineTest, AstarChecksCancellationBeforeExpansion)
 
 TEST(PlanningDeadlineTest, MincoQuadratureHonorsDeadlineAndCancellation)
 {
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   auto query = std::make_shared<SlowQuery>(&costmap);
   MincoOptimizer::Config cfg;
   cfg.magnitudeBounds = Eigen::Vector3d(0.1, 2.0, 4.0);
@@ -1646,8 +2395,8 @@ TEST(PlanningDeadlineTest, MincoQuadratureHonorsDeadlineAndCancellation)
 
 TEST(PlanningTimingBenchmark, LocalMincoP95P99)
 {
-  nav2_costmap_2d::Costmap2D costmap(400, 400, 0.05, -10.0, -10.0);
-  auto query = std::make_shared<Nav2CostmapQuery>(&costmap);
+  StaticPriorCostmap costmap(400, 400, 0.05, -10.0, -10.0);
+  auto query = std::make_shared<GridQueryRef>(&costmap);
 
   MincoOptimizer::Config cfg;
   cfg.safe_dist = 0.35;
@@ -1712,8 +2461,8 @@ TEST(PlanningTimingBenchmark, LocalMincoP95P99)
 
 TEST(PlanningTimingBenchmark, GlobalAstarP95P99)
 {
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.05, -5.0, -5.0);
-  auto query = std::make_shared<Nav2CostmapQuery>(&costmap);
+  StaticPriorCostmap costmap(200, 200, 0.05, -5.0, -5.0);
+  auto query = std::make_shared<GridQueryRef>(&costmap);
   auto clearance = std::make_shared<ClearanceQuery>(&costmap);
   std::vector<unsigned char> values;
   ASSERT_TRUE(query->copyValues(values));
@@ -1761,8 +2510,8 @@ TEST(PlanningTimingBenchmark, GlobalAstarP95P99)
 TEST(SmacGoalApproach, PlansToGoalWhenStartAlreadyInsideSearchTolerance)
 {
   // The tighter Nav2 goal check still needs a trackable approach path here.
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.05, 0.0, 0.0);
-  auto query = std::make_shared<Nav2CostmapQuery>(&costmap);
+  StaticPriorCostmap costmap(200, 200, 0.05, 0.0, 0.0);
+  auto query = std::make_shared<GridQueryRef>(&costmap);
   smac::SmacPlanner2DSimple smac;
   smac.setMap(query);
   smac.setParameters(false, 1000000, 0.3F);
@@ -1777,18 +2526,18 @@ TEST(SmacGoalApproach, PlansToGoalWhenStartAlreadyInsideSearchTolerance)
 
 TEST(PlanningTimingBenchmark, GlobalSmacP95P99)
 {
-  nav2_costmap_2d::Costmap2D costmap(200, 200, 0.05, -5.0, -5.0);
+  StaticPriorCostmap costmap(200, 200, 0.05, -5.0, -5.0);
   for (unsigned int y = 0; y < 200; ++y) {
     if (y < 92 || y > 108) {
-      costmap.setCost(100, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+      costmap.setCost(100, y, cost_values::LETHAL_OBSTACLE);
     }
   }
   for (unsigned int x = 115; x < 185; ++x) {
     if (x < 148 || x > 162) {
-      costmap.setCost(x, 100, nav2_costmap_2d::LETHAL_OBSTACLE);
+      costmap.setCost(x, 100, cost_values::LETHAL_OBSTACLE);
     }
   }
-  auto query = std::make_shared<Nav2CostmapQuery>(&costmap);
+  auto query = std::make_shared<GridQueryRef>(&costmap);
   auto clearance = std::make_shared<ClearanceQuery>(&costmap);
   smac::SmacPlanner2DSimple smac;
   smac.setMap(query);
@@ -1825,7 +2574,7 @@ TEST(PlanningTimingBenchmark, GlobalSmacP95P99)
 
 TEST_F(PlanningBudgetTest, SafetyCheckP95P99)
 {
-  nav2_costmap_2d::Costmap2D costmap(30, 30, 1.0, 0.0, 0.0);
+  StaticPriorCostmap costmap(30, 30, 1.0, 0.0, 0.0);
   auto query = std::make_shared<CountingQuery>(&costmap);
   MincoPlanner p;
   MincoPlannerTestPeer::initialize(p, node);

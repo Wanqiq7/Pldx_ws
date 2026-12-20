@@ -19,46 +19,39 @@ struct GuardConfig
   double timeout{.20}, skew{.08}, holdTimeout{8.};
   bool enforce{};
   double selfRadius{};
-  void validateProfile(const std::string & profile, bool simulation) const;
   void validate() const;
+  double targetRadiusFor(const Eigen::Vector3d & size) const;
 };
 
 struct GuardView
 {
+  struct Motion
+  {
+    Eigen::Vector2d initial, from, to;
+    double initialTime, begin, end;
+  };
+
   GuardConfig config;
   double now{}, chassisStamp{}, progress{};
-  struct Region
-  {
-    Eigen::Vector2d center;
-    double radius;
-  };
-  std::vector<Region> occluded;
   Eigen::Vector2d position, velocity;
   rog_map::ForegroundObservation observation;
   DBSCANCluster::TrackSnapshot snapshot;
   std::shared_ptr<const rog_map::MapSnapshot> field;
-  bool clearBox(const Eigen::Vector2d & low, const Eigen::Vector2d & high, double start, double end) const;
-  bool admits(double vx, double vy, double time, double offset) const;
-  bool admits(double vx, double vy) const { return admits(vx, vy, now, progress); }
+  bool clearBox(const Eigen::Vector2d & low,
+    const Eigen::Vector2d & high,
+    double start,
+    double end,
+    const char * part = nullptr,
+    const Motion * motion = nullptr) const;
+  bool admits(double vx,
+    double vy,
+    double time,
+    double offset,
+    const char * part = "command",
+    const Eigen::Vector2d * departure = nullptr) const;
+  bool admits(double vx, double vy) const { return admits(vx, vy, now, progress, "braking"); }
+  const char * traceStage{};
   double remaining() const;
-};
-
-// An expired association is not free-space evidence. Keep its last measured
-// footprint until the original angular interval is visible on two scans.
-class OcclusionMemory
-{
-  struct Entry
-  {
-    int id;
-    uint64_t generation;
-    GuardView::Region region;
-    unsigned clearScans;
-  };
-  std::vector<Entry> entries_;
-  double stamp_{};
-
-public:
-  void update(GuardView & view);
 };
 
 // Only sensor callbacks and the worker touch the input queue. The controller
@@ -77,6 +70,7 @@ public:
   void observe(rog_map::ForegroundObservation input);
   void chassis(double stamp, const Eigen::Vector3f & position, const Eigen::Vector2d & velocity);
   std::shared_ptr<GuardView> capture(double now, std::shared_ptr<const rog_map::MapSnapshot> field);
+  std::shared_ptr<const GuardView> latestObservation() const;
   uint64_t generation() const;
   void reset();
   bool grant(const std::shared_ptr<const GuardView> & view, uint32_t id, double start);
@@ -101,7 +95,6 @@ private:
   std::function<void()> diagnostic_;
   std::deque<Chassis> chassis_;
   std::shared_ptr<const GuardView> latest_;
-  OcclusionMemory occlusions_;
   uint64_t generation_{1}, instance_{}, epoch_{}, dropped_{};
   double lastStamp_{}, lastTime_{};
   bool stop_{false};

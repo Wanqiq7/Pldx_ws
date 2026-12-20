@@ -18,6 +18,8 @@ public:
     WAIT_GOAL,
     GENERATE_TRAJ,
     FOLLOW_TRAJ,
+    BRAKING,
+    HOLDING,
     RECOVERING,
     FAILED,  // Recovery attempts exhausted; waits for a new goal or cancellation.
   };
@@ -29,7 +31,7 @@ public:
   MincoFsm(const PlannerPtr & planner, const RecoveryPtr & recovery_server);
 
   // === Core Planning Interfaces ===
-  void callMainFsmOnce();
+  void callMainFsmOnce(bool poll_only = false);
   void cancelGoal();
 
   // === Utility & Helper Functions ===
@@ -38,7 +40,7 @@ public:
 private:
   // === Utility & Helper Functions ===
   // --- State Transition ---
-  void changeState(const char * caller, State new_state);
+  void changeState(const char * caller, State new_state, bool reference_revoked = false);
   // Counts one recovery attempt; returns false (and fails the goal) once the
   // attempts since the last committed reference exceed the configured limit.
   bool admitRecoveryAttempt(const char * caller);
@@ -65,9 +67,10 @@ private:
   double traveled_dist_{0.0};
 
   // --- Recovery / Emergency Runtime ---
-  bool stop_published_{false};
-  bool goal_stop_published_{false};
   double emer_stop_start_time_{0.0};
+  double stopSince_{-1.0};
+  double lastStopSample_{-1.0};
+  double holdRetry_{0.0};
   Eigen::Vector2d current_escape_vel_{0.0, 0.0};
   // Reset by a new goal, cancellation or a committed reference only, never by
   // RecoverServer::reset(), so repeated escape cycles stay bounded.

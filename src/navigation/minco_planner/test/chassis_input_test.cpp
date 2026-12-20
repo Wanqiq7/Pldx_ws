@@ -21,7 +21,7 @@ TEST(ChassisInput, PlannerUsesMeasuredChassisPoseYawAndWorldVelocity)
     {"GridBased.performance.enable", false},
     {"GridBased.performance.print_enable", false},
   });
-  auto node = std::make_shared<nav2_util::LifecycleNode>("chassis_planner_test", "", options);
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("chassis_planner_test", "", options);
   auto buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
   geometry_msgs::msg::TransformStamped correction;
   correction.header.frame_id = "map";

@@ -4,6 +4,9 @@
 #include "minco_core/header.hpp"
 
 namespace minco_planner {
+struct VelocityTarget;
+
+struct PlanningQuery;
 
 enum class PlannerMode
 {
@@ -17,7 +20,8 @@ struct PlannerModeParams
   std::string map_frame{"map"};
   std::string rog_frame{"camera_init"};
 
-  bool priormap_use_nav2_global_search{true};
+  double collisionDistance{0.};
+  bool priormap_use_static_global_search{true};
   bool priormap_clip_seed_by_rog_boundary{true};
   double priormap_rog_boundary_margin{0.8};
   double priormap_rog_boundary_sample_step{0.1};
@@ -33,14 +37,24 @@ class PlannerModeContext
 public:
   void configure(const PlannerModeParams & params,
     const std::shared_ptr<rog_map::MapQueryInterface> & raw_rog_query,
-    nav2_costmap_2d::Costmap2DROS * costmap_ros,
+    const std::shared_ptr<rog_map::MapQueryInterface> & static_global_map,
     const std::shared_ptr<tf2_ros::Buffer> & tf,
     const rclcpp::Logger & logger);
 
   void rebuildQueries(const std::shared_ptr<rog_map::MapQueryInterface> & raw_rog_query,
-    nav2_costmap_2d::Costmap2DROS * costmap_ros,
+    const std::shared_ptr<rog_map::MapQueryInterface> & static_global_map,
     const std::shared_ptr<tf2_ros::Buffer> & tf,
     const rclcpp::Logger & logger);
+
+  // Pin a per-operation copy. Leave the original context live for subsequent operations.
+  bool pinQueries();
+  const PlanningQuery * pinnedQuery() const { return pinned_.get(); }
+  void bindVelocityField(const std::vector<VelocityTarget> & targets);
+  double collisionDistance() const { return params_.collisionDistance; }
+  bool hasLiveField() const;
+  bool liveLineFree(const Eigen::Vector3d & a, const Eigen::Vector3d & b) const;
+  void logEndpointRejection(
+    const rclcpp::Logger & logger, const char * endpoint, const Eigen::Vector3d & point) const;
 
   PlannerMode mode() const { return mode_; }
   const std::string & planningFrame() const { return planning_frame_; }
@@ -64,6 +78,7 @@ public:
   std::shared_ptr<rog_map::MapQueryInterface> sparsifyQuery() const { return sparsify_query_; }
 
 private:
+  std::shared_ptr<const PlanningQuery> pinned_;
   PlannerModeParams params_{};
   PlannerMode mode_{PlannerMode::PRIORMAP};
   std::string planning_frame_{"map"};

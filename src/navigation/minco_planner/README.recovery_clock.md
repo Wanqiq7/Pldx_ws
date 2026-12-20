@@ -45,28 +45,13 @@ controller boundary test; it does not connect a live planner to the controller.
 
 ## Simulation acceptance
 
-Launch the original real robot configuration with its default moving gimbal:
+Launch the MuJoCo simulator (default path `/home/wanqiq/Mujoco`):
 
 ```bash
-ROS_DOMAIN_ID=228 GZ_PARTITION=recovery_clock_check ./start_sim.sh \
-    robot_model:=real world:=rmul_2027_3v3 headless:=true rviz:=false
+ROS_DOMAIN_ID=228 ./start_sim.sh --scene rmuc-2026 --headless
 ```
 
-In another sourced terminal, run:
-
-```bash
-ROS_DOMAIN_ID=228 python3 scripts/check_sim_navigation_stress.py \
-    log/recovery_clock_check --cycles 1 \
-    --goals '[[1.25,2.0],[5.5,2.0]]' --stall-seconds 2
-```
-
-Use one Gazebo instance in the chosen Gazebo transport partition. A distinct ROS
-domain alone does not isolate Gazebo transport. The probe waits for the Nav2
-lifecycle to become active, sends action goals, and records physical truth,
-commands, reference metadata and odometry age. It fails if the robot stays within
-5 cm of its progress anchor for two simulated seconds while more than 0.3 m from
-the target. Wall time separately bounds action completion. On failure it saves
-the summary and requests cancellation.
+Use an isolated `ROS_DOMAIN_ID` for repeatable navigation acceptance checks.
 
 ## Ticket 01 verification (2026-11-17)
 

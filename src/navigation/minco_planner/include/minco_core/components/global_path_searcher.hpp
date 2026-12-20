@@ -34,6 +34,8 @@ public:
     nav_msgs::msg::Path & plan);
 
 private:
+  bool prepareSearch(PlannerModeContext & context);
+
   bool normalizePoseToFrame(const geometry_msgs::msg::PoseStamped & in,
     const std::string & fallback_frame,
     const std::string & target_frame,
@@ -52,8 +54,7 @@ private:
 
   bool makePlanOnQuery(const geometry_msgs::msg::Pose & start,
     const geometry_msgs::msg::Pose & goal,
-    const std::shared_ptr<rog_map::MapQueryInterface> & query,
-    const std::string & output_frame,
+    const PlannerModeContext & context,
     const std::string & failure_source,
     double tolerance,
     std::function<bool()> cancel_checker,

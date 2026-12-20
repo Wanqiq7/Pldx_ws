@@ -20,8 +20,9 @@ namespace minco_planner {
 
 class Visualizer;
 class MincoFsm;
+class DynamicGuard;
 
-class MincoPlanner : public nav2_core::GlobalPlanner
+class MincoPlanner
 {
 public:
   using Ptr = std::shared_ptr<MincoPlanner>;
@@ -30,20 +31,23 @@ public:
   MincoPlanner();
   ~MincoPlanner();
 
-  void configure(const nav2_util::LifecycleNode::WeakPtr & parent,
+  void configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
     std::string name,
     std::shared_ptr<tf2_ros::Buffer> tf,
-    std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros) override;
-  void activate() override;
-  void deactivate() override;
-  void cleanup() override;
+    std::shared_ptr<rog_map::MapQueryInterface> static_global_map);
+  void activate();
+  void deactivate();
+  void cleanup();
 
   // === Core Planning Interfaces ===
   nav_msgs::msg::Path createPlan(const geometry_msgs::msg::PoseStamped & start,
     const geometry_msgs::msg::PoseStamped & goal,
-    std::function<bool()> cancel_checker) override;
+    std::function<bool()> cancel_checker = nullptr);
 
   void setMap(const std::shared_ptr<rog_map::MapQueryInterface> & map);
+  void setStaticGlobalMap(const std::shared_ptr<rog_map::MapQueryInterface> & map);
+  void setExecutionEnabled(bool enabled);
+  bool hasGoalFailed() const;
 
   // Outcome of one planning request as seen by the FSM. Stale results never
   // surface: they are discarded and resubmitted within the same call.
@@ -59,7 +63,8 @@ public:
   // nullopt means work is pending; ready results are committed on the FSM lane.
   std::optional<PlanOutcome> planAsync(const geometry_msgs::msg::PoseStamped & current_pose,
     const geometry_msgs::msg::PoseStamped & goal,
-    bool global_search);
+    bool global_search,
+    bool poll_only = false);
 
   bool planningInProgress() const
   {
@@ -81,6 +86,13 @@ public:
   bool checkCollision(const geometry_utils::Trajectory & traj);
 
   // Accessors for FSM
+  bool guarding() const;
+  bool mayAdvanceWaypoint() const;
+  bool guardBlocked() const { return guardBlocked_; }
+  bool hasActiveDynamicTarget(const geometry_msgs::msg::PoseStamped & current) const;
+  bool stoppedSample(double & stamp, double previous) const;
+  double holdTimeout() const;
+  void beginBraking(const char * reason);
   bool isTrajSafe() const { return is_traj_safe_.load(); }
   double nowSeconds() const;
   double getTrajectoryRemainTime() const;
@@ -99,7 +111,8 @@ public:
   // Query ESDF distance at the given position.
   double getEsdfDistance(const Eigen::Vector3d & pos) const;
 
-  void publishEscapeCommand(
+  // False means the proposed escape was blocked and the reference revoked.
+  bool publishEscapeCommand(
     const geometry_msgs::msg::PoseStamped & current_pose, const Eigen::Vector2d & escape_vel);
 
   void clearRecoveryDebugVisualization();
@@ -111,18 +124,36 @@ public:
 
 private:
   friend class MincoPlannerTestPeer;
+  void configureGuard(
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, const std::string & prefix, double collision);
+  bool checkGuard(const traj_opt::Trajectory & traj,
+    uint32_t id,
+    double stamp,
+    bool candidate,
+    const char ** failure = nullptr);
+  bool checkReference(const char ** failure);
+  std::shared_ptr<DynamicGuard> dynamic_guard_;
+  bool guardBlocked_{false};
+  uint64_t requestGeneration_{0}, activeGeneration_{0};
+  bool guardTrace_{false}, full_{false};
   bool getChassisState(ros_interfaces::ChassisWorldState & state) const;
-  bool PlanGlobalPath(
-    const geometry_msgs::msg::PoseStamped & start, const geometry_msgs::msg::PoseStamped & goal);
+  bool PlanGlobalPath(const geometry_msgs::msg::PoseStamped & start,
+    const geometry_msgs::msg::PoseStamped & goal,
+    const PlannerModeContext & context,
+    bool allow_retain = true);
   PlanOutcome planTerminalPose(
     const geometry_msgs::msg::PoseStamped & current_pose, const geometry_msgs::msg::PoseStamped & goal);
 
-  PlanOutcome ReplanLocal(const geometry_msgs::msg::PoseStamped & current_pose);
+  PlanOutcome ReplanLocal(const geometry_msgs::msg::PoseStamped & current_pose,
+    const PlannerModeContext & context,
+    bool braking = false);
   // Takes a finished result; nullopt when nothing is ready or the result was stale.
   std::optional<PlanOutcome> pollPlanResult();
   void submitPlanRequest(const geometry_msgs::msg::PoseStamped & current_pose,
     const geometry_msgs::msg::PoseStamped & goal,
     bool global_search);
+  void runFsmTick(bool poll_only);
+  void invalidatePlanning();
   void startPlanningWorker();
   void stopPlanningWorker();
   void planningWorkerLoop();
@@ -136,7 +167,6 @@ private:
 
   // === Utility & Helper Functions ===
   PlanningState determinePlanningState(const geometry_msgs::msg::Pose & start_pose,
-    const std::vector<Eigen::Vector3d> & new_path,
     const traj_opt::Trajectory & previous,
     bool has_previous);
 
@@ -151,7 +181,9 @@ private:
     VecDf & init_ts,
     VecDf & local_vmaxs) const;
 
-  bool validateTrajectory(const traj_opt::Trajectory & traj, const Eigen::Vector3d & expected_end_pos);
+  bool validateTrajectory(const traj_opt::Trajectory & traj,
+    const Eigen::Vector3d & expected_end_pos,
+    double * retry_scale = nullptr);
 
   bool optimizeYaw(const Eigen::Matrix3d & start_state,
     const traj_opt::Trajectory & pos_traj,
@@ -163,13 +195,14 @@ private:
   rcl_interfaces::msg::SetParametersResult onSetParameters(
     const std::vector<rclcpp::Parameter> & parameters);
 
-  void configureControlCallbacks(const nav2_util::LifecycleNode::SharedPtr & node);
-  bool configureRogMap(const nav2_util::LifecycleNode::SharedPtr & node, const std::string & plugin_prefix);
+  void configureControlCallbacks(const rclcpp_lifecycle::LifecycleNode::SharedPtr & node);
+  bool configureRogMap(
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, const std::string & plugin_prefix);
 
   bool ensureMapAvailable();
   void rebuildModeDependentQueries();
   void configureMincoPerfLogging(
-    const nav2_util::LifecycleNode::SharedPtr & node, const std::string & prefix);
+    const rclcpp_lifecycle::LifecycleNode::SharedPtr & node, const std::string & prefix);
 
   void initPlannerMode(
     const std::string & planner_mode_param, const std::string & map_frame, const std::string & rog_frame);
@@ -197,11 +230,14 @@ private:
     bool global_search{false};
     uint64_t version{0};
     PlanningDeadline::Clock::time_point deadline;
+    bool braking{};
   };
   mutable std::mutex planning_mutex_;
   std::condition_variable planning_cv_;
   std::optional<PlanningRequest> pending_planning_request_;
   std::optional<PlanOutcome> planning_result_;
+  std::atomic<bool> planning_result_ready_{false};
+  std::atomic<bool> last_candidate_unsafe_{false};
   bool planning_worker_running_{false};
   bool planning_worker_busy_{false};
   std::thread planning_worker_thread_;
@@ -233,13 +269,14 @@ private:
   std::thread control_thread_;
   std::atomic_bool control_shutdown_{false};
   rclcpp::TimerBase::SharedPtr fsm_timer_;
+  rclcpp::TimerBase::SharedPtr result_poll_timer_;
   rclcpp::TimerBase::SharedPtr safety_timer_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr on_set_parameters_callback_handle_;
 
   // === TF & Costmap & Frames ===
   std::shared_ptr<tf2_ros::Buffer> tf_;
-  nav2_util::LifecycleNode::WeakPtr node_;
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
+  rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
+  std::shared_ptr<rog_map::MapQueryInterface> static_global_map_;
   std::shared_ptr<rog_map::MapQueryInterface> map_;
   std::shared_ptr<rog_map::MapQueryInterface> rog_query_raw_;
   std::shared_ptr<rog_map::ROGMapROS> rog_map_ros_;
@@ -251,7 +288,7 @@ private:
   bool allow_unknown_;
   bool use_smac_;
   bool use_yaw_opt_{true};
-  bool priormap_use_nav2_global_search_{true};
+  bool priormap_use_static_global_search_{true};
   bool priormap_clip_seed_by_rog_boundary_{true};
   bool exploration_unknown_as_occupied_{true};
   bool exploration_prefer_goal_direction_{true};
@@ -294,6 +331,7 @@ private:
 
   bool has_last_traj_ = false;
   bool has_last_yaw_traj_ = false;
+  bool last_terminal_stop_ = false;
   bool has_pending_goal_{false};
   bool has_latest_odom_{false};
   std::atomic_bool is_traj_safe_{true};

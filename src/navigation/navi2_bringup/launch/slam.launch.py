@@ -12,8 +12,8 @@ from ament_index_python.packages import get_package_share_directory
 
 def generate_launch_description():
     # Resolve package directories and default files.
-    nav2_pkg_dir = get_package_share_directory('navi2')
-    slam_params = os.path.join(nav2_pkg_dir, 'params', 'slam.yaml')
+    navi2_pkg_dir = get_package_share_directory('navi2')
+    slam_params = os.path.join(navi2_pkg_dir, 'params', 'slam.yaml')
     workspace_dir = os.path.abspath(os.path.join(
         os.path.dirname(os.path.realpath(__file__)), '../../../..'))
     save_map_script = os.path.join(workspace_dir, 'scripts', 'savemap.bash')
@@ -78,7 +78,7 @@ def generate_launch_description():
         executable='rviz2',
         name='rviz2',
         output='screen',
-        arguments=['-d', os.path.join(nav2_pkg_dir, 'config', 'slam.rviz')],
+        arguments=['-d', os.path.join(navi2_pkg_dir, 'config', 'slam.rviz')],
         remappings=[
             ('/map', map_topic),
             ('/map_updates', map_updates_topic)
@@ -99,7 +99,7 @@ def generate_launch_description():
     ld.add_action(DeclareLaunchArgument(
         'use_sim_time',
         default_value='false',
-        description='Use simulation (Gazebo) clock if true'))
+        description='Use simulation clock if true'))
     ld.add_action(DeclareLaunchArgument(
         'cloud_topic',
         default_value='/cloud_registered_full',

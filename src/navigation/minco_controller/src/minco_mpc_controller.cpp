@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <random>
 
 #include <Eigen/Geometry>
 
@@ -17,14 +18,9 @@
 #include <iostream>
 #endif
 
-#include "nav2_core/controller_exceptions.hpp"
-#include "nav2_util/node_utils.hpp"
-
 #include "tf2/LinearMath/Matrix3x3.h"
 #include "tf2/utils.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
-
-#include "pluginlib/class_list_macros.hpp"
 
 namespace custom_log {
 void log_info_line(std::string_view text)
@@ -34,6 +30,19 @@ void log_info_line(std::string_view text)
 }  // namespace custom_log
 
 namespace minco_controller {
+
+namespace {
+
+template <typename NodePtrT>
+void declareParameterIfNotDeclared(
+  const NodePtrT & node, const std::string & param_name, const rclcpp::ParameterValue & default_value)
+{
+  if (!node->has_parameter(param_name)) {
+    node->declare_parameter(param_name, default_value);
+  }
+}
+
+}  // namespace
 
 MincoMpcController::~MincoMpcController()
 {
@@ -49,25 +58,25 @@ void MincoMpcController::configureMpcPerfLogging(const rclcpp_lifecycle::Lifecyc
 {
   const std::string default_mpc_csv_path = "/tmp/mpc_perf_detailed.csv";
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.enable", rclcpp::ParameterValue(true));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.print_enable", rclcpp::ParameterValue(true));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.detailed_csv_enable", rclcpp::ParameterValue(false));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.odom_sub_debug_enable", rclcpp::ParameterValue(true));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.print_period_sec", rclcpp::ParameterValue(1.0));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.csv_flush_every_n", rclcpp::ParameterValue(30));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.mpc_csv_path", rclcpp::ParameterValue(default_mpc_csv_path));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.run_id", rclcpp::ParameterValue(""));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.scenario", rclcpp::ParameterValue(""));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name_ + ".performance.variant", rclcpp::ParameterValue(""));
 
   bool performance_enable = true;
@@ -109,57 +118,77 @@ void MincoMpcController::configureMpcPerfLogging(const rclcpp_lifecycle::Lifecyc
 void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
   std::string name,
   std::shared_ptr<tf2_ros::Buffer> tf,
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros)
+  std::string global_frame,
+  std::string base_frame)
 {
   node_ = parent;
   name_ = name;
   tf_ = tf;
-  costmap_ros_ = costmap_ros;
 
   auto node = parent.lock();
   logger_ = node->get_logger();
+  guard_ = ros_interfaces::DynamicExecution::forNode(node, false);
+  if (guard_) {
+    std::string prefix;
+    node->get_parameter_or("planner_prefix", prefix, std::string("planner"));
+    node->get_parameter_or(prefix + ".dynamic_avoidance.trace", guardTrace_, false);
+    // A missing pose can prevent the executor from invoking the control loop.
+    guardWatchdog_ = node->create_wall_timer(std::chrono::milliseconds(20), [this] {
+      auto owner = node_.lock();
+      std::lock_guard<std::mutex> lock(data_mtx_);
+      if (!owner || !execution_enabled_)
+        return;
+      const double gap = owner->now().seconds() - lastControlStamp_;
+      if (gap < 0. || gap > .06) {
+        if (guardTrace_)
+          RCLCPP_WARN(logger_,"[GuardState] watchdog gap=%.4f",gap);
+        guard_->revoke();
+        publishZeroCommand();
+      }
+    });
+  }
 
-  global_frame_ = costmap_ros_->getGlobalFrameID();
-  base_frame_ = costmap_ros_->getBaseFrameID();
+  global_frame_ = global_frame.empty() ? "camera_init" : std::move(global_frame);
+  base_frame_ = base_frame.empty() ? "base_link_fake" : std::move(base_frame);
   configureMpcPerfLogging(node);
 
   // 声明/读取参数
-  nav2_util::declare_parameter_if_not_declared(node, name + ".dt", rclcpp::ParameterValue(0.05));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".horizon", rclcpp::ParameterValue(10));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".lookahead_time", rclcpp::ParameterValue(0.5));
+  declareParameterIfNotDeclared(node, name + ".dt", rclcpp::ParameterValue(0.05));
+  declareParameterIfNotDeclared(node, name + ".horizon", rclcpp::ParameterValue(10));
+  declareParameterIfNotDeclared(node, name + ".lookahead_time", rclcpp::ParameterValue(0.5));
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".Q", rclcpp::ParameterValue(std::vector<double>{5.0, 5.0, 2.0}));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".R", rclcpp::ParameterValue(std::vector<double>{1.0, 1.0, 0.5}));
 
-  nav2_util::declare_parameter_if_not_declared(node, name + ".vx_min", rclcpp::ParameterValue(-1.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".vx_max", rclcpp::ParameterValue(1.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".vy_min", rclcpp::ParameterValue(-1.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".vy_max", rclcpp::ParameterValue(1.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".omega_min", rclcpp::ParameterValue(-2.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".omega_max", rclcpp::ParameterValue(2.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".fixed_wz", rclcpp::ParameterValue(0.0));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(node, name + ".vx_min", rclcpp::ParameterValue(-1.0));
+  declareParameterIfNotDeclared(node, name + ".vx_max", rclcpp::ParameterValue(1.0));
+  declareParameterIfNotDeclared(node, name + ".vy_min", rclcpp::ParameterValue(-1.0));
+  declareParameterIfNotDeclared(node, name + ".vy_max", rclcpp::ParameterValue(1.0));
+  declareParameterIfNotDeclared(node, name + ".omega_min", rclcpp::ParameterValue(-2.0));
+  declareParameterIfNotDeclared(node, name + ".omega_max", rclcpp::ParameterValue(2.0));
+  declareParameterIfNotDeclared(node, name + ".fixed_wz", rclcpp::ParameterValue(0.0));
+  declareParameterIfNotDeclared(
     node, name + ".deadzone_speed_threshold", rclcpp::ParameterValue(0.02));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".control_delay_compensation", rclcpp::ParameterValue(0.25));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".use_small_gyro_mode", rclcpp::ParameterValue(true));
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".use_acc_constraints", rclcpp::ParameterValue(false));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".ax_min", rclcpp::ParameterValue(-2.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".ax_max", rclcpp::ParameterValue(2.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".ay_min", rclcpp::ParameterValue(-2.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".ay_max", rclcpp::ParameterValue(2.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".alpha_min", rclcpp::ParameterValue(-4.0));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".alpha_max", rclcpp::ParameterValue(4.0));
+  declareParameterIfNotDeclared(node, name + ".ax_min", rclcpp::ParameterValue(-2.0));
+  declareParameterIfNotDeclared(node, name + ".ax_max", rclcpp::ParameterValue(2.0));
+  declareParameterIfNotDeclared(node, name + ".ay_min", rclcpp::ParameterValue(-2.0));
+  declareParameterIfNotDeclared(node, name + ".ay_max", rclcpp::ParameterValue(2.0));
+  declareParameterIfNotDeclared(node, name + ".alpha_min", rclcpp::ParameterValue(-4.0));
+  declareParameterIfNotDeclared(node, name + ".alpha_max", rclcpp::ParameterValue(4.0));
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".odom_frame", rclcpp::ParameterValue("camera_init"));
-  nav2_util::declare_parameter_if_not_declared(node, name + ".map_frame", rclcpp::ParameterValue("map"));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(node, name + ".map_frame", rclcpp::ParameterValue("map"));
+  declareParameterIfNotDeclared(
     node, name + ".odom_topic", rclcpp::ParameterValue("/chassis/odom"));
 
   double dt = 0.05;
@@ -209,9 +238,9 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
   std::string odom_topic;
   node->get_parameter(name + ".odom_topic", odom_topic);
 
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".reference_timeout_sec", rclcpp::ParameterValue(2.0));
-  nav2_util::declare_parameter_if_not_declared(
+  declareParameterIfNotDeclared(
     node, name + ".odom_timeout_sec", rclcpp::ParameterValue(0.3));
   node->get_parameter(name + ".reference_timeout_sec", reference_timeout_sec_);
   node->get_parameter(name + ".odom_timeout_sec", odom_timeout_sec_);
@@ -240,6 +269,49 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
   execution_pub_ =
     node->create_publisher<std_msgs::msg::Bool>("/minco/execution_enabled", rclcpp::QoS(10).reliable());
   cmd_vel_mpc_pub_ = node->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel_mpc", 1);
+  if (guard_) {
+    using Event = ros_interfaces::DynamicExecution::Event;
+    rclcpp::Publisher<Event>::SharedPtr writer = node->create_publisher<Event>(
+      "/minco/guarded_command", rclcpp::QoS(512).reliable().transient_local());
+    std::random_device random;
+    const uint64_t stream = (uint64_t(random()) << 32) | random();
+    // The planner can revoke from its own worker. Capture no controller
+    // state, and never acquire data_mtx_ from inside the execution gate.
+    guard_->setSink(
+      [writer, stream, clock = node->get_clock(), logger = logger_, trace = guardTrace_](Event & e) {
+        e.stream = stream;
+        if (e.kind == Event::STOP || e.kind == Event::REVOKE)
+          e.stamp_ns = clock->now().nanoseconds();
+        e.mono_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+        writer->publish(e);
+        if (trace)
+          RCLCPP_INFO(logger,
+            "[GuardWire] stream=%lu sequence=%lu kind=%u permit=%lu instance=%lu epoch=%lu "
+            "generation=%lu trajectory_id=%u reference_ns=%ld issued_ns=%ld until_ns=%ld "
+            "stamp_ns=%ld mono_ns=%ld progress=%.17g x=%.17g y=%.17g yaw=%.17g "
+            "rejected_id=%u rejected_reference_ns=%ld",
+            e.stream,
+            e.sequence,
+            e.kind,
+            e.permit,
+            e.instance,
+            e.epoch,
+            e.generation,
+            e.trajectory_id,
+            e.reference_ns,
+            e.issued_ns,
+            e.until_ns,
+            e.stamp_ns,
+            e.mono_ns,
+            e.progress,
+            e.x,
+            e.y,
+            e.yaw,
+            e.rejected_id,
+            e.rejected_reference_ns);
+      });
+  }
   real_path_history_.clear();
   last_real_path_pub_time_ = node->now();
 
@@ -259,6 +331,7 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
 void MincoMpcController::cleanup()
 {
   reset();
+  guardWatchdog_.reset();
   execution_pub_.reset();
   mpc_perf_monitor_.close();
   opt_path_sub_.reset();
@@ -271,7 +344,13 @@ void MincoMpcController::cleanup()
 
   std::lock_guard<std::mutex> lk(data_mtx_);
   latest_opt_path_.reset();
+  if (guard_)
+    guard_->setSink({});
+  guard_.reset();
   latest_odom_.reset();
+  odom_jump_handler_.reset();
+  odom_clock_.reset();
+  odom_epoch_.reset();
   tunnel_prepare_active_ = false;
   tunnel_ready_ = false;
   tunnel_escape_active_ = false;
@@ -294,10 +373,51 @@ bool MincoMpcController::cancel()
   return true;
 }
 
+bool MincoMpcController::getLatestOdom(nav_msgs::msg::Odometry & out) const
+{
+  std::lock_guard<std::mutex> lk(data_mtx_);
+  auto odom = latest_odom_;
+  if (guard_) {
+    const auto node = node_.lock();
+    if (!node)
+      return false;
+    const auto now = node->now();
+    const bool simulated = execution_enabled_ && node->get_clock()->ros_time_is_active();
+    odom = selectOdomLocked(now, simulated).message;
+    const auto & observed = odom ? odom : latest_odom_;
+    const double age = observed && observed->header.stamp.sec >= 0
+                         ? now.seconds() - rclcpp::Time(observed->header.stamp).seconds()
+                         : INFINITY;
+    if (!odom || !(age >= 0. && age <= odom_timeout_sec_)) {
+      if (guardTrace_ && execution_enabled_)
+        RCLCPP_WARN(logger_,"[GuardState] odom rejected age=%.4f",age);
+      return false;
+    }
+  }
+  if (!odom) {
+    return false;
+  }
+  out = *odom;
+  return true;
+}
+
+void MincoMpcController::stopForMissingState()
+{
+  std::lock_guard<std::mutex> lock(data_mtx_);
+  if (guard_) {
+    guard_->revoke();
+    publishZeroCommand();
+  }
+}
+
 void MincoMpcController::reset()
 {
   std::lock_guard<std::mutex> lk(data_mtx_);
+  if (guard_)
+    guard_->revoke();
   execution_enabled_ = false;
+  latest_odom_epoch_ = 0;
+  previous_odom_ = {};
   planning_failed_ = false;
   ++reference_version_;
   latest_opt_path_.reset();
@@ -311,6 +431,16 @@ void MincoMpcController::reset()
 }
 
 void MincoMpcController::publishZeroCommand()
+{
+  if (guard_)
+    guard_->stop([this] {
+      writeZeroTwist();
+    });
+  else
+    writeZeroTwist();
+}
+
+void MincoMpcController::writeZeroTwist()
 {
   last_qp_control_.setZero();
   applied_control_.setZero();
@@ -422,27 +552,92 @@ void MincoMpcController::onOdom(const nav_msgs::msg::Odometry::SharedPtr msg)
   }
 
   std::lock_guard<std::mutex> lk(data_mtx_);
+  const auto received = std::chrono::steady_clock::now();
+  previous_odom_ = {};
+  if (guard_ && execution_enabled_ && node && node->get_clock()->ros_time_is_active() && msg) {
+    if (!odom_jump_handler_) {
+      // A rewind can occur entirely between reads. Never take data_mtx_ in the clock callback.
+      odom_clock_ = node->get_clock();
+      odom_epoch_ = std::make_shared<std::atomic<uint64_t>>(1);
+      odom_jump_handler_ = odom_clock_->create_jump_callback(
+        [epoch = odom_epoch_]() noexcept {
+          ++*epoch;
+        },
+        nullptr,
+        {true, {0}, {-1}});
+    }
+    auto epoch = odom_epoch_->load();
+    const auto & stamp = msg->header.stamp;
+    if (stamp.sec < 0 || stamp.nanosec >= 1000000000u) {
+      epoch = 0;
+    } else if (latest_odom_ && latest_odom_epoch_ == epoch) {
+      const auto old_stamp = rclcpp::Time(latest_odom_->header.stamp);
+      const auto new_stamp = rclcpp::Time(stamp);
+      if (latest_odom_->header.frame_id != msg->header.frame_id ||
+          latest_odom_->child_frame_id != msg->child_frame_id || new_stamp < old_stamp) {
+        // Invalidate even a fallback snapshot still in the solver.
+        epoch = ++*odom_epoch_;
+        if (new_stamp < old_stamp)
+          epoch = 0;
+      } else if (old_stamp < new_stamp) {
+        previous_odom_ = {latest_odom_, odom_received_at_, epoch};
+      }
+    }
+    latest_odom_epoch_ = epoch;
+  } else {
+    latest_odom_epoch_ = 0;
+  }
   latest_odom_ = msg;
-  odom_received_at_ = std::chrono::steady_clock::now();
+  odom_received_at_ = received;
 }
 
-bool MincoMpcController::inputsFreshLocked() const
+MincoMpcController::OdomSample MincoMpcController::selectOdomLocked(
+  const rclcpp::Time & now, bool simulated) const
 {
-  const auto node = node_.lock();
-  if (!node || !execution_enabled_ || !latest_opt_path_ || latest_opt_path_->cmds.empty() ||
-      !latest_odom_) {
+  const OdomSample latest{latest_odom_, odom_received_at_};
+  if (!guard_ || !execution_enabled_ || !simulated || !latest_odom_)
+    return latest;
+  const auto & stamp = latest_odom_->header.stamp;
+  if (stamp.sec < 0 || stamp.nanosec >= 1000000000u)
+    return {};
+  const auto lead = rclcpp::Time(stamp).nanoseconds() - now.nanoseconds();
+  if (lead <= 0)
+    return latest;
+  if (lead > 10000000 || !previous_odom_.message || previous_odom_.fallback_epoch != odom_epoch_->load() ||
+      rclcpp::Time(previous_odom_.message->header.stamp).nanoseconds() != now.nanoseconds())
+    return {};
+
+  const auto valid = [](const nav_msgs::msg::Odometry & odom) {
+    const auto & pose = odom.pose.pose;
+    const auto & q = pose.orientation;
+    const auto & twist = odom.twist.twist;
+    const auto finite = [](const auto & v) {
+      return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    return std::isfinite(norm) && norm > 0. && finite(pose.position) && finite(twist.linear) &&
+           finite(twist.angular);
+  };
+  if (!valid(*latest_odom_) || !valid(*previous_odom_.message))
+    return {};
+  return previous_odom_;
+}
+
+bool MincoMpcController::inputsFreshLocked(
+  const rclcpp::Time & ros_now, bool simulated, const OdomSample & odom) const
+{
+  if (!execution_enabled_ || !latest_opt_path_ || latest_opt_path_->cmds.empty() || !odom.message) {
     return false;
   }
   const auto steady_now = std::chrono::steady_clock::now();
-  const auto ros_now = node->now();
   const auto fresh = [&](const auto & stamp, const auto & received, double timeout) {
     const double age = (ros_now - rclcpp::Time(stamp, ros_now.get_clock_type())).seconds();
     const double receive_age = std::chrono::duration<double>(steady_now - received).count();
     return std::isfinite(age) && age >= 0.0 && age <= timeout && receive_age >= 0.0 &&
-           (node->get_clock()->ros_time_is_active() || receive_age <= timeout);
+           (simulated || receive_age <= timeout);
   };
   return fresh(latest_opt_path_->header.stamp, reference_received_at_, reference_timeout_sec_) &&
-         fresh(latest_odom_->header.stamp, odom_received_at_, odom_timeout_sec_);
+         fresh(odom.message->header.stamp, odom.received, odom_timeout_sec_);
 }
 
 bool MincoMpcController::goalInPoseFrame(const geometry_msgs::msg::PoseStamped & goal,
@@ -566,7 +761,9 @@ bool MincoMpcController::buildReferenceFromOptPath(
   bool has_tracked_ref = false;
   {
     std::lock_guard<std::mutex> lk(data_mtx_);
-    if (!inputsFreshLocked()) {
+    const auto sample_now = node->now();
+    const bool simulated = node->get_clock()->ros_time_is_active();
+    if (!inputsFreshLocked(sample_now, simulated, selectOdomLocked(sample_now, simulated))) {
       return false;
     }
     opt = latest_opt_path_;
@@ -635,6 +832,14 @@ bool MincoMpcController::buildReferenceFromOptPath(
   const bool stationary = std::all_of(cmds.begin(), cmds.end(), [&](const auto & cmd) {
     return std::hypot(cmd.position.x - first.x, cmd.position.y - first.y) < 1e-3;
   });
+  // A cold start at rest can repeatedly select sample zero, whose MPC
+  // command lies inside the configured deadzone. Advance only the first
+  // 100 ms, within the guard's checked timing slack. Keep the deadzone.
+  if (guard_ && !stationary && !opt->terminal_pose && std::hypot(curr.vx, curr.vy) <= .05 &&
+      std::hypot(curr.x - first.x, curr.y - first.y) < .03) {
+    const double elapsed = (now - rclcpp::Time(opt->header.stamp, now.get_clock_type())).seconds();
+    current_idx_float = std::max(current_idx_float, std::clamp(elapsed, 0., .1) / planner_dt);
+  }
   if (opt->terminal_pose) {
     current_idx_float = 0.0;
   }
@@ -643,6 +848,15 @@ bool MincoMpcController::buildReferenceFromOptPath(
     if (elapsed >= 0.0) {
       current_idx_float = std::max(current_idx_float, tracked_ref_idx + elapsed / planner_dt);
     }
+  }
+  // Spatial nearest points can jump across a slow shoulder or back toward
+  // sample zero. Keep guarded translation progress continuous so each issued
+  // command stays within the existing permit's checked timing window.
+  if (guard_ && !stationary && !opt->terminal_pose) {
+    if (has_tracked_ref && tracked_opt_traj_id == current_traj_id)
+      current_idx_float = std::clamp(current_idx_float, tracked_ref_idx, tracked_ref_idx + 1.0);
+    else
+      current_idx_float = std::min(current_idx_float, 2.0);
   }
   current_idx_float = std::min(current_idx_float, static_cast<double>(n_cmds - 1));
 
@@ -770,7 +984,7 @@ void MincoMpcController::applyGravityCompensation(
 geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   const geometry_msgs::msg::PoseStamped & pose,
   const geometry_msgs::msg::Twist & velocity,
-  nav2_core::GoalChecker * goal_checker)
+  GoalChecker * goal_checker)
 {
   const bool record_perf = mpc_perf_monitor_.detailedCsvEnabled();
   const auto cycle_start =
@@ -784,9 +998,9 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
     perf->stamp_ros = now.seconds();
     perf->stamp_steady_ns = MpcPerformanceMonitor::steadyNowNs();
   }
-  nav_msgs::msg::Odometry::SharedPtr latest_odom;
+  OdomSample sampled;
+  const auto & latest_odom = sampled.message;
   uint64_t reference_version;
-  std::chrono::steady_clock::time_point odom_received;
   bool inputs_fresh;
   bool planning_failed;
   bool terminal_pose;
@@ -797,10 +1011,11 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   Eigen::Vector3d applied_control;
   {
     std::lock_guard<std::mutex> lk(data_mtx_);
-    latest_odom = latest_odom_;
+    const auto sample_now = node->now();
+    const bool simulated = node->get_clock()->ros_time_is_active();
+    sampled = selectOdomLocked(sample_now, simulated);
     reference_version = reference_version_;
-    odom_received = odom_received_at_;
-    inputs_fresh = inputsFreshLocked();
+    inputs_fresh = inputsFreshLocked(sample_now, simulated, sampled);
     planning_failed = planning_failed_;
     terminal_pose = latest_opt_path_ && latest_opt_path_->terminal_pose;
     speed_limit = speed_limit_;
@@ -811,39 +1026,85 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   if (planning_failed) {
     std::lock_guard<std::mutex> data_lock(data_mtx_);
     publishZeroCommand();
-    throw nav2_core::NoValidControl("MincoPlanner gave up on the current goal");
+    throw NoValidControl("MincoPlanner gave up on the current goal");
   }
   auto finish = [&](geometry_msgs::msg::TwistStamped out_cmd, bool success, const std::string &) {
+    uint32_t publishedId{};
+    double publishedReference{}, publishedTime{}, publishedProgress{};
     // Serialize the final output with cancel()/BLOCK and reference replacement.
     // A cancellation during solve cannot be followed by an old nonzero command.
     {
       std::lock_guard<std::mutex> data_lock(data_mtx_);
       const auto finish_now = node->now();
+      const bool simulated = node->get_clock()->ros_time_is_active();
       const double sampled_odom_age =
         latest_odom
           ? (finish_now - rclcpp::Time(latest_odom->header.stamp, finish_now.get_clock_type())).seconds()
           : std::numeric_limits<double>::infinity();
-      if (!inputs_fresh || reference_version != reference_version_ || !inputsFreshLocked() ||
+      if (!inputs_fresh || reference_version != reference_version_ ||
+          !inputsFreshLocked(finish_now, simulated, selectOdomLocked(finish_now, simulated)) ||
+          (sampled.fallback_epoch && (!simulated || sampled.fallback_epoch != odom_epoch_->load())) ||
           sampled_odom_age < 0.0 || sampled_odom_age > odom_timeout_sec_ ||
-          (!node->get_clock()->ros_time_is_active() &&
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - odom_received).count() >
+          (!simulated &&
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - sampled.received).count() >
               odom_timeout_sec_)) {
         out_cmd.twist = geometry_msgs::msg::Twist{};
         success = false;
       }
-      if (success) {
+      if (success)
         applyTunnelCommandPolicy(out_cmd.twist);
+      lastControlStamp_ = finish_now.seconds();
+      const auto publish = [&](bool permitted) {
+        if (!permitted) {
+          success = false;
+          out_cmd.twist = geometry_msgs::msg::Twist{};
+          // A denied command already emits its own zero under the gate lock.
+          writeZeroTwist();
+          return;
+        }
         last_qp_control_ = qp_control;
+        applied_control_ =
+          Eigen::Vector3d(out_cmd.twist.linear.x, out_cmd.twist.linear.y, out_cmd.twist.angular.z);
+        if (cmd_vel_mpc_pub_)
+          cmd_vel_mpc_pub_->publish(out_cmd.twist);
+      };
+      if (guard_ && success && latest_opt_path_ && !latest_opt_path_->cmds.empty()) {
+        const auto id = latest_opt_path_->cmds.front().trajectory_id;
+        guard_->publish(id,
+          rclcpp::Time(latest_opt_path_->header.stamp).seconds(),
+          lastControlStamp_,
+          tracked_ref_idx_ / mpc_config_.planner_freq,
+          out_cmd.twist.linear.x,
+          out_cmd.twist.linear.y,
+          publish,
+          out_cmd.twist.angular.z);
+        if (guardTrace_ && !success)
+          RCLCPP_WARN(logger_,"[GuardState] permit denied t=%.4f id=%u",lastControlStamp_,id);
+        if (guardTrace_ && success) {
+          publishedId = id;
+          publishedReference = rclcpp::Time(latest_opt_path_->header.stamp).seconds();
+          publishedTime = lastControlStamp_;
+          publishedProgress = tracked_ref_idx_ / mpc_config_.planner_freq;
+        }
       } else {
-        last_qp_control_.setZero();
-      }
-      applied_control_ =
-        Eigen::Vector3d(out_cmd.twist.linear.x, out_cmd.twist.linear.y, out_cmd.twist.angular.z);
-      // Every return path publishes the same final command handed back to Nav2.
-      if (cmd_vel_mpc_pub_) {
-        cmd_vel_mpc_pub_->publish(out_cmd.twist);
+        if (guard_)
+          guard_->stop([&] {
+            publish(false);
+          });
+        else
+          publish(success);
       }
     }
+    if (publishedId)
+      RCLCPP_INFO(logger_,
+        "[GuardCommand] t=%.6f id=%u reference=%.6f progress=%.6f vx=%.8f vy=%.8f wz=%.8f",
+        publishedTime,
+        publishedId,
+        publishedReference,
+        publishedProgress,
+        out_cmd.twist.linear.x,
+        out_cmd.twist.linear.y,
+        out_cmd.twist.angular.z);
     if (perf) {
       perf->success = success;
       perf->cycle_time_ms =
@@ -1172,5 +1433,3 @@ void MincoMpcController::publishVisualization(
 }
 
 }  // namespace minco_controller
-
-PLUGINLIB_EXPORT_CLASS(minco_controller::MincoMpcController, nav2_core::Controller)

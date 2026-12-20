@@ -1,4 +1,6 @@
 #include "minco_core/components/local_path_processor.hpp"
+#include "grid_line.hpp"
+#include "minco_core/components/velocity_field.hpp"
 #include "minco_core/planning_deadline.hpp"
 
 #include <algorithm>
@@ -8,26 +10,33 @@ namespace minco_planner {
 
 namespace {
 
-bool isLineFree(const std::shared_ptr<rog_map::MapQueryInterface> & map,
-  const Eigen::Vector3d & p1,
-  const Eigen::Vector3d & p2)
+bool isLineFree(const PlannerModeContext & mode,
+  const Eigen::Vector3d & a,
+  const Eigen::Vector3d & b,
+  bool check_velocity_delta = true)
 {
-  if (!map || map->resolution() <= 0.0) {
-    return true;
+  const auto global = mode.sparsifyQuery();
+  const auto local = mode.dynamicQuery();
+  const bool exploration = mode.mode() == PlannerMode::EXPLORATION;
+  if (global && !gridLineFree(*global, a, b, exploration && !mode.explorationUnknownAsOccupied())) {
+    return false;
   }
-  const double dist = (p2 - p1).norm();
-  const int steps = static_cast<int>(std::ceil(dist / map->resolution()));
-  if (steps <= 0) {
-    return true;
+  // The projection already encodes unknown_as_occupied as cost 254. A 255 in
+  // the live overlay must not override a known free cell of the static prior.
+  if ((local && local != global && !gridLineFree(*local, a, b, true)) || !mode.liveLineFree(a, b)) {
+    return false;
   }
-  for (int i = 0; i <= steps; ++i) {
-    minco_planner::PlanningDeadline::check();
-    const double t = static_cast<double>(i) / static_cast<double>(steps);
-    const Eigen::Vector3d p = p1 + (p2 - p1) * t;
-    unsigned int mx = 0;
-    unsigned int my = 0;
-    if (!map->worldToMap(p.x(), p.y(), mx, my) || !map->isFree(mx, my)) {
-      return false;
+  if (const auto velocity = std::dynamic_pointer_cast<const VelocityMapQuery>(local)) {
+    const double step = std::min(0.05, local->resolution());
+    const int samples = std::max(1, static_cast<int>(std::ceil((b - a).norm() / step)));
+    for (int i = 0; i <= samples; ++i) {
+      PlanningDeadline::check();
+      double physical, delta;
+      if (velocity->queryPhysicalAndDelta(
+            a + (b - a) * (static_cast<double>(i) / samples), physical, delta) &&
+          (physical < mode.collisionDistance() || (check_velocity_delta && delta > 0.12))) {
+        return false;
+      }
     }
   }
   return true;
@@ -69,6 +78,24 @@ LocalPathSeed LocalPathProcessor::buildSeed(
   auto seed = finishSeed(std::move(path), global_goal, mode_context);
   if (seed.valid) {
     seed.global_end_index = global_start_index + seed.dense_path.size() - 1U;
+    // The optimizer starts at the measured pose. Preserve the nearest path
+    // point as a corner if connecting straight to its successor is blocked.
+    auto & points = seed.sparse_waypoints;
+    if (isLineFree(mode_context, cur_pos, points[1])) {
+      points.front() = cur_pos;
+    } else if ((cur_pos - points.front()).norm() < 1e-6 &&
+               isLineFree(mode_context, cur_pos, points[1], false)) {
+      points.front() = cur_pos;
+    } else if (isLineFree(mode_context, cur_pos, points.front(), false)) {
+      points.insert(points.begin(), cur_pos);
+    } else {
+      return {};
+    }
+    while (points.size() > 2 && (points[1] - cur_pos).norm() < .2 &&
+           isLineFree(mode_context, cur_pos, points[2])) {
+      PlanningDeadline::check();
+      points.erase(points.begin() + 1);
+    }
   }
   return seed;
 }
@@ -172,8 +199,7 @@ LocalPathSeed LocalPathProcessor::buildSeedFromHandoff(
     handoff, robot_projection.segment, robot_projection.ratio, std::numeric_limits<double>::infinity());
   if (!std::isfinite(anchor.distance_sq) || anchor.distance_sq > kMaxPathDeviation * kMaxPathDeviation ||
       unrestricted.distance_sq + 1e-8 < anchor.distance_sq ||
-      !isLineFree(mode_context.sparsifyQuery(), handoff, anchor.point) ||
-      !isLineFree(mode_context.dynamicQuery(), handoff, anchor.point)) {
+      !isLineFree(mode_context, handoff, anchor.point, false)) {
     return {};
   }
 
@@ -223,12 +249,17 @@ LocalPathSeed LocalPathProcessor::finishSeed(std::vector<Eigen::Vector3d> path,
   }
 
   seed.local_end_is_goal = (global_goal - seed.dense_path.back()).head<2>().norm() <= traj_goal_tolerance_;
-  seed.sparse_waypoints = utils::getSparseWaypoints(seed.dense_path,
+  seed.sparse_waypoints = utils::getSparseWaypoints(
+    seed.dense_path,
     max_vel_,
     max_acc_,
     seed.local_end_is_goal,
     [&mode_context](const Eigen::Vector3d & a, const Eigen::Vector3d & b) {
-      return isLineFree(mode_context.sparsifyQuery(), a, b);
+      return isLineFree(mode_context, a, b);
+    },
+    [&mode_context](const Eigen::Vector3d & a, const Eigen::Vector3d & b) {
+      // Keep the searched edge if a shortcut would cross a soft velocity cost.
+      return isLineFree(mode_context, a, b, false);
     });
   seed.valid = seed.sparse_waypoints.size() >= 2U;
   return seed;

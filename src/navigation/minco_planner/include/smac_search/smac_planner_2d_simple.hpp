@@ -15,6 +15,7 @@
 #ifndef MINCO_PLANNER__SMAC_SEARCH__SMAC_PLANNER_2D_SIMPLE_HPP_
 #define MINCO_PLANNER__SMAC_SEARCH__SMAC_PLANNER_2D_SIMPLE_HPP_
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -23,13 +24,14 @@
 #include <vector>
 
 #include "smac_search/constants.hpp"
+#include "smac_search/passage_time.hpp"
 #include "smac_search/types.hpp"
 
-#include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "rog_map/map_query_interface.hpp"
 
 namespace minco_planner {
+class VelocityMapQuery;
 namespace smac {
 
 /**
@@ -48,6 +50,7 @@ public:
     float y{0.0f};
   };
 
+  using EdgeChecker = std::function<bool(unsigned, unsigned, unsigned, unsigned)>;
   using CoordinateVector = std::vector<Coordinates>;
 
   struct NodeMin
@@ -67,23 +70,9 @@ public:
    */
   ~SmacPlanner2DSimple();
 
-  /**
-   * @brief Configure the planner
-   * @param node Lifecycle node
-   * @param costmap_ros Costmap ROS wrapper
-   */
-  void configure(rclcpp_lifecycle::LifecycleNode::SharedPtr node,
-    std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros);
+  void configure(rclcpp_lifecycle::LifecycleNode::SharedPtr node);
 
-  /**
-   * @brief Configure the planner with parameter prefix for namespacing
-   * @param node Lifecycle node
-   * @param costmap_ros Costmap ROS wrapper
-   * @param param_prefix Prefix for parameters, e.g. "<plugin_name>." (can be empty)
-   */
-  void configure(rclcpp_lifecycle::LifecycleNode::SharedPtr node,
-    std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros,
-    const std::string & param_prefix);
+  void configure(rclcpp_lifecycle::LifecycleNode::SharedPtr node, const std::string & param_prefix);
 
   void setMap(const std::shared_ptr<rog_map::MapQueryInterface> & map);
   void setESDFQuery(const std::shared_ptr<rog_map::MapQueryInterface> & query);
@@ -97,6 +86,9 @@ public:
    * @param goal_y Goal Y in map coordinates
    * @param path Output path coordinates
    * @param cancel_checker Function to check if planning should be canceled
+   * @param requireExactGoal Ignore the tolerance radius for callers that need the exact goal cell.
+   * @param edgeFree Check the live field along each proposed edge. In exact mode
+   *   a zero-length edge checks the actual start or goal instead of its cell centre.
    * @return true if path found
    */
   bool createPath(const unsigned int & start_x,
@@ -104,7 +96,9 @@ public:
     const unsigned int & goal_x,
     const unsigned int & goal_y,
     CoordinateVector & path,
-    std::function<bool()> cancel_checker = nullptr);
+    std::function<bool()> cancel_checker = nullptr,
+    bool requireExactGoal = false,
+    const EdgeChecker & edgeFree = {});
 
   /**
    * @brief Set parameters
@@ -133,7 +127,7 @@ private:
   /**
    * @brief Evaluate inflation traversal factor from costmap cell cost
    */
-  float evaluateInflationCost(unsigned char cell_cost);
+  void configureInflationCosts(bool smooth);
 
   // Parameters
   bool allow_unknown_;
@@ -143,7 +137,7 @@ private:
   // Costmap
   std::shared_ptr<rog_map::MapQueryInterface> map_;
   std::shared_ptr<rog_map::MapQueryInterface> esdf_query_;
-  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
+  std::shared_ptr<const VelocityMapQuery> velocity_query_;
   unsigned int size_x_;
   unsigned int size_y_;
 
@@ -165,13 +159,20 @@ private:
   float esdf_weight_{1.0f};
   float esdf_decay_{0.5f};
   float esdf_max_cost_{5.0f};
+  double velocity_cost_weight_{12.0};
   double collision_distance_{0.0};
 
   // Per-planning-iteration cache to avoid allocations in the search loop.
   std::vector<float> esdf_cost_cache_;
   std::vector<uint32_t> esdf_cost_cache_id_;
   std::vector<double> esdf_distance_cache_;
+  std::vector<float> velocity_delta_cache_;
   std::vector<uint32_t> esdf_distance_cache_id_;
+
+  std::array<float, 256> inflation_factors_{};
+  bool trace_rejections_{false};
+  double cruise_mps_{1.0};
+  std::vector<PassageTime> passages_;
 
   // Search info
   SearchInfo search_info_;

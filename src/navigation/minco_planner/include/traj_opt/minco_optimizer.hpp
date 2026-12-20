@@ -26,6 +26,8 @@ using namespace optimization_utils;
 using namespace math_utils;
 using namespace color_text;
 
+struct DynamicRisk;
+
 class MincoOptimizer
 {
 public:
@@ -93,9 +95,12 @@ public:
     const Eigen::Matrix3d & start_state,
     const Eigen::Matrix3d & end_state,
     const VecDf & local_magnitudes,
-    geometry_utils::Trajectory & out_traj);
+    geometry_utils::Trajectory & out_traj,
+    const DynamicRisk * risk = nullptr,
+    bool dynamics_retry = false);
 
 private:
+  friend class MincoOptimizerTestPeer;
   // === Internal Types ===
   // --- Optimization Runtime Variables ---
   struct OptVars
@@ -109,6 +114,7 @@ private:
     double integral_res;
     bool default_init{true};
 
+    const DynamicRisk * risk{nullptr};  // Borrowed only during this solve.
     // Environment map pointer.
     std::shared_ptr<rog_map::MapQueryInterface> map;
 
@@ -168,7 +174,8 @@ private:
     VecDf & partialGradByTimes,
     MatD3f & partialGradByCoeffs,
     VecDf & penalty_log,
-    uint64_t & query_failure_count);
+    uint64_t & query_failure_count,
+    const DynamicRisk * risk);
 
   static void computeTimeBarrier(const OptVars & opt_vars,
     const VecDf & times,

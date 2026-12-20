@@ -23,25 +23,13 @@ Foxglove 可以观察 `/opt_path.terminal_pose`，并对比终端参考中的 `c
 
 ## Headless 回归
 
-启动仿真：
+使用默认 MuJoCo 仿真路径（`/home/wanqiq/Mujoco`）启动仿真：
 
 ```bash
-./start_sim.sh robot_model:=real world:=rmul_2027_3v3 headless:=true rviz:=false
+./start_sim.sh --scene rmuc-2026 --headless
 ```
 
-另一个已加载 ROS 环境的终端运行：
-
-```bash
-source /opt/ros/jazzy/setup.bash
-source install/setup.bash
-python3 scripts/check_sim_terminal_pose.py log/terminal_pose_regression
-```
-
-脚本提供 `--scenario routes` / `--scenario rotations` / `--scenario adjustment` / `--scenario cancel`，可以在独立的新仿真中隔离行进和旋转。使用真实导航 action，仿真仍运行 Point-LIO，不发布手工速度，也不放宽到位容差。
-
-验收除 action 状态外，还记录同一时间戳的 Gazebo 真值与 `map → base_link`。检查终点位置、Yaw、到达位置容差后的耗时、三路速度、8 秒墙钟停车观察、采样新鲜度和定位误差。每个真值时间戳只计一次；定位漂移超过 0.2 m 时停止测试，避免向漂移后的估计位置发送新目标。结果、轨迹和告警分别保存为 `terminal_results.json`、`terminal_trace.json` 和 `terminal_warnings.json`。
-
-现有折叠通道约束在仿真通行适配器中独立执行。相关静态回归为 `scripts/test_sim_tunnel_navigation.py` 和仿真包的 `test/test_folding_integration.py`；平地终端测试不等价于实体狗洞通行验收。
+可在另一个已加载 ROS 环境的终端发送 `/navigate_to_pose` 目标，并结合 `/sim/ground_truth/odom` 与 `map → base_link` 验证终点位置、Yaw、停车稳定性与定位误差。
 
 ## 2026-11-14 验证结果
 
@@ -58,7 +46,7 @@ python3 scripts/check_sim_terminal_pose.py log/terminal_pose_regression
 | 活动任务取消 | 5 | 1.02 s | — |
 
 - 回程进入 0.1 m 位置容差后约 4.46 秒完成；先前调查中的同类回程约 36 秒。该比较是一次复现记录，不是统计性能基准。
-- 上表每个用例均完成 8 秒墙钟停车观察，三路速度最大绝对值为 0；Gazebo 真值 Yaw 波动均小于 0.00004 rad。
+- 上表每个用例均完成 8 秒墙钟停车观察，三路速度最大绝对值为 0；真值 Yaw 波动均小于 0.00004 rad。
 - 反向到达的 action 也成功（状态 4，估计 Yaw 误差 0.093 rad），三路速度为 0，真实 Yaw 静止；但停车期间定位误差增至 0.36 m，触发 0.2 m 验收门限，**完整路线序列判定失败**。另一轮旋转长序列在后续微调时也出现定位漂移和样本陈旧。定位链稳定性仍需单独调查，不能据此宣称完整任务链已修复。
 - 已构建的 18 个包完整测试：110 tests，0 errors，0 failures，1 skipped。`dbscan_cluster`、`dual_lidar_calibration`、`msg_convert` 未构建，首次全工作区测试因缺少这三包安装文件未能启动它们；随后显式跳过三包运行其余完整测试，不能把它们计入已通过范围。
 - 通道/折叠静态回归：`scripts/test_sim_tunnel_navigation.py` 7 项、`test_folding_integration.py` 8 项通过。未用平地结果代替实体狗洞动态验收。
