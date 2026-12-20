@@ -23,10 +23,13 @@
 
 #pragma once
 
+#ifndef FMT_HEADER_ONLY
+#define FMT_HEADER_ONLY
+#endif
+
 #include <cmath>
 #include <stdexcept>
 
-#include <nav2_util/node_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <rog_map/rog_map_core/common_lib.hpp>
@@ -70,13 +73,20 @@ class Config
   }
 
 public:
-  Config(){};
+  Config() {};
 
   template <typename NodeT> void loadFromRosNode(const NodeT & node, const string & prefix)
   {
-    auto load = [&node, &prefix](const string & key, auto & value) {
+    auto declare_if_not_declared = [&node](const string & param_name,
+                                     const rclcpp::ParameterValue & default_value) {
+      if (!node->has_parameter(param_name)) {
+        node->declare_parameter(param_name, default_value);
+      }
+    };
+
+    auto load = [&node, &prefix, &declare_if_not_declared](const string & key, auto & value) {
       const string param_name = prefix + "." + key;
-      nav2_util::declare_parameter_if_not_declared(node, param_name, rclcpp::ParameterValue(value));
+      declare_if_not_declared(param_name, rclcpp::ParameterValue(value));
       if (!node->get_parameter(param_name, value)) {
         RCLCPP_WARN(node->get_logger(),
           "[ROGMap Config] parameter '%s' not found after declaration, using default.",
@@ -84,10 +94,11 @@ public:
       }
     };
 
-    auto loadVec3 = [&node, &prefix](const string & key, const vector<double> & default_value) {
+    auto loadVec3 = [&node, &prefix, &declare_if_not_declared](
+                      const string & key, const vector<double> & default_value) {
       vector<double> values = default_value;
       const string param_name = prefix + "." + key;
-      nav2_util::declare_parameter_if_not_declared(node, param_name, rclcpp::ParameterValue(values));
+      declare_if_not_declared(param_name, rclcpp::ParameterValue(values));
       if (!node->get_parameter(param_name, values)) {
         RCLCPP_WARN(node->get_logger(),
           "[ROGMap Config] parameter '%s' not found after declaration, using default vector.",
@@ -99,10 +110,11 @@ public:
       return Vec3f(values[0], values[1], values[2]);
     };
 
-    auto loadVec2 = [&node, &prefix](const string & key, const vector<double> & default_value) {
+    auto loadVec2 = [&node, &prefix, &declare_if_not_declared](
+                      const string & key, const vector<double> & default_value) {
       vector<double> values = default_value;
       const string param_name = prefix + "." + key;
-      nav2_util::declare_parameter_if_not_declared(node, param_name, rclcpp::ParameterValue(values));
+      declare_if_not_declared(param_name, rclcpp::ParameterValue(values));
       if (!node->get_parameter(param_name, values)) {
         RCLCPP_WARN(node->get_logger(),
           "[ROGMap Config] parameter '%s' not found after declaration, using default vector.",
@@ -138,12 +150,13 @@ public:
     vector<double> map_center_offset_values{0.0, 0.0, 0.0};
     load("map_sliding.center_offset", map_center_offset_values);
     if (map_center_offset_values.size() == 3) {
-      map_center_offset = Vec3f(
-        map_center_offset_values[0], map_center_offset_values[1], map_center_offset_values[2]);
+      map_center_offset =
+        Vec3f(map_center_offset_values[0], map_center_offset_values[1], map_center_offset_values[2]);
     } else {
       RCLCPP_WARN(node->get_logger(),
         "[ROGMap Config] parameter '%s.map_sliding.center_offset' size is %zu, using zero offset.",
-        prefix.c_str(), map_center_offset_values.size());
+        prefix.c_str(),
+        map_center_offset_values.size());
       map_center_offset = Vec3f::Zero();
     }
     fix_map_origin = loadVec3("fix_map_origin", vector<double>{0.0, 0.0, 0.0});
@@ -242,6 +255,7 @@ public:
 
     resolution = 0.1;
     inflation_resolution = 0.1;
+    inflation_enable = false;
     unk_inflation_en = false;
     unk_inflation_step = 1;
     inflation_step = 1;
@@ -250,6 +264,7 @@ public:
     point_filt_num = 2;
     load("resolution", resolution);
     load("inflation_resolution", inflation_resolution);
+    load("inflation_enable", inflation_enable);
     load("unk_inflation_en", unk_inflation_en);
     load("unk_inflation_step", unk_inflation_step);
     load("inflation_step", inflation_step);
@@ -269,8 +284,10 @@ public:
     p_max = 0.97f;
     p_occ = 0.80f;
     p_free = 0.30f;
-    parallel_raycast_en = true;
+    parallel_raycast_en = false;
     raycast_num_threads = 4;
+    raycast_deduplicate_endpoints = true;
+    raycast_max_miss_per_frame = 32;
     load("raycasting.enable", raycasting_en);
     load("raycasting.batch_update_size", batch_update_size);
     load("raycasting.unk_thresh", unk_thresh);
@@ -284,12 +301,15 @@ public:
     load("performance.parallel_raycast_enable", parallel_raycast_en);
     load("raycasting.num_threads", raycast_num_threads);
     load("performance.raycast_num_threads", raycast_num_threads);
+    load("raycasting.deduplicate_endpoints", raycast_deduplicate_endpoints);
+    load("raycasting.max_miss_per_frame", raycast_max_miss_per_frame);
     if (batch_update_size <= 0) {
       batch_update_size = 1;
     }
     if (raycast_num_threads <= 0) {
       raycast_num_threads = 1;
     }
+    raycast_max_miss_per_frame = std::clamp(raycast_max_miss_per_frame, 1, 255);
 
     layer_en = true;
     scan_z_min_abs = -0.25;
@@ -338,6 +358,79 @@ public:
     load("projection.prior_map.yaml_path", prior_map_yaml_path);
     load("projection.prior_map.pgm_path", prior_map_pgm_path);
     load("projection.prior_map.frame_id", prior_map_frame);
+
+    terrain_seg_enable = true;
+    terrain_robot_relative_z = true;
+    terrain_scan_z_rel_min = -0.85;
+    terrain_scan_z_rel_max = 1.00;
+    terrain_surface_thickness_max = 0.10;
+    terrain_flat_slope_max_deg = 8.0;
+    terrain_slope_max_deg = 28.0;
+    terrain_slope_residual_max = 0.035;
+    terrain_cliff_height_min = 0.045;
+    terrain_cliff_shadow_check = true;
+    terrain_cliff_free_air_margin = 0.05;
+    terrain_plane_fit_radius = 2;
+    terrain_plane_fit_min_neighbors = 4;
+    terrain_tunnel_clearance_min = 0.20;
+    terrain_tunnel_clearance_max = 0.65;
+    terrain_tunnel_min_free_voxels = 1;
+    terrain_slope_cost = 10;
+    terrain_tunnel_cost = 20;
+    load("projection.terrain.enable", terrain_seg_enable);
+    load("projection.terrain.robot_relative_z", terrain_robot_relative_z);
+    load("projection.terrain.scan_z_rel_min", terrain_scan_z_rel_min);
+    load("projection.terrain.scan_z_rel_max", terrain_scan_z_rel_max);
+    load("projection.terrain.surface_thickness_max", terrain_surface_thickness_max);
+    load("projection.terrain.flat_slope_max_deg", terrain_flat_slope_max_deg);
+    load("projection.terrain.slope_max_deg", terrain_slope_max_deg);
+    load("projection.terrain.slope_residual_max", terrain_slope_residual_max);
+    load("projection.terrain.cliff_height_min", terrain_cliff_height_min);
+    load("projection.terrain.cliff_shadow_check", terrain_cliff_shadow_check);
+    load("projection.terrain.cliff_free_air_margin", terrain_cliff_free_air_margin);
+    load("projection.terrain.plane_fit_radius", terrain_plane_fit_radius);
+    load("projection.terrain.plane_fit_min_neighbors", terrain_plane_fit_min_neighbors);
+    load("projection.terrain.tunnel_clearance_min", terrain_tunnel_clearance_min);
+    load("projection.terrain.tunnel_clearance_max", terrain_tunnel_clearance_max);
+    load("projection.terrain.tunnel_min_free_voxels", terrain_tunnel_min_free_voxels);
+    load("projection.terrain.slope_cost", terrain_slope_cost);
+    load("projection.terrain.tunnel_cost", terrain_tunnel_cost);
+    if (terrain_scan_z_rel_max <= terrain_scan_z_rel_min) {
+      terrain_scan_z_rel_min = -0.85;
+      terrain_scan_z_rel_max = 1.00;
+    }
+    terrain_surface_thickness_max = std::max(0.02, terrain_surface_thickness_max);
+    terrain_flat_slope_max_deg = std::clamp(terrain_flat_slope_max_deg, 1.0, 45.0);
+    terrain_slope_max_deg = std::clamp(terrain_slope_max_deg, terrain_flat_slope_max_deg + 1.0, 60.0);
+    terrain_slope_residual_max = std::max(0.005, terrain_slope_residual_max);
+    terrain_cliff_height_min = std::max(0.02, terrain_cliff_height_min);
+    terrain_cliff_free_air_margin = std::max(0.0, terrain_cliff_free_air_margin);
+    terrain_plane_fit_radius = std::clamp(terrain_plane_fit_radius, 1, 4);
+    terrain_plane_fit_min_neighbors = std::max(3, terrain_plane_fit_min_neighbors);
+    terrain_tunnel_clearance_min = std::max(0.10, terrain_tunnel_clearance_min);
+    terrain_tunnel_clearance_max =
+      std::max(terrain_tunnel_clearance_min + 0.05, terrain_tunnel_clearance_max);
+    terrain_tunnel_min_free_voxels = std::max(0, terrain_tunnel_min_free_voxels);
+    terrain_slope_cost = std::clamp(terrain_slope_cost, 0, 252);
+    terrain_tunnel_cost = std::clamp(terrain_tunnel_cost, 0, 252);
+
+    foreground_enable = true;
+    foreground_prior_dilate_cells = 2;
+    foreground_max_age = 0.5;
+    foreground_trail_clear_time = 0.25;
+    foreground_min_height_above_ground = 0.06;
+    foreground_max_height_above_ground = 1.20;
+    load("projection.foreground.enable", foreground_enable);
+    load("projection.foreground.prior_dilate_cells", foreground_prior_dilate_cells);
+    load("projection.foreground.max_age", foreground_max_age);
+    load("projection.foreground.trail_clear_time", foreground_trail_clear_time);
+    load("projection.foreground.min_height_above_ground", foreground_min_height_above_ground);
+    load("projection.foreground.max_height_above_ground", foreground_max_height_above_ground);
+    foreground_prior_dilate_cells = std::clamp(foreground_prior_dilate_cells, 0, 8);
+    foreground_max_age = std::max(0.05, foreground_max_age);
+    foreground_min_height_above_ground = std::max(0.0, foreground_min_height_above_ground);
+    foreground_max_height_above_ground =
+      std::max(foreground_min_height_above_ground + 0.10, foreground_max_height_above_ground);
     if (prior_map_enable && prior_map_yaml_path.empty()) {
       throw std::invalid_argument(
         "projection.prior_map.yaml_path must not be empty when prior map fusion is enabled.");
@@ -346,12 +439,10 @@ public:
       throw std::invalid_argument(
         "projection.prior_map.frame_id must not be empty when prior map fusion is enabled.");
     }
-    if (layer_fill_occ_min < 1 || layer_fill_occ_min > 8 ||
-        layer_denoise_occ_max < 0 || layer_denoise_occ_max > 7 ||
-        layer_denoise_occ_max >= layer_fill_occ_min) {
-      throw std::invalid_argument(
-        "projection mask filter requires fill_occ_min in [1, 8], "
-        "denoise_occ_max in [0, 7], and denoise_occ_max < fill_occ_min.");
+    if (layer_fill_occ_min < 1 || layer_fill_occ_min > 8 || layer_denoise_occ_max < 0 ||
+        layer_denoise_occ_max > 7 || layer_denoise_occ_max >= layer_fill_occ_min) {
+      throw std::invalid_argument("projection mask filter requires fill_occ_min in [1, 8], "
+                                  "denoise_occ_max in [0, 7], and denoise_occ_max < fill_occ_min.");
     }
     if (!std::isfinite(scan_z_min_abs) || !std::isfinite(scan_z_max_abs) ||
         scan_z_max_abs <= scan_z_min_abs) {
@@ -526,24 +617,15 @@ public:
         });
     }
 
-    constexpr double max_search_dis = 5.0;
-    const int max_seach_step = ceil(max_search_dis / resolution);
-    for (int dx = -max_seach_step; dx <= max_seach_step; dx++) {
-      for (int dy = -max_seach_step; dy <= max_seach_step; dy++) {
-        for (int dz = -max_seach_step; dz <= max_seach_step; dz++) {
-          if (dx * dx + dy * dy + dz * dz <= max_seach_step * max_seach_step) {
-            spherical_neighbor.emplace_back(dx, dy, dz);
-          }
-        }
-      }
-    }
-    std::sort(spherical_neighbor.begin(), spherical_neighbor.end(), [](const Vec3i & a, const Vec3i & b) {
-      return a.x() * a.x() + a.y() * a.y() + a.z() * a.z() < b.x() * b.x() + b.y() * b.y() + b.z() * b.z();
-    });
+    // spherical_neighbor (4.19M entries @ 0.05m = ~50 MB per Config copy) is no longer
+    // eagerly precomputed here. ROGMap::findNearest* computes shell queries on demand.
+    spherical_neighbor.clear();
+    spherical_neighbor.shrink_to_fit();
     RCLCPP_INFO(node->get_logger(),
       "[ROGMap Config] loaded prefix='%s', frame_id='%s', cloud='%s', "
       "odom='%s', resolution=%.3f, "
-      "map_size=[%.2f %.2f %.2f], projection=%s, field=%s/%s, performance=%s, visualization=%s",
+      "map_size=[%.2f %.2f %.2f], inflation=%s, projection=%s(terrain=%s), field=%s/%s, "
+      "performance=%s, visualization=%s",
       prefix.c_str(),
       frame_id.c_str(),
       cloud_topic.c_str(),
@@ -552,7 +634,9 @@ public:
       map_size_d.x(),
       map_size_d.y(),
       map_size_d.z(),
+      inflation_enable ? "on" : "off",
       layer_en ? "on" : "off",
+      terrain_seg_enable ? "3d" : "legacy",
       field_en ? "on" : "off",
       field_interpolation.c_str(),
       performance_enable ? "on" : "off",
@@ -587,6 +671,32 @@ public:
   string prior_map_yaml_path{};
   string prior_map_pgm_path{};
   string prior_map_frame{"map"};
+
+  bool terrain_seg_enable{true};
+  bool terrain_robot_relative_z{true};
+  double terrain_scan_z_rel_min{-0.85};
+  double terrain_scan_z_rel_max{1.00};
+  double terrain_surface_thickness_max{0.10};
+  double terrain_flat_slope_max_deg{8.0};
+  double terrain_slope_max_deg{28.0};
+  double terrain_slope_residual_max{0.035};
+  double terrain_cliff_height_min{0.045};
+  bool terrain_cliff_shadow_check{true};
+  double terrain_cliff_free_air_margin{0.05};
+  int terrain_plane_fit_radius{2};
+  int terrain_plane_fit_min_neighbors{4};
+  double terrain_tunnel_clearance_min{0.20};
+  double terrain_tunnel_clearance_max{0.65};
+  int terrain_tunnel_min_free_voxels{1};
+  int terrain_slope_cost{10};
+  int terrain_tunnel_cost{20};
+
+  bool foreground_enable{true};
+  int foreground_prior_dilate_cells{2};
+  double foreground_max_age{0.5};
+  double foreground_trail_clear_time{0.25};
+  double foreground_min_height_above_ground{0.06};
+  double foreground_max_height_above_ground{1.20};
 
   bool cloud_filter_en{false};
   double cloud_filter_z_offset{0.0};
@@ -628,6 +738,8 @@ public:
 
   bool parallel_raycast_en{true};
   int raycast_num_threads{4};
+  bool raycast_deduplicate_endpoints{true};
+  int raycast_max_miss_per_frame{32};
   bool dirty_column_en{false};
   double dirty_full_ratio{0.30};
   double field_update_rate{20.0};
@@ -650,6 +762,7 @@ public:
   string pcd_name{"map.pcd"};
 
   double resolution{}, inflation_resolution{};
+  bool inflation_enable{false};
   int inflation_step{};
   Vec3f local_update_box_d, half_local_update_box_d{};
   Vec3i local_update_box_i, half_local_update_box_i{};

@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <vector>
 
 #ifndef ROG_MAP_ROS_HPP
@@ -35,7 +36,9 @@
 #include <rclcpp/create_timer.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <ros_interfaces/msg/lio_session.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2/exceptions.h>
 #include <tf2/time.h>
 #include <tf2_ros/buffer.h>
@@ -44,6 +47,7 @@
 #include <rog_map/rog_map.h>
 #include <rog_map/rog_map_visualizer.hpp>
 #include <rog_map_ros/cloud_registered_crop_filter.hpp>
+#include <rog_map_ros/foreground_observation.hpp>
 #include <super_utils/color_msg_utils.hpp>
 
 #include <algorithm>
@@ -94,10 +98,8 @@ class ROGMapROS : public ROGMap
       transform.tx = tf_msg.transform.translation.x;
       transform.ty = tf_msg.transform.translation.y;
       const auto & q = tf_msg.transform.rotation;
-      transform.yaw = std::atan2(
-        2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-      if (std::isfinite(transform.tx) && std::isfinite(transform.ty) &&
-          std::isfinite(transform.yaw)) {
+      transform.yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+      if (std::isfinite(transform.tx) && std::isfinite(transform.ty) && std::isfinite(transform.yaw)) {
         return true;
       }
       RCLCPP_WARN_THROTTLE(node_logging_->get_logger(),
@@ -162,34 +164,135 @@ class ROGMapROS : public ROGMap
 
   ROGMapVisualizer::Publishers vm_;
 
+  std::function<void(ForegroundObservation)> foregroundObserver_;
+  std::mutex stampedPoseMutex_;
+  double pcPoseStamp_{};
+  std::deque<std::pair<double, Pose>> poseHistory_;
+  bool pcFrameValid_{false};
+  Vec3f pcSensor_{Vec3f::Zero()};
+
   struct ROSCallback
   {
-    rclcpp::CallbackGroup::SharedPtr odom_me_cbk_group, cloud_me_cbk_group, update_cbk_group;
+    rclcpp::CallbackGroup::SharedPtr odom_me_cbk_group, cloud_me_cbk_group, update_cbk_group,
+      session_cbk_group;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub;
+    rclcpp::Subscription<ros_interfaces::msg::LioSession>::SharedPtr session_sub;
     int unfinished_frame_cnt{0};
+    bool received_cloud{false};
+    // One publication per visualization timer interval. Coalesce faster scans.
+    bool viz_available{true};
+    bool viz_pending{false};
     Pose pc_pose;
+    builtin_interfaces::msg::Time pc_stamp;
+    rclcpp::Time snapshot_stamp{0, 0, RCL_ROS_TIME};
     PointCloud pc;
     double pc_odom_age_ms{0.0};
     rclcpp::TimerBase::SharedPtr update_timer;
     mutex updete_lock;
+    mutex map_rw_mutex;
+    mutex session_lock;
+    bool has_session{false};
+    uint64_t session_instance_id{0};
+    uint64_t session_epoch{0};
+    double session_boundary_stamp{-1.0};
   } rc_;
+
+  void sessionCallback(const ros_interfaces::msg::LioSession::SharedPtr msg)
+  {
+    if (!msg) {
+      return;
+    }
+    const double boundary_t = rclcpp::Time(msg->boundary_stamp).seconds();
+    bool need_reset = false;
+    uint64_t prev_epoch = 0;
+    {
+      std::lock_guard<std::mutex> lock(rc_.session_lock);
+      if (!rc_.has_session) {
+        rc_.has_session = true;
+        rc_.session_instance_id = msg->instance_id;
+        rc_.session_epoch = msg->epoch;
+        if (boundary_t > 0.0) {
+          rc_.session_boundary_stamp = boundary_t;
+        }
+        return;
+      }
+      if (msg->instance_id != rc_.session_instance_id || msg->epoch > rc_.session_epoch) {
+        prev_epoch = rc_.session_epoch;
+        rc_.session_instance_id = msg->instance_id;
+        rc_.session_epoch = msg->epoch;
+        if (boundary_t > 0.0) {
+          rc_.session_boundary_stamp = std::max(rc_.session_boundary_stamp, boundary_t);
+        }
+        need_reset = true;
+      }
+    }
+    if (!need_reset) {
+      return;
+    }
+    RCLCPP_WARN(node_logging_->get_logger(),
+      "[ROGMap] Detected Point-LIO session boundary (epoch %llu -> %llu, boundary=%.6f, reason=%s); "
+      "resetting local map and prior-map transform",
+      static_cast<unsigned long long>(prev_epoch),
+      static_cast<unsigned long long>(msg->epoch),
+      boundary_t,
+      msg->reason.c_str());
+    std::lock_guard<std::mutex> map_lock(rc_.map_rw_mutex);
+    {
+      std::lock_guard<std::mutex> upd_lock(rc_.updete_lock);
+      rc_.pc.clear();
+      rc_.received_cloud = false;
+      rc_.unfinished_frame_cnt = 0;
+    }
+    rc_.snapshot_stamp = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    rc_.viz_available = true;
+    rc_.viz_pending = false;
+    if (foregroundObserver_) {
+      foregroundObserver_({});
+    }
+    std::lock_guard<std::mutex> poseLock(stampedPoseMutex_);
+    poseHistory_.clear();
+    resetForFrontendEpoch(Vec3f::Zero());
+  }
+
+  bool isBeforeSessionBoundary(const builtin_interfaces::msg::Time & stamp)
+  {
+    std::lock_guard<std::mutex> lock(rc_.session_lock);
+    if (rc_.session_boundary_stamp <= 0.0) {
+      return false;
+    }
+    const double t = rclcpp::Time(stamp).seconds();
+    return t > 0.0 && t <= rc_.session_boundary_stamp + 1.0e-6;
+  }
 
   void odomCallback(const nav_msgs::msg::Odometry::SharedPtr odom_msg)
   {
+    if (isBeforeSessionBoundary(odom_msg->header.stamp)) {
+      return;
+    }
     if (performance_monitor_) {
       performance_monitor_->recordOdom(now().seconds());
     }
-    updateRobotState(std::make_pair(
-      Vec3f(odom_msg->pose.pose.position.x, odom_msg->pose.pose.position.y, odom_msg->pose.pose.position.z),
-      Quatf(odom_msg->pose.pose.orientation.w,
-        odom_msg->pose.pose.orientation.x,
-        odom_msg->pose.pose.orientation.y,
-        odom_msg->pose.pose.orientation.z)));
+    std::lock_guard<std::mutex> poseLock(stampedPoseMutex_);
+    const auto & p = odom_msg->pose.pose;
+    Pose sample{Vec3f(p.position.x, p.position.y, p.position.z),
+      Quatf(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z)};
+    if (foregroundObserver_ && odom_msg->header.frame_id == cfg_.frame_id) {
+      double stamp = rclcpp::Time(odom_msg->header.stamp).seconds();
+      if (stamp > 0 && (poseHistory_.empty() || stamp > poseHistory_.back().first)) {
+        poseHistory_.emplace_back(stamp, sample);
+        if (poseHistory_.size() > 64)
+          poseHistory_.pop_front();
+      }
+    }
+    updateRobotState(sample);
   }
 
   void cloudCallback(sensor_msgs::msg::PointCloud2::UniquePtr cloud_msg)
   {
+    if (isBeforeSessionBoundary(cloud_msg->header.stamp)) {
+      return;
+    }
     const double cbk_t = now().seconds();
     const double msg_stamp = rclcpp::Time(cloud_msg->header.stamp).seconds();
     const double queue_delay_ms = msg_stamp > 0.0 ? std::max(0.0, cbk_t - msg_stamp) * 1000.0 : 0.0;
@@ -204,7 +307,28 @@ class ROGMapROS : public ROGMap
       }
       return;
     }
+    std::unique_lock<std::mutex> poseLock(stampedPoseMutex_);
     const RobotState robot_state = getRobotState();
+    double poseStamp = 0.;
+    Vec3f sensor = robot_state.p;
+    if (!poseHistory_.empty()) {
+      const auto after = std::lower_bound(
+        poseHistory_.begin(), poseHistory_.end(), msg_stamp, [](const auto & p, double time) {
+          return p.first < time;
+        });
+      const auto & nearest = after == poseHistory_.end() ? poseHistory_.back() : *after;
+      sensor = nearest.second.first;
+      poseStamp = nearest.first;
+      if (after != poseHistory_.begin() && after != poseHistory_.end()) {
+        const auto & before = *std::prev(after);
+        if (after->first - before.first <= .08) {
+          const double u = (msg_stamp - before.first) / (after->first - before.first);
+          sensor = before.second.first + u * (after->second.first - before.second.first);
+          poseStamp = msg_stamp;
+        }
+      }
+    }
+    poseLock.unlock();
     if (!robot_state.rcv) {
       if (performance_monitor_) {
         performance_monitor_->recordCloudDropNoOdom();
@@ -242,58 +366,125 @@ class ROGMapROS : public ROGMap
       }
       return;
     }
-    rc_.updete_lock.lock();
-    rc_.pc = temp_pc;
+    std::lock_guard<std::mutex> lock(rc_.updete_lock);
+    std::swap(rc_.pc, temp_pc);
     rc_.pc_pose = std::make_pair(robot_state.p, robot_state.q);
+    rc_.pc_stamp = cloud_msg->header.stamp;
+    pcPoseStamp_ = poseStamp;
+    pcSensor_ = sensor;
+    pcFrameValid_ = cloud_msg->header.frame_id == cfg_.frame_id;
     rc_.pc_odom_age_ms = std::max(0.0, cbk_t - robot_state.rcv_time) * 1000.0;
+    rc_.received_cloud = true;
     rc_.unfinished_frame_cnt++;
-    map_empty_ = false;
-    rc_.updete_lock.unlock();
   }
 
   void updateCallback()
   {
-    if (map_empty_) {
-      static double last_print_t = now().seconds();
-      double cur_t = now().seconds();
-      if (cfg_.ros_callback_en && (cur_t - last_print_t > 1.0)) {
-        std::cout << YELLOW << " -- [ROG WARN] No point cloud input, check the topic name." << RESET
-                  << std::endl;
-        last_print_t = cur_t;
+    PointCloud cloud;
+    Pose pose;
+    builtin_interfaces::msg::Time stamp;
+    Vec3f sensor;
+    double odom_age_ms, poseStamp;
+    bool frameValid;
+    {
+      std::lock_guard<std::mutex> lock(rc_.updete_lock);
+      if (!rc_.received_cloud) {
+        RCLCPP_WARN_THROTTLE(node_logging_->get_logger(),
+          *node_clock_->get_clock(),
+          1000,
+          "[ROGMap] No point cloud input, check the topic name.");
+        return;
       }
+      if (rc_.unfinished_frame_cnt == 0) {
+        return;
+      }
+      if (rc_.unfinished_frame_cnt > 1) {
+        std::cout << YELLOW << " -- [ROG WARN] Unfinished frame cnt > 1, the map may not work in real-time"
+                  << RESET << std::endl;
+      }
+      std::swap(cloud, rc_.pc);
+      pose = rc_.pc_pose;
+      stamp = rc_.pc_stamp;
+      poseStamp = pcPoseStamp_;
+      sensor = pcSensor_;
+      frameValid = pcFrameValid_;
+      odom_age_ms = rc_.pc_odom_age_ms;
+      rc_.unfinished_frame_cnt = 0;
+    }
+
+    std::lock_guard<std::mutex> map_lock(rc_.map_rw_mutex);
+    if (isBeforeSessionBoundary(stamp)) {
       return;
     }
-    if (rc_.unfinished_frame_cnt == 0) {
-      return;
-    }
-
-    if (rc_.unfinished_frame_cnt > 1) {
-      std::cout << YELLOW << " -- [ROG WARN] Unfinished frame cnt > 1, the map may not work in real-time"
-                << RESET << std::endl;
-    }
-    static PointCloud temp_pc;
-    static Pose temp_pose;
-    static double temp_odom_age_ms{0.0};
-
-    rc_.updete_lock.lock();
-    temp_pc = rc_.pc;
-    temp_pose = rc_.pc_pose;
-    temp_odom_age_ms = rc_.pc_odom_age_ms;
-    rc_.unfinished_frame_cnt = 0;
-    rc_.updete_lock.unlock();
-
     if (performance_monitor_) {
-      performance_monitor_->recordValidCloud(temp_odom_age_ms);
+      performance_monitor_->recordValidCloud(odom_age_ms);
     }
-    updateMapInternal(temp_pc, temp_pose);
+    const auto previous = foregroundObserver_ ? query_->snapshot() : nullptr;
+    updateMapInternal(cloud, pose);
+    if (foregroundObserver_) {
+      ForegroundObservation obs;
+      auto field = query_->snapshot();
+      if (frameValid && field && field != previous && !field->field_stale && layer_) {
+        std::vector<Eigen::Vector3f> points;
+        points.reserve(cloud.size());
+        for (const auto & point : cloud) {
+          points.emplace_back(point.x, point.y, point.z);
+        }
+        obs = currentHits(points,
+          layer_->cells(),
+          dynamic_foreground_mask_,
+          localMapMinIndex().head<2>().eval(),
+          layer_->width(),
+          getResolution(),
+          cfg_.foreground_min_height_above_ground,
+          cfg_.foreground_max_height_above_ground,
+          sensor.cast<float>());
+        obs.frame = cfg_.frame_id;
+        obs.mapSequence = field->snapshot_sequence;
+      }
+      obs.stamp = rclcpp::Time(stamp).seconds();
+      obs.odomStamp = poseStamp;
+      {
+        std::lock_guard<std::mutex> lock(rc_.session_lock);
+        obs.instance = rc_.session_instance_id;
+        obs.epoch = rc_.session_epoch;
+        obs.valid = obs.valid && rc_.has_session;
+      }
+      foregroundObserver_(std::move(obs));
+    }
+    // The map and its measurement time become visible together, even on repeated draws.
+    rc_.snapshot_stamp = rclcpp::Time(stamp).nanoseconds() > 0 ? rclcpp::Time(stamp) : now();
+    if (cfg_.visualization_en && cfg_.visualization_rate > 0.0) {
+      if (rc_.viz_available) {
+        rc_.viz_available = false;
+        publishVisualizationLocked();
+      } else {
+        rc_.viz_pending = true;
+      }
+    }
+  }
+
+  rclcpp::Time visualizationStamp() const
+  {
+    return rc_.snapshot_stamp.nanoseconds() > 0 ? rc_.snapshot_stamp : now();
   }
 
   void vizCallback()
   {
-    if (!cfg_.visualization_en) {
+    std::lock_guard<std::mutex> map_lock(rc_.map_rw_mutex);
+    // Do not wait a whole extra period if a scan finishes just after a timer tick.
+    if (cfg_.ros_callback_en && !rc_.viz_pending) {
+      rc_.viz_available = true;
       return;
     }
-    if (map_empty_) {
+    rc_.viz_pending = false;
+    publishVisualizationLocked();
+  }
+
+  void publishVisualizationLocked()
+  {
+    // A withdrawn projection has no coherent grid or field for this stamp.
+    if (map_empty_ || (cfg_.prior_map_enable && cfg_.layer_en && fused_projection_mask_.empty())) {
       return;
     }
     if (!hasVisualizationSubscriber()) {
@@ -332,14 +523,12 @@ class ROGMapROS : public ROGMap
         fillLayerMaskGrid(fused_projection_mask_, grid);
         vm_.layer_value_pub->publish(grid);
       }
-      if (vm_.layer_value_dynamic_pub &&
-          vm_.layer_value_dynamic_pub->get_subscription_count() >= 1) {
+      if (vm_.layer_value_dynamic_pub && vm_.layer_value_dynamic_pub->get_subscription_count() >= 1) {
         nav_msgs::msg::OccupancyGrid grid;
         fillLayerMaskGrid(layer_->mask(), grid);
         vm_.layer_value_dynamic_pub->publish(grid);
       }
-      if (vm_.layer_value_static_pub &&
-          vm_.layer_value_static_pub->get_subscription_count() >= 1) {
+      if (vm_.layer_value_static_pub && vm_.layer_value_static_pub->get_subscription_count() >= 1) {
         nav_msgs::msg::OccupancyGrid grid;
         fillLayerMaskGrid(prior_projection_mask_, grid);
         vm_.layer_value_static_pub->publish(grid);
@@ -365,6 +554,34 @@ class ROGMapROS : public ROGMap
         nav_msgs::msg::OccupancyGrid grid;
         fillLayerGrid(types, grid);
         vm_.layer_type_pub->publish(grid);
+      }
+      if (vm_.layer_terrain_pub && vm_.layer_terrain_pub->get_subscription_count() >= 1) {
+        std::vector<uint8_t> terrain_grid(layer_->cells().size(), 0U);
+        for (size_t i = 0; i < layer_->cells().size(); ++i) {
+          switch (layer_->cells()[i].terrain) {
+          case TerrainType::UNKNOWN:
+            terrain_grid[i] = 0U;
+            break;
+          case TerrainType::FLAT_GROUND:
+            terrain_grid[i] = 15U;
+            break;
+          case TerrainType::SLOPE:
+            terrain_grid[i] = 40U;
+            break;
+          case TerrainType::TUNNEL:
+            terrain_grid[i] = 65U;
+            break;
+          case TerrainType::CLIFF_EDGE:
+            terrain_grid[i] = 90U;
+            break;
+          case TerrainType::OBSTACLE:
+            terrain_grid[i] = 100U;
+            break;
+          }
+        }
+        nav_msgs::msg::OccupancyGrid grid;
+        fillLayerGrid(terrain_grid, grid);
+        vm_.layer_terrain_pub->publish(grid);
       }
       if (vm_.layer_confidence_pub && vm_.layer_confidence_pub->get_subscription_count() >= 1) {
         std::vector<uint8_t> confidence(layer_->cells().size(), 0U);
@@ -393,6 +610,13 @@ class ROGMapROS : public ROGMap
       fillDecayCellsCloud(decay_cloud);
       vm_.decay_cells_pub->publish(decay_cloud);
     }
+    if (vm_.dynamic_foreground_pub && vm_.dynamic_foreground_pub->get_subscription_count() >= 1) {
+      vec_E<Vec3f> fg_points;
+      extractDynamicForegroundCloud(fg_points);
+      sensor_msgs::msg::PointCloud2 fg_cloud;
+      vecEVec3fToPC2(fg_points, fg_cloud);
+      vm_.dynamic_foreground_pub->publish(fg_cloud);
+    }
 
     if (cfg_.frontier_extraction_en && vm_.frontier_pub &&
         vm_.frontier_pub->get_subscription_count() >= 1) {
@@ -400,7 +624,6 @@ class ROGMapROS : public ROGMap
       boxSearch(box_min, box_max, FRONTIER, frontier_map);
       sensor_msgs::msg::PointCloud2 cloud_msg;
       vecEVec3fToPC2(frontier_map, cloud_msg);
-      cloud_msg.header.stamp = now();
       vm_.frontier_pub->publish(cloud_msg);
     }
 
@@ -448,7 +671,7 @@ class ROGMapROS : public ROGMap
         esdf_map_->getPositiveESDFPointCloud(box_min, box_max, robot_state.p.z() - 0.5, pc);
         pcl::toROSMsg(pc, cloud_msg);
         cloud_msg.header.frame_id = cfg_.visualization_frame_id;
-        cloud_msg.header.stamp = now();
+        cloud_msg.header.stamp = visualizationStamp();
         vm_.esdf_pub->publish(cloud_msg);
       }
 
@@ -463,17 +686,17 @@ class ROGMapROS : public ROGMap
 
 #ifdef ESDF_MAP_DEBUG
       esdf_map_->getESDFOccPC2(box_min, box_max, cloud_msg);
-      cloud_msg.header.stamp = now();
+      cloud_msg.header.stamp = visualizationStamp();
       vm_.esdf_occ_pub->publish(cloud_msg);
 #endif
     }
 
     if (vm_.mkr_arr_pub && vm_.mkr_arr_pub->get_subscription_count() >= 1) {
       visualization_msgs::msg::MarkerArray mkr_arr;
-      visualizeBoundingBox(
-        mkr_arr, now().seconds(), box_min, box_max, "Visualization Range", Color::Purple());
+      const double stamp = visualizationStamp().seconds();
+      visualizeBoundingBox(mkr_arr, stamp, box_min, box_max, "Visualization Range", Color::Purple());
       visualizeText(mkr_arr,
-        now().seconds(),
+        stamp,
         "Visualization Range Text",
         "Visualization Range",
         box_max + Vec3f(0, 0, 0.5),
@@ -484,9 +707,9 @@ class ROGMapROS : public ROGMap
       Vec3f local_map_max(999, 999, 999), local_map_min(-999, -999, -999);
       boundBoxByLocalMap(local_map_min, local_map_max);
       visualizeBoundingBox(
-        mkr_arr, now().seconds(), local_map_min, local_map_max, "Local Map Range", Color::Orange());
+        mkr_arr, stamp, local_map_min, local_map_max, "Local Map Range", Color::Orange());
       visualizeText(mkr_arr,
-        now().seconds(),
+        stamp,
         "Local Map Range Text",
         "Local Map Range",
         local_map_max + Vec3f(0, 0, 1.0),
@@ -495,13 +718,13 @@ class ROGMapROS : public ROGMap
         0);
 
       visualizeBoundingBox(mkr_arr,
-        now().seconds(),
+        stamp,
         raycast_data_.cache_box_min,
         raycast_data_.cache_box_max,
         "Updating Range",
         Color::Green());
       visualizeText(mkr_arr,
-        now().seconds(),
+        stamp,
         "Updating Range Text",
         "Updating Range",
         raycast_data_.cache_box_max + Vec3f(0, 0, 0.5),
@@ -509,14 +732,13 @@ class ROGMapROS : public ROGMap
         0.6,
         0);
 
-      visualizePoint(
-        mkr_arr, now().seconds(), local_map_origin_d_, Color::Red(), "Local Map Origin", 0.2, 0);
+      visualizePoint(mkr_arr, stamp, local_map_origin_d_, Color::Red(), "Local Map Origin", 0.2, 0);
 
       if (cfg_.esdf_en) {
         Vec3f esdf_box_max, esdf_box_min;
         esdf_map_->getUpdatedBbox(esdf_box_min, esdf_box_max);
         visualizeText(mkr_arr,
-          now().seconds(),
+          stamp,
           "ESDF Map Text",
           "ESDF Map",
           esdf_box_max + Vec3f(0, 0, 1.0),
@@ -524,7 +746,7 @@ class ROGMapROS : public ROGMap
           0.6,
           0);
         visualizeBoundingBox(
-          mkr_arr, now().seconds(), esdf_box_min, esdf_box_max, "ESDF Updating Range", Color::Blue());
+          mkr_arr, stamp, esdf_box_min, esdf_box_max, "ESDF Updating Range", Color::Blue());
       }
 
       for (auto & marker : mkr_arr.markers) {
@@ -539,15 +761,15 @@ class ROGMapROS : public ROGMap
     return (vm_.unknown_pub && vm_.unknown_pub->get_subscription_count() >= 1) ||
            (vm_.unknown_inf_pub && vm_.unknown_inf_pub->get_subscription_count() >= 1) ||
            (vm_.layer_value_pub && vm_.layer_value_pub->get_subscription_count() >= 1) ||
-           (vm_.layer_value_dynamic_pub &&
-            vm_.layer_value_dynamic_pub->get_subscription_count() >= 1) ||
-           (vm_.layer_value_static_pub &&
-            vm_.layer_value_static_pub->get_subscription_count() >= 1) ||
+           (vm_.layer_value_dynamic_pub && vm_.layer_value_dynamic_pub->get_subscription_count() >= 1) ||
+           (vm_.layer_value_static_pub && vm_.layer_value_static_pub->get_subscription_count() >= 1) ||
            (vm_.layer_type_pub && vm_.layer_type_pub->get_subscription_count() >= 1) ||
+           (vm_.layer_terrain_pub && vm_.layer_terrain_pub->get_subscription_count() >= 1) ||
            (vm_.layer_confidence_pub && vm_.layer_confidence_pub->get_subscription_count() >= 1) ||
            (vm_.layer_height_delta_pub && vm_.layer_height_delta_pub->get_subscription_count() >= 1) ||
            (vm_.field_pub && vm_.field_pub->get_subscription_count() >= 1) ||
            (vm_.decay_cells_pub && vm_.decay_cells_pub->get_subscription_count() >= 1) ||
+           (vm_.dynamic_foreground_pub && vm_.dynamic_foreground_pub->get_subscription_count() >= 1) ||
            (vm_.frontier_pub && vm_.frontier_pub->get_subscription_count() >= 1) ||
            (vm_.occ_pub && vm_.occ_pub->get_subscription_count() >= 1) ||
            (vm_.raw_occ_pub && vm_.raw_occ_pub->get_subscription_count() >= 1) ||
@@ -567,13 +789,13 @@ class ROGMapROS : public ROGMap
       pcl_cloud[i].z = static_cast<float>(points[i][2]);
     }
     pcl::toROSMsg(pcl_cloud, cloud);
-    cloud.header.stamp = now();
+    cloud.header.stamp = visualizationStamp();
     cloud.header.frame_id = cfg_.visualization_frame_id;
   }
 
   void fillLayerGrid(const std::vector<uint8_t> & data, nav_msgs::msg::OccupancyGrid & grid)
   {
-    grid.header.stamp = now();
+    grid.header.stamp = visualizationStamp();
     grid.header.frame_id = cfg_.visualization_frame_id;
     grid.info.resolution = static_cast<float>(layer_->resolution());
     grid.info.width = static_cast<uint32_t>(layer_->width());
@@ -623,19 +845,43 @@ class ROGMapROS : public ROGMap
       }
     }
     pcl::toROSMsg(pcl_cloud, cloud);
-    cloud.header.stamp = now();
+    cloud.header.stamp = visualizationStamp();
     cloud.header.frame_id = cfg_.visualization_frame_id;
   }
 
   void fillFieldCloud(sensor_msgs::msg::PointCloud2 & cloud)
   {
-    pcl::PointCloud<pcl::PointXYZI> pcl_cloud;
     const auto distances = field_->distances();
     const int width = field_->width();
     const int height = field_->height();
     const double resolution = field_->resolution();
     const Eigen::Vector2d origin = field_->origin();
-    pcl_cloud.reserve(distances.size());
+    // Pack XYZI directly. Older PCL versions also serialize 16 bytes of padding per point.
+    using Field = sensor_msgs::msg::PointField;
+    sensor_msgs::PointCloud2Modifier modifier(cloud);
+    modifier.setPointCloud2Fields(4,
+      "x",
+      1,
+      Field::FLOAT32,
+      "y",
+      1,
+      Field::FLOAT32,
+      "z",
+      1,
+      Field::FLOAT32,
+      "intensity",
+      1,
+      Field::FLOAT32);
+    cloud.header.stamp = visualizationStamp();
+    cloud.header.frame_id = cfg_.visualization_frame_id;
+    cloud.height = 1;
+    cloud.is_dense = true;
+    if (distances.empty()) {
+      return;
+    }
+    modifier.resize(distances.size());
+    sensor_msgs::PointCloud2Iterator<float> point(cloud, "x");
+    size_t count = 0;
     for (int y = 0; y < height; ++y) {
       for (int x = 0; x < width; ++x) {
         const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
@@ -646,17 +892,15 @@ class ROGMapROS : public ROGMap
         if (!std::isfinite(d)) {
           continue;
         }
-        pcl::PointXYZI p;
-        p.x = static_cast<float>(origin.x() + (static_cast<double>(x) + 0.5) * resolution);
-        p.y = static_cast<float>(origin.y() + (static_cast<double>(y) + 0.5) * resolution);
-        p.z = 0.0f;
-        p.intensity = static_cast<float>(d);
-        pcl_cloud.push_back(p);
+        point[0] = static_cast<float>(origin.x() + (static_cast<double>(x) + 0.5) * resolution);
+        point[1] = static_cast<float>(origin.y() + (static_cast<double>(y) + 0.5) * resolution);
+        point[2] = 0.0f;
+        point[3] = static_cast<float>(d);
+        ++point;
+        ++count;
       }
     }
-    pcl::toROSMsg(pcl_cloud, cloud);
-    cloud.header.stamp = now();
-    cloud.header.frame_id = cfg_.visualization_frame_id;
+    modifier.resize(count);
   }
 
   void fillDecayCellsCloud(sensor_msgs::msg::PointCloud2 & cloud)
@@ -665,8 +909,8 @@ class ROGMapROS : public ROGMap
     pcl_cloud.reserve(active_ids_.size());
     const double now_s = now().seconds();
     for (const int hash_id : active_ids_) {
-      if (hash_id < 0 || hash_id >= static_cast<int>(occupancy_buffer_.size()) || !active_flags_[hash_id] ||
-          !isOccupied(occupancy_buffer_[hash_id])) {
+      if (hash_id < 0 || hash_id >= static_cast<int>(occupancy_buffer_.size()) || active_flags_.empty() ||
+          !active_flags_[hash_id] || !isOccupiedQ(occupancy_buffer_[hash_id])) {
         continue;
       }
       Vec3f pos;
@@ -675,11 +919,13 @@ class ROGMapROS : public ROGMap
       p.x = static_cast<float>(pos.x());
       p.y = static_cast<float>(pos.y());
       p.z = static_cast<float>(pos.z());
-      p.intensity = static_cast<float>(std::max(0.0, now_s - static_cast<double>(last_hit_time_[hash_id])));
+      const float hit_rel = last_hit_time_rel_[hash_id];
+      const double hit_abs = (hit_rel > 0.0f) ? (time_epoch_ + static_cast<double>(hit_rel - 1.0f)) : 0.0;
+      p.intensity = static_cast<float>(std::max(0.0, now_s - hit_abs));
       pcl_cloud.push_back(p);
     }
     pcl::toROSMsg(pcl_cloud, cloud);
-    cloud.header.stamp = now();
+    cloud.header.stamp = visualizationStamp();
     cloud.header.frame_id = cfg_.visualization_frame_id;
   }
 
@@ -689,7 +935,9 @@ class ROGMapROS : public ROGMap
     const rclcpp::QoS qos(rclcpp::QoS(1).best_effort().keep_last(1).durability_volatile());
 
     if (cfg_.prior_map_enable) {
-      prior_map_ = loadPriorMap(cfg_.prior_map_yaml_path, cfg_.prior_map_pgm_path);
+      if (!prior_map_.loaded) {
+        prior_map_ = loadPriorMap(cfg_.prior_map_yaml_path, cfg_.prior_map_pgm_path);
+      }
       RCLCPP_INFO(node_logging_->get_logger(),
         "[ROGMap] loaded prior map %dx%d at %.3f m/cell in frame '%s'",
         prior_map_.width,
@@ -729,10 +977,12 @@ class ROGMapROS : public ROGMap
       vm_.layer_height_delta_pub = pubs.layer_height_delta_pub;
       vm_.field_pub = pubs.field_pub;
       vm_.decay_cells_pub = pubs.decay_cells_pub;
+      vm_.dynamic_foreground_pub = pubs.dynamic_foreground_pub;
       vm_.layer_value_pub = pubs.layer_value_pub;
       vm_.layer_value_dynamic_pub = pubs.layer_value_dynamic_pub;
       vm_.layer_value_static_pub = pubs.layer_value_static_pub;
       vm_.layer_type_pub = pubs.layer_type_pub;
+      vm_.layer_terrain_pub = pubs.layer_terrain_pub;
       vm_.layer_confidence_pub = pubs.layer_confidence_pub;
       vm_.mkr_arr_pub = pubs.mkr_arr_pub;
     }
@@ -749,24 +999,43 @@ class ROGMapROS : public ROGMap
       rc_.cloud_sub = createSubscription<sensor_msgs::msg::PointCloud2>(
         cfg_.cloud_topic,
         rclcpp::SensorDataQoS().keep_last(1),
-        [this](sensor_msgs::msg::PointCloud2::UniquePtr msg) { this->cloudCallback(std::move(msg)); },
+        [this](sensor_msgs::msg::PointCloud2::UniquePtr msg) {
+          this->cloudCallback(std::move(msg));
+        },
         so);
       rc_.update_cbk_group = createCallbackGroup(rclcpp::CallbackGroupType::MutuallyExclusive);
       rc_.update_timer = createWallTimer(std::chrono::milliseconds(cfg_.update_period_ms),
         std::bind(&ROGMapROS::updateCallback, this),
         rc_.update_cbk_group);
+      rc_.session_cbk_group = createCallbackGroup(rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::SubscriptionOptions session_so;
+      session_so.callback_group = rc_.session_cbk_group;
+      rc_.session_sub = createSubscription<ros_interfaces::msg::LioSession>(
+        "/point_lio/session",
+        rclcpp::QoS(1).reliable().transient_local(),
+        std::bind(&ROGMapROS::sessionCallback, this, std::placeholders::_1),
+        session_so);
     }
   }
 
 public:
   typedef shared_ptr<ROGMapROS> Ptr;
 
+  // Observer only queues data. It must never call back into the map.
+  void setForegroundObserver(std::function<void(ForegroundObservation)> observer)
+  {
+    std::lock_guard<std::mutex> lock(rc_.map_rw_mutex);
+    foregroundObserver_ = std::move(observer);
+  }
+
   ROGMapROS(const rclcpp_lifecycle::LifecycleNode::SharedPtr nh,
     const rog_map::Config & cfg,
-    const std::shared_ptr<tf2_ros::Buffer> & tf = nullptr)
+    const std::shared_ptr<tf2_ros::Buffer> & tf = nullptr,
+    PriorMapData prior = {})
   : lifecycle_nh_(nh), tf_(tf)
   {
     bindNode(lifecycle_nh_);
+    prior_map_ = std::move(prior);
     cfg_ = cfg;
     initializeRos();
   }
@@ -781,10 +1050,29 @@ public:
     initializeRos();
   }
 
-  std::shared_ptr<rog_map::MapQueryInterface> queryInterface() const
+  bool usesPriorMap() const { return cfg_.prior_map_enable; }
+
+  // Serialize with cloud updates and visualization. Keep the live evidence,
+  // but expose no distances until the next fusion with the new prior.
+  void replacePriorMap(PriorMapData prior)
   {
-    return getQueryInterface();
+    std::lock_guard<std::mutex> lock(rc_.map_rw_mutex);
+    if (foregroundObserver_) {
+      foregroundObserver_({});
+    }
+    prior_map_ = std::move(prior);
+    invalidatePriorMapTransform(prior_map_);
+    fused_projection_mask_.clear();
+    fused_projection_values_.clear();
+    prior_projection_mask_.clear();
+    prior_dilated_mask_.clear();
+    trail_prior_mask_.clear();
+    dynamic_foreground_mask_.clear();
+    field_stale_ = true;
+    query_->update(nullptr, nullptr);
   }
+
+  std::shared_ptr<rog_map::MapQueryInterface> queryInterface() const { return getQueryInterface(); }
 
 private:
   static void visualizeBoundingBox(visualization_msgs::msg::MarkerArray & mkrarr,
@@ -816,7 +1104,7 @@ private:
     line_strip.scale.x = size_x;
 
     line_strip.color = color;
-    line_strip.color.a = alpha;  //不透明度，设0则全透明
+    line_strip.color.a = alpha;  // 不透明度，设0则全透明
     geometry_msgs::msg::Point p[8];
 
     // vis_pos_world是目标物的坐标
@@ -848,7 +1136,7 @@ private:
     for (int i = 0; i < 8; i++) {
       line_strip.points.push_back(p[i]);
     }
-    //为了保证矩形框的八条边都存在：
+    // 为了保证矩形框的八条边都存在：
     line_strip.points.push_back(p[0]);
     line_strip.points.push_back(p[3]);
     line_strip.points.push_back(p[2]);

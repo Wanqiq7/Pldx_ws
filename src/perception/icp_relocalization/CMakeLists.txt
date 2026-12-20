@@ -26,15 +26,39 @@ find_package(pcl_conversions REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
+find_package(ros_interfaces REQUIRED)
 find_package(OpenMP REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_path(NANOFLANN_INCLUDE_DIR nanoflann.hpp REQUIRED)
 
 include_directories(${OpenMP_INCLUDE_DIRS})
 include_directories(${EIGEN3_INCLUDE_DIR})
+include_directories(${NANOFLANN_INCLUDE_DIR})
 
 include_directories(include)
 
-# GICP Filter Library
+# V2 Localization Backend Core Library (non-ROS)
+add_library(localization_backend_core
+  src/se3_math.cpp
+  src/scan_context.cpp
+  src/point_to_plane_registration.cpp
+  src/pose_filter.cpp
+  src/localization_state_machine.cpp
+  src/global_relocalizer.cpp
+  src/frame_history.cpp
+)
+target_include_directories(localization_backend_core PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  ${NANOFLANN_INCLUDE_DIR}
+)
+target_link_libraries(localization_backend_core
+  ${PCL_LIBRARIES}
+  ${EIGEN3_LIBRARIES}
+  OpenMP::OpenMP_CXX
+)
+
+# GICP Filter Library (legacy compatibility)
 add_library(gicp_filter src/gicp_filter.cpp)
 target_include_directories(gicp_filter PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -46,19 +70,21 @@ target_link_libraries(gicp_filter
   OpenMP::OpenMP_CXX
 )
 
-# GICP Node Executable (ROS Wrapper)
+# Independent Localization Backend Executable (ROS Wrapper)
 add_executable(gicp_node src/gicp_node.cpp src/gicp_ros_interface.cpp src/gicp_utils.cpp)
 ament_target_dependencies(gicp_node
   rclcpp
   std_srvs
+  std_msgs
   sensor_msgs
   nav_msgs
   geometry_msgs
   tf2_ros
   tf2_eigen
   pcl_conversions
+  ros_interfaces
 )
-target_link_libraries(gicp_node gicp_filter)
+target_link_libraries(gicp_node localization_backend_core gicp_filter)
 
 add_executable(pcd_sanitize_tool src/pcd_sanitize_tool.cpp)
 target_link_libraries(pcd_sanitize_tool ${PCL_LIBRARIES})
@@ -77,9 +103,9 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
-# Install the library
+# Install the libraries
 install(
-  TARGETS gicp_filter
+  TARGETS localization_backend_core gicp_filter
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
@@ -98,6 +124,9 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_gicp_tf rclcpp sensor_msgs nav_msgs geometry_msgs
     tf2_ros tf2_eigen pcl_conversions)
   target_link_libraries(test_gicp_tf gicp_filter)
+
+  ament_add_gtest(test_localization_v2 test/test_localization_v2.cpp)
+  target_link_libraries(test_localization_v2 localization_backend_core)
 endif()
 
 ament_package()

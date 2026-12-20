@@ -238,6 +238,10 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
       0.0f, 0.0f, 0.0f;
     new_track.position = new_track.state.head<2>();
     new_track.covariance = Eigen::Matrix<float, 6, 6>::Identity();
+    // The first position is the measurement itself. Only its derivatives
+    // are unobserved. Report the same uncertainty on the first snapshot.
+    new_track.covariance(0, 0) = r_pos_x;
+    new_track.covariance(1, 1) = r_pos_y;
     new_track.covariance(2, 2) = 4.0f;
     new_track.covariance(3, 3) = 4.0f;
     new_track.covariance(4, 4) = 4.0f;
@@ -250,6 +254,7 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
     tracked_objects_.push_back(new_track);
 
     current_objects[obj_idx].track_id = new_track.id;
+    current_objects[obj_idx].covariance = new_track.covariance.topLeftCorner<2, 2>();
     current_objects[obj_idx].vx = 0.0f;
     current_objects[obj_idx].vy = 0.0f;
     current_objects[obj_idx].speed = 0.0f;

@@ -99,9 +99,8 @@ void CounterMap::updateGridCounter(const Vec3f & pos, const GridType & from_type
    * when occ_cnt > 0, this grid is considered to be occupied
    * when unk_cnt > sub_grid_num * unk_ratio, this grid is considered to be unknown?
    * */
-  TimeConsuming update_t("updateGridCounter", false);
   map_empty_ = false;
-  Vec3i id_l, id_g;
+  Vec3i id_g;
   posToGlobalIndex(pos, id_g);
 
 #ifdef COUNTER_MAP_DEBUG
@@ -113,7 +112,7 @@ void CounterMap::updateGridCounter(const Vec3f & pos, const GridType & from_type
     throw std::runtime_error(" -- [InfMap]: From type is equal to to type.");
   }
 #endif
-  const int addr = getHashIndexFromGlobalIndex(id_g);
+  const int addr = fastHashFromGlobalIndex(id_g.x(), id_g.y(), id_g.z());
 
   GridType counter_cell_from_type = getGridType(addr);
   /* Update the counter map */

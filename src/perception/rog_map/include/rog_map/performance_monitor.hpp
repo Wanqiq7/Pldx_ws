@@ -79,6 +79,12 @@ struct RuntimeStats
   double projection_ambiguous_occupied_count{0.0};
   double projection_empty_column_count{0.0};
   double projection_insufficient_observation_count{0.0};
+  double terrain_flat_count{0.0};
+  double terrain_slope_count{0.0};
+  double terrain_tunnel_count{0.0};
+  double terrain_cliff_count{0.0};
+  double terrain_obstacle_count{0.0};
+  double dynamic_foreground_count{0.0};
   std::string projection_refresh_reason{"none"};
   double layer_mask_changed{0.0};
   double mask_sequence{0.0};
@@ -145,14 +151,14 @@ public:
   class ScopedTimer
   {
   public:
-    ScopedTimer(PerformanceMonitor * monitor, double RuntimeStats::*field);
+    ScopedTimer(PerformanceMonitor * monitor, double RuntimeStats::* field);
     ~ScopedTimer();
     ScopedTimer(const ScopedTimer &) = delete;
     ScopedTimer & operator=(const ScopedTimer &) = delete;
 
   private:
     PerformanceMonitor * monitor_{nullptr};
-    double RuntimeStats::*field_{nullptr};
+    double RuntimeStats::* field_{nullptr};
     std::chrono::steady_clock::time_point start_{};
   };
 
@@ -166,7 +172,7 @@ public:
   const RuntimeStats & stats() const { return stats_; }
   void resetStats() { stats_ = RuntimeStats{}; }
 
-  ScopedTimer scoped(double RuntimeStats::*field) { return ScopedTimer(this, field); }
+  ScopedTimer scoped(double RuntimeStats::* field) { return ScopedTimer(this, field); }
 
   void recordCloudCallback(double stamp, double points, double queue_delay_ms, double convert_time_ms);
   void recordCloudConvertTime(double convert_time_ms);
@@ -190,7 +196,7 @@ private:
     double update_count{0.0};
   };
 
-  void addElapsed(double RuntimeStats::*field, double elapsed_ms);
+  void addElapsed(double RuntimeStats::* field, double elapsed_ms);
   void writeDetailedHeader();
   void writeSummaryHeader();
   void writeDetailedRow(const RuntimeStats & stats);

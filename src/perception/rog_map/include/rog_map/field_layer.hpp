@@ -6,6 +6,8 @@
 #include <mutex>
 #include <vector>
 
+#include <rog_map/esdf_utils.hpp>
+
 namespace rog_map {
 
 enum class InterpolationMode
@@ -72,6 +74,11 @@ private:
 
   mutable std::mutex mutex_;
   std::vector<double> dist_m_;
+  std::vector<double> work_dist_m_;
+  std::vector<uint8_t> inv_mask_;
+  std::vector<float> dist_sq_pos_;
+  std::vector<float> dist_sq_neg_;
+  EDTScratch edt_scratch_;
   int width_{0};
   int height_{0};
   double resolution_{0.0};

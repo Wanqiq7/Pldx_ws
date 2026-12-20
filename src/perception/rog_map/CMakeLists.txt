@@ -26,11 +26,11 @@ find_package(OpenMP)
 
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
-find_package(nav2_util REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(ros_interfaces REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(tf2 REQUIRED)
@@ -68,11 +68,11 @@ target_include_directories(${library_name}
 ament_target_dependencies(${library_name}
         rclcpp
         rclcpp_lifecycle
-        nav2_util
         std_msgs
         sensor_msgs
         geometry_msgs
         nav_msgs
+        ros_interfaces
         visualization_msgs
         pcl_conversions
         tf2
@@ -108,16 +108,34 @@ ament_export_libraries(${library_name})
 ament_export_dependencies(
         rclcpp
         rclcpp_lifecycle
-        nav2_util
         std_msgs
         sensor_msgs
         geometry_msgs
         nav_msgs
+        ros_interfaces
         visualization_msgs
         pcl_conversions
         tf2
         tf2_ros
         yaml_cpp_vendor
 )
+
+if(BUILD_TESTING)
+        find_package(ament_cmake_gtest REQUIRED)
+        ament_add_gtest(test_current_hits test/test_current_hits.cpp)
+        target_link_libraries(test_current_hits ${library_name})
+        ament_add_gtest(test_field_centres test/test_field_centres.cpp)
+        target_link_libraries(test_field_centres ${library_name})
+        ament_add_gtest(test_rog_map_visualization test/test_rog_map_visualization.cpp)
+        if(TARGET test_rog_map_visualization)
+                target_link_libraries(test_rog_map_visualization ${library_name})
+        endif()
+        ament_add_gtest(test_rog_map_v2_terrain
+                test/test_rog_map_v2_terrain.cpp
+        )
+        if(TARGET test_rog_map_v2_terrain)
+                target_link_libraries(test_rog_map_v2_terrain ${library_name})
+        endif()
+endif()
 
 ament_package()

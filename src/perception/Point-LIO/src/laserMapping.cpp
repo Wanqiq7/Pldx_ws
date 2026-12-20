@@ -32,7 +32,11 @@
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <map>
 #include <optional>
+#include <ros_interfaces/msg/lio_session.hpp>
 #include <ros_interfaces/msg/yaw_joint_state.hpp>
+#include <ros_interfaces/reset_transaction_cache.hpp>
+#include <ros_interfaces/srv/inject_lio_drift.hpp>
+#include <ros_interfaces/srv/reset_lio_frontend.hpp>
 #include <stdexcept>
 #include <tf2_ros/static_transform_broadcaster.h>
 
@@ -165,6 +169,7 @@ public:
   void enqueue(const nav_msgs::msg::Odometry & imu);
   void reset();
   bool ownsTf() const;
+  Eigen::Vector3d initialArm() const;
 
 private:
   struct Impl;
@@ -219,6 +224,7 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
     if (!enabled) {
       return;
     }
+    rotatingStart = node.declare_parameter("chassis.rotating_start", false);
     publishTf = node.declare_parameter("chassis.publish_tf", true);
     world = node.declare_parameter<std::string>("chassis.world_frame", "camera_init");
     base = node.declare_parameter<std::string>("chassis.base_frame", "base_link");
@@ -455,7 +461,7 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
   }
 
   static constexpr size_t maxPending = 2000, maxBatch = 64;
-  bool enabled{false}, publishTf{false};
+  bool enabled{false}, publishTf{false}, rotatingStart{false};
   std::atomic<bool> stopped{false};
   rclcpp::Logger logger;
   rclcpp::Clock::SharedPtr clock;
@@ -501,6 +507,14 @@ void ChassisOutput::enqueue(const nav_msgs::msg::Odometry & imu)
 void ChassisOutput::reset()
 {
   impl_->reset();
+}
+
+Eigen::Vector3d ChassisOutput::initialArm() const
+{
+  if (!impl_->rotatingStart)
+    return Eigen::Vector3d::Zero();
+  const auto & g = impl_->geometry;
+  return g.imuRotation.conjugate() * g.imuTranslation;
 }
 
 bool ChassisOutput::ownsTf() const
@@ -997,9 +1011,9 @@ template <typename T> void set_posestamp(T & out)
 // 发布里程计话题
 void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr & pubOdomAftMapped,
   std::shared_ptr<tf2_ros::TransformBroadcaster> & tf_br,
-  point_lio::ChassisOutput & chassisOutput)
+  point_lio::ChassisOutput & chassisOutput,
+  point_lio::SensorTimeRateLimiter & odom_rate_limiter)
 {
-  static point_lio::SensorTimeRateLimiter odom_rate_limiter;
   const double odom_sensor_time = publish_odometry_without_downsample ? time_current : lidar_end_time;
   if (!odom_rate_limiter.should_publish(odom_sensor_time, orig_odom_freq)) {
     return;
@@ -1099,9 +1113,10 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     odomAftMapped.twist.twist.angular.z = kf_output.x_.omg(2);
   } else {
     set_twist_linear_from_kf(kf_input);
-    odomAftMapped.twist.twist.angular.x = angvel_avr(0);
-    odomAftMapped.twist.twist.angular.y = angvel_avr(1);
-    odomAftMapped.twist.twist.angular.z = angvel_avr(2);
+    const V3D omega = input_in.gyro - kf_input.x_.bg;
+    odomAftMapped.twist.twist.angular.x = omega(0);
+    odomAftMapped.twist.twist.angular.y = omega(1);
+    odomAftMapped.twist.twist.angular.z = omega(2);
   }
 
   pubOdomAftMapped->publish(odomAftMapped);
@@ -1263,6 +1278,7 @@ private:
     }
     sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(imu_topic, rclcpp::SensorDataQoS(), imu_cbk);
     pub_laser_cloud_full_res_ = create_publisher<sensor_msgs::msg::PointCloud2>("cloud_registered", 20);
+    full_cloud_hz_ = declare_parameter("publish.full_cloud_hz", 0.);
     pub_laser_cloud_full_world_ = create_publisher<sensor_msgs::msg::PointCloud2>(
       "/cloud_registered_full", rclcpp::SensorDataQoS().keep_last(1));
     pub_laser_cloud_full_res_body_ =
@@ -1272,6 +1288,35 @@ private:
     pub_path_ = create_publisher<nav_msgs::msg::Path>("path", 20);
     tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(*this);
     chassisOutput_ = std::make_unique<ChassisOutput>(*this, tf_broadcaster_);
+
+    reset_service_name_ = declare_parameter<std::string>("reset.service_name", "/point_lio/reset");
+    session_topic_name_ = declare_parameter<std::string>("reset.session_topic", "/point_lio/session");
+    online_reset_imu_init_count_ = declare_parameter<int>("reset.online_imu_init_count", 30);
+    if (online_reset_imu_init_count_ < 1) {
+      online_reset_imu_init_count_ = 30;
+    }
+    allow_drift_injection_ = declare_parameter<bool>("debug.allow_drift_injection", false);
+    inject_drift_service_name_ =
+      declare_parameter<std::string>("debug.inject_drift_service", "/point_lio/inject_drift");
+
+    service_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    pub_session_ = create_publisher<ros_interfaces::msg::LioSession>(
+      session_topic_name_, rclcpp::QoS(1).reliable().transient_local());
+    reset_srv_ = create_service<ros_interfaces::srv::ResetLioFrontend>(reset_service_name_,
+      std::bind(&LaserMappingNode::handleResetRequest, this, std::placeholders::_1, std::placeholders::_2),
+      rclcpp::ServicesQoS(),
+      service_cb_group_);
+    if (allow_drift_injection_) {
+      inject_drift_srv_ = create_service<ros_interfaces::srv::InjectLioDrift>(inject_drift_service_name_,
+        std::bind(
+          &LaserMappingNode::handleInjectDriftRequest, this, std::placeholders::_1, std::placeholders::_2),
+        rclcpp::ServicesQoS(),
+        service_cb_group_);
+      RCLCPP_WARN(get_logger(),
+        "[Point-LIO] Diagnostic drift injection service ENABLED on %s",
+        inject_drift_service_name_.c_str());
+    }
+    publishSession("startup", 0.0);
   }
 
   void startWorker()
@@ -1283,17 +1328,280 @@ private:
   void stopWorker()
   {
     running_.store(false);
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      control_cv_.notify_all();
+    }
     sig_buffer.notify_all();
     if (worker_thread_.joinable()) {
       worker_thread_.join();
     }
   }
 
+  void publishSession(const std::string & reason, double boundary_stamp_sec)
+  {
+    if (!pub_session_) {
+      return;
+    }
+    ros_interfaces::msg::LioSession msg;
+    msg.instance_id = reset_cache_.frontendInstanceId();
+    msg.epoch = current_epoch_.load();
+    msg.reset_generation = reset_cache_.resetGeneration();
+    msg.boundary_stamp = get_ros_time(std::max(0.0, boundary_stamp_sec));
+    msg.reason = reason;
+    pub_session_->publish(msg);
+  }
+
+  void handleResetRequest(const std::shared_ptr<ros_interfaces::srv::ResetLioFrontend::Request> request,
+    std::shared_ptr<ros_interfaces::srv::ResetLioFrontend::Response> response)
+  {
+    const auto begin_result = reset_cache_.begin(*request, current_epoch_.load(), response.get());
+    if (begin_result == ros_interfaces::ResetTransactionCache::BeginResult::Responded) {
+      return;
+    }
+
+    std::shared_ptr<PendingReset> pending = std::make_shared<PendingReset>();
+    pending->target_epoch = request->target_epoch;
+    pending->reason = request->reason.empty() ? "backend_requested_reset" : request->reason;
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      pending_reset_ = pending;
+    }
+    sig_buffer.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(control_mutex_);
+      control_cv_.wait_for(lock, std::chrono::seconds(3), [&] {
+        return pending->done || !running_.load();
+      });
+    }
+
+    ros_interfaces::srv::ResetLioFrontend::Response terminal;
+    if (pending->done && pending->succeeded) {
+      terminal.outcome = ros_interfaces::srv::ResetLioFrontend::Response::COMPLETED;
+      terminal.message = "Point-LIO online reset completed";
+      terminal.current_epoch = current_epoch_.load();
+      terminal.boundary_stamp = get_ros_time(std::max(0.0, pending->boundary_stamp));
+      reset_cache_.finish(*request, std::move(terminal), response.get());
+      publishSession(pending->reason, pending->boundary_stamp);
+    } else {
+      terminal.outcome = ros_interfaces::srv::ResetLioFrontend::Response::INDETERMINATE;
+      terminal.message = "Point-LIO reset timed out or node stopped before completion";
+      terminal.current_epoch = current_epoch_.load();
+      terminal.boundary_stamp = get_ros_time(std::max(0.0, pending->boundary_stamp));
+      reset_cache_.finish(*request, std::move(terminal), response.get());
+    }
+  }
+
+  void handleInjectDriftRequest(const std::shared_ptr<ros_interfaces::srv::InjectLioDrift::Request> request,
+    std::shared_ptr<ros_interfaces::srv::InjectLioDrift::Response> response)
+  {
+    if (!allow_drift_injection_) {
+      response->success = false;
+      response->message = "Drift injection disabled";
+      return;
+    }
+    auto pending = std::make_shared<PendingDrift>();
+    pending->dx = request->dx;
+    pending->dy = request->dy;
+    pending->dz = request->dz;
+    pending->dyaw = request->dyaw;
+    pending->corrupt_map = request->corrupt_map;
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      pending_drift_ = pending;
+    }
+    sig_buffer.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(control_mutex_);
+      control_cv_.wait_for(lock, std::chrono::seconds(2), [&] {
+        return pending->done || !running_.load();
+      });
+    }
+    response->success = pending->done && pending->succeeded;
+    response->message = pending->message;
+  }
+
+  double performCleanReset(uint64_t new_epoch, const std::string & reason)
+  {
+    const double sensor_boundary = clear_sensor_buffers_for_reset();
+    const double boundary = std::max({sensor_boundary, last_proc_time_, lidar_end_time, time_current, 0.0});
+    RCLCPP_WARN(LOGGER,
+      "[Point-LIO] Executing online reset -> epoch=%llu, boundary=%.6f, reason=%s",
+      static_cast<unsigned long long>(new_epoch),
+      boundary,
+      reason.c_str());
+
+    chassisOutput_->reset();
+    p_imu->Reset(online_reset_imu_init_count_);
+    Measures.imu.clear();
+    Measures.lidar.reset();
+    feats_undistort.reset(new PointCloudXYZI());
+    init_feats_world.reset(new PointCloudXYZI());
+
+    state_in = state_input();
+    state_in.gravity << VEC_FROM_ARRAY(gravity);
+    state_in.offset_R_L_I = Lidar_R_wrt_IMU;
+    state_in.offset_T_L_I = Lidar_T_wrt_IMU;
+    kf_input.x_ = state_in;
+    kf_input.init_dyn_share_modified_2h(get_f_input, df_dx_input, h_model_input);
+    kf_input.change_P(P_init_);
+
+    state_out = state_output();
+    state_out.gravity << VEC_FROM_ARRAY(gravity);
+    state_out.offset_R_L_I = Lidar_R_wrt_IMU;
+    state_out.offset_T_L_I = Lidar_T_wrt_IMU;
+    kf_output.x_ = state_out;
+    kf_output.init_dyn_share_modified_3h(get_f_output, df_dx_output, h_model_output, h_model_IMU_output);
+    kf_output.change_P(P_init_output_);
+    memset(point_selected_surf, true, sizeof(point_selected_surf));
+    Nearest_Points.clear();
+
+    flg_first_scan = true;
+    is_first_frame = true;
+    flg_reset = false;
+    init_map = false;
+    sleep_time = 0;
+    first_imu_time = 0.0;
+    time_current = 0.0;
+    time_update_last = 0.0;
+    time_predict_last_const = 0.0;
+    t_last = 0.0;
+    last_proc_time_ = -1.0;
+    startup_frame_cnt_ = 0;
+
+    full_cloud_queue.clear();
+    has_full_cloud_anchor = false;
+    full_cloud_world->clear();
+    full_cloud_dropped_points_this_scan = 0;
+
+    ivox_.reset(new IVoxType(ivox_options_));
+    global_map_ptr->clear();
+    path.poses.clear();
+    odom_rate_limiter_.reset();
+    cloud_rate_limiter_.reset();
+    current_epoch_.store(new_epoch);
+    return boundary;
+  }
+
+  void processPendingControlRequests()
+  {
+    std::shared_ptr<PendingReset> reset_req;
+    std::shared_ptr<PendingDrift> drift_req;
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      reset_req.swap(pending_reset_);
+      drift_req.swap(pending_drift_);
+    }
+
+    if (reset_req) {
+      reset_req->boundary_stamp = performCleanReset(reset_req->target_epoch, reset_req->reason);
+      reset_req->succeeded = true;
+      {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        reset_req->done = true;
+      }
+      control_cv_.notify_all();
+    }
+
+    if (drift_req) {
+      if (!init_map || !p_imu->after_imu_init_) {
+        drift_req->succeeded = false;
+        drift_req->message = "Point-LIO not initialized yet";
+      } else {
+        const Eigen::Matrix3d R_drift =
+          Eigen::AngleAxisd(drift_req->dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        const Eigen::Vector3d t_drift(drift_req->dx, drift_req->dy, drift_req->dz);
+        if (!use_imu_as_input) {
+          kf_output.x_.pos += t_drift;
+          const M3D R_cur = kf_output.x_.rot;
+          kf_output.x_.rot = M3D(R_drift * R_cur);
+          kf_output.x_.vel = R_drift * kf_output.x_.vel;
+        } else {
+          kf_input.x_.pos += t_drift;
+          const M3D R_cur = kf_input.x_.rot;
+          kf_input.x_.rot = M3D(R_drift * R_cur);
+          kf_input.x_.vel = R_drift * kf_input.x_.vel;
+        }
+        has_full_cloud_anchor = false;
+        full_cloud_queue.clear();
+        if (drift_req->corrupt_map && feats_down_world && !feats_down_world->empty()) {
+          // Shift and rotate current world points into ivox to simulate smeared local map drift.
+          PointVector drifted_points;
+          drifted_points.reserve(feats_down_world->size());
+          for (const auto & pt : feats_down_world->points) {
+            PointType dp = pt;
+            const Eigen::Vector3d p(pt.x, pt.y, pt.z);
+            const Eigen::Vector3d p_new = R_drift * p + t_drift;
+            dp.x = static_cast<float>(p_new.x());
+            dp.y = static_cast<float>(p_new.y());
+            dp.z = static_cast<float>(p_new.z());
+            drifted_points.push_back(dp);
+          }
+          ivox_->AddPoints(drifted_points);
+        }
+        RCLCPP_WARN(LOGGER,
+          "[Point-LIO] Injected drift: dx=%.3f dy=%.3f dz=%.3f dyaw=%.3f rad (corrupt_map=%s)",
+          drift_req->dx,
+          drift_req->dy,
+          drift_req->dz,
+          drift_req->dyaw,
+          drift_req->corrupt_map ? "true" : "false");
+        drift_req->succeeded = true;
+        drift_req->message = "Drift injected into active Point-LIO state";
+      }
+      {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        drift_req->done = true;
+      }
+      control_cv_.notify_all();
+    }
+  }
+
   void processingLoop();
+
+  struct PendingReset
+  {
+    uint64_t target_epoch{0};
+    std::string reason;
+    double boundary_stamp{0.0};
+    bool succeeded{false};
+    bool done{false};
+  };
+
+  struct PendingDrift
+  {
+    double dx{0.0};
+    double dy{0.0};
+    double dz{0.0};
+    double dyaw{0.0};
+    bool corrupt_map{false};
+    bool succeeded{false};
+    bool done{false};
+    std::string message;
+  };
 
   std::atomic_bool running_{false};
   std::thread worker_thread_;
+  std::mutex control_mutex_;
+  std::condition_variable control_cv_;
+  std::shared_ptr<PendingReset> pending_reset_;
+  std::shared_ptr<PendingDrift> pending_drift_;
+  std::atomic<uint64_t> current_epoch_{0};
+  ros_interfaces::ResetTransactionCache reset_cache_{32};
+  point_lio::SensorTimeRateLimiter odom_rate_limiter_, cloud_rate_limiter_;
+  double full_cloud_hz_{};
+  std::string reset_service_name_{"/point_lio/reset"};
+  std::string session_topic_name_{"/point_lio/session"};
+  std::string inject_drift_service_name_{"/point_lio/inject_drift"};
+  int online_reset_imu_init_count_{30};
+  bool allow_drift_injection_{false};
 
+  rclcpp::CallbackGroup::SharedPtr service_cb_group_;
+  rclcpp::Publisher<ros_interfaces::msg::LioSession>::SharedPtr pub_session_;
+  rclcpp::Service<ros_interfaces::srv::ResetLioFrontend>::SharedPtr reset_srv_;
+  rclcpp::Service<ros_interfaces::srv::InjectLioDrift>::SharedPtr inject_drift_srv_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr icp_client_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl_pc_;
   rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
@@ -1323,6 +1631,7 @@ void LaserMappingNode::processingLoop()
   while (rclcpp::ok() && running_.load()) {
     if (flg_exit)
       break;
+    processPendingControlRequests();
     if (sync_packages(Measures)) {
       const bool statistics_enabled = RuntimeStatistics::instance().enabled();
       const auto process_wall_start =
@@ -1368,32 +1677,9 @@ void LaserMappingNode::processingLoop()
 
       last_proc_time_ = Measures.lidar_beg_time;
       if (flg_reset) {
-        RCLCPP_WARN(LOGGER, "reset when rosbag play back");
-        chassisOutput_->reset();
-        p_imu->Reset();
-        feats_undistort.reset(new PointCloudXYZI());
-        if (use_imu_as_input) {
-          // state_in = kf_input.get_x();
-          state_in = state_input();
-          kf_input.change_P(P_init_);
-        } else {
-          // state_out = kf_output.get_x();
-          state_out = state_output();
-          kf_output.change_P(P_init_output_);
-        }
-        flg_first_scan = true;
-        is_first_frame = true;
-        flg_reset = false;
-        init_map = false;
-        full_cloud_queue.clear();
-        has_full_cloud_anchor = false;
-        full_cloud_world->clear();
-        full_cloud_dropped_points_this_scan = 0;
-
-        {
-          ivox_.reset(new IVoxType(ivox_options_));
-        }
-        global_map_ptr->clear();
+        performCleanReset(current_epoch_.load() + 1, "rosbag_loopback");
+        publishSession("rosbag_loopback", std::max(0.0, Measures.lidar_beg_time));
+        continue;
       }
 
       if (flg_first_scan) {
@@ -1466,8 +1752,18 @@ void LaserMappingNode::processingLoop()
       {
         if (!p_imu->imu_need_init_) {
           V3D tmp_gravity;
+          // A stationary chassis can carry an already spinning lidar. Both
+          // the mean angular rate and the lever arm are in the IMU frame.
+          const V3D arm = chassisOutput_->initialArm();
+          const V3D arm_acc = p_imu->initialArmAcceleration(arm);
           if (imu_en) {
-            tmp_gravity = -p_imu->mean_acc / p_imu->mean_acc.norm() * G_m_s2;
+            const V3D stationary_acc = p_imu->mean_acc - arm_acc;
+            const double acc_mag = stationary_acc.norm();
+            if (std::isfinite(acc_mag) && acc_mag > 1.0e-3) {
+              tmp_gravity = -stationary_acc / acc_mag * G_m_s2;
+            } else {
+              tmp_gravity << VEC_FROM_ARRAY(gravity_init);
+            }
           } else {
             tmp_gravity << VEC_FROM_ARRAY(gravity_init);
             p_imu->after_imu_init_ = true;
@@ -1477,9 +1773,19 @@ void LaserMappingNode::processingLoop()
           p_imu->Set_init(tmp_gravity, rot_init);
           kf_input.x_.rot = rot_init;
           kf_output.x_.rot = rot_init;
-          // kf_input.x_.rot; //.normalize();
-          // kf_output.x_.rot; //.normalize();
-          kf_output.x_.acc = -rot_init.transpose() * kf_output.x_.gravity;
+          kf_output.x_.acc = arm_acc - rot_init.transpose() * kf_output.x_.gravity;
+          if (imu_en && !arm.isZero()) {
+            const auto & rate = imu_last.angular_velocity;
+            const V3D omega(rate.x, rate.y, rate.z);
+            // Start from the measured attitude and tangential speed. The default
+            // 0.1 variance lets a sparse first scan tilt the gravity axis by degrees.
+            P_init_.block<3, 3>(3, 3).diagonal().setConstant(1.e-4);
+            P_init_.block<3, 3>(12, 12).diagonal().setConstant(4.e-4);
+            kf_input.change_P(P_init_);
+            kf_output.x_.omg = omega;
+            kf_input.x_.vel = rot_init * omega.cross(arm);
+            kf_output.x_.vel = kf_input.x_.vel;
+          }
         } else {
           continue;
         }
@@ -1675,7 +1981,7 @@ void LaserMappingNode::processingLoop()
             if (publish_odometry_without_downsample) {
               /******* Publish odometry *******/
 
-              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_);
+              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_, odom_rate_limiter_);
               if (RuntimeStatistics::instance().enabled()) {
                 RuntimeStatistics::instance().recordMat(makeStateLogRecord());
               }
@@ -1858,7 +2164,7 @@ void LaserMappingNode::processingLoop()
             if (publish_odometry_without_downsample) {
               /******* Publish odometry *******/
 
-              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_);
+              publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_, odom_rate_limiter_);
               if (RuntimeStatistics::instance().enabled()) {
                 RuntimeStatistics::instance().recordMat(makeStateLogRecord());
               }
@@ -1942,7 +2248,7 @@ void LaserMappingNode::processingLoop()
       }
       /******* Publish odometry downsample *******/
       if (!publish_odometry_without_downsample) {
-        publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_);
+        publish_odometry(pub_odom_aft_mapped_, tf_broadcaster_, *chassisOutput_, odom_rate_limiter_);
       }
 
       /*** add the feature points to map ***/
@@ -1995,7 +2301,10 @@ void LaserMappingNode::processingLoop()
       if (has_full_cloud_anchor && lidar_end_time > full_cloud_anchor.stamp) {
         processFullCloudSegmentWithSnapshot(makeStateSnapshot(lidar_end_time));
       }
-      publishAccumulatedFullCloudWorld(pub_laser_cloud_full_world_, lidar_end_time);
+      // Keep high-rate odometry independent of the registered scan window.
+      // Only publishing clears the accumulated, motion-compensated points.
+      if (full_cloud_hz_ <= 0. || cloud_rate_limiter_.should_publish(lidar_end_time, full_cloud_hz_))
+        publishAccumulatedFullCloudWorld(pub_laser_cloud_full_world_, lidar_end_time);
       if (statistics_enabled) {
         full_cloud_publish_ms = (omp_get_wtime() - full_cloud_publish_start) * 1000.0;
       }
@@ -2096,7 +2405,7 @@ int main(int argc, char ** argv)
   rclcpp::NodeOptions options;
   options.use_intra_process_comms(false);
   auto node = std::make_shared<point_lio::LaserMappingNode>(options);
-  rclcpp::executors::MultiThreadedExecutor executor;
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions{}, 4);
   executor.add_node(node);
   executor.spin();
   rclcpp::shutdown();

@@ -12,15 +12,15 @@
 
 #pragma once
 
-#include <common_lib.h>        // 公共库，包含基本数据类型和工具函数
-#include "Estimator.h"         // 状态估计器模块
+#include "Estimator.h"   // 状态估计器模块
+#include <common_lib.h>  // 公共库，包含基本数据类型和工具函数
 
 // ======================== 初始化状态管理变量 ========================
 
 /**
  * @brief 数据累积和在线标定状态标志
  * @details data_accum_finished: 数据累积完成标志
- *          data_accum_start: 数据累积开始标志  
+ *          data_accum_start: 数据累积开始标志
  *          online_calib_finish: 在线标定完成标志
  *          refine_print: 精化打印输出标志
  */
@@ -167,7 +167,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr & msg);
 void standard_pcl_cbk(sensor_msgs::msg::PointCloud2::UniquePtr msg);
 
 /**
- * @brief Livox点云数据回调函数  
+ * @brief Livox点云数据回调函数
  * @param msg Livox自定义消息格式
  * @details 专门处理Livox LiDAR的自定义数据格式，包括：
  *          - Livox特有的时间戳处理
@@ -198,7 +198,7 @@ void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in);
  *          - 数据包的完整性检查
  *          - 缓冲区的智能管理
  *          - 数据丢失的处理策略
- *          
+ *
  *          同步策略：
  *          1. 以LiDAR扫描为时间基准
  *          2. 收集对应时间段内的所有IMU数据
@@ -206,3 +206,5 @@ void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in);
  *          4. 支持IMU禁用模式的纯LiDAR处理
  */
 bool sync_packages(MeasureGroup & meas);
+
+double clear_sensor_buffers_for_reset();

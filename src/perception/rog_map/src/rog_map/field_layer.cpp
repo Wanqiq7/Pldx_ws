@@ -1,3 +1,4 @@
+#include "field_coordinates.hpp"
 #include <rog_map/field_layer.hpp>
 
 #include <rog_map/esdf_utils.hpp>
@@ -68,39 +69,49 @@ void DynamicLayer::rebuild(int width,
     throw std::invalid_argument("DynamicLayer::rebuild: mask size mismatch");
   }
 
-  std::vector<double> dist_sq_pos;
   const auto edt_pos_start = std::chrono::steady_clock::now();
-  ESDFUtils::computeEDT2D(width, height, mask, dist_sq_pos);
+  ESDFUtils::computeEDT2D(width, height, mask, dist_sq_pos_, edt_scratch_);
   local_stats.edt_positive_time_ms = elapsedMs(edt_pos_start);
 
   const auto inv_start = std::chrono::steady_clock::now();
-  std::vector<uint8_t> inv_mask(expected, 0U);
+  inv_mask_.resize(expected);
+  const uint8_t * mask_ptr = mask.data();
+  uint8_t * inv_ptr = inv_mask_.data();
   for (size_t i = 0; i < expected; ++i) {
-    inv_mask[i] = (mask[i] == 0U) ? 1U : 0U;
+    inv_ptr[i] = static_cast<uint8_t>(mask_ptr[i] == 0U);
   }
   local_stats.inverse_mask_time_ms = elapsedMs(inv_start);
 
-  std::vector<double> dist_sq_neg;
   const auto edt_neg_start = std::chrono::steady_clock::now();
-  ESDFUtils::computeEDT2D(width, height, inv_mask, dist_sq_neg);
+  ESDFUtils::computeEDT2D(width, height, inv_mask_, dist_sq_neg_, edt_scratch_);
   local_stats.edt_negative_time_ms = elapsedMs(edt_neg_start);
 
   const auto fill_start = std::chrono::steady_clock::now();
   const double max_dist = std::max(0.1, max_distance);
   const double min_dist = std::min(0.0, min_distance);
-  std::vector<double> dist_m(expected, max_dist);
+  work_dist_m_.resize(expected);
+  double * dist_ptr = work_dist_m_.data();
+  const float * pos_sq_ptr = dist_sq_pos_.data();
+  const float * neg_sq_ptr = dist_sq_neg_.data();
+  constexpr float kInfSqThreshold = 1.0e11f;
   for (size_t i = 0; i < expected; ++i) {
     double raw = 0.0;
-    if (mask[i] == 1U) {
-      raw = (dist_sq_pos[i] >= 1.0e19) ? kFarDistance : std::sqrt(dist_sq_pos[i]) * resolution;
+    if (mask_ptr[i] == 1U) {
+      raw = (pos_sq_ptr[i] >= kInfSqThreshold) ? kFarDistance
+                                               : static_cast<double>(std::sqrt(pos_sq_ptr[i])) * resolution;
     } else {
-      raw = (dist_sq_neg[i] >= 1.0e19) ? -kFarDistance : -std::sqrt(dist_sq_neg[i]) * resolution;
+      raw = (neg_sq_ptr[i] >= kInfSqThreshold)
+              ? -kFarDistance
+              : -static_cast<double>(std::sqrt(neg_sq_ptr[i])) * resolution;
     }
-    const double inflated = raw - inflation_radius;
-    dist_m[i] = std::isfinite(inflated) ? inflated : ((mask[i] == 1U) ? kFarDistance : -kFarDistance);
+    double inflated = raw - inflation_radius;
+    if (!std::isfinite(inflated)) {
+      inflated = (mask_ptr[i] == 1U) ? kFarDistance : -kFarDistance;
+    }
     if (clamp_distance) {
-      dist_m[i] = std::clamp(dist_m[i], min_dist, max_dist);
+      inflated = std::clamp(inflated, min_dist, max_dist);
     }
+    dist_ptr[i] = inflated;
   }
   local_stats.distance_fill_time_ms = elapsedMs(fill_start);
 
@@ -114,7 +125,7 @@ void DynamicLayer::rebuild(int width,
   min_distance_ = min_dist;
   clamp_distance_ = clamp_distance;
   interpolation_ = interpolation;
-  dist_m_.swap(dist_m);
+  dist_m_.swap(work_dist_m_);
   local_stats.commit_time_ms = elapsedMs(commit_start);
   local_stats.total_time_ms = elapsedMs(total_start);
   if (stats) {
@@ -203,18 +214,18 @@ void DynamicLayer::evaluate(const Eigen::Vector3d & pos, double & dist, Eigen::V
     return;
   }
 
-  const double px = (pos.x() - origin_.x()) / resolution_;
-  const double py = (pos.y() - origin_.y()) / resolution_;
-  const int ix = static_cast<int>(std::floor(px));
-  const int iy = static_cast<int>(std::floor(py));
-  if (ix < 0 || iy < 0 || ix >= width_ - 1 || iy >= height_ - 1) {
+  FieldCoordinate x, y;
+  if (!x.locate(pos.x(), origin_.x(), resolution_, width_) ||
+      !y.locate(pos.y(), origin_.y(), resolution_, height_)) {
     dist = max_distance_;
     grad.setZero();
     return;
   }
 
-  const double fx = px - static_cast<double>(ix);
-  const double fy = py - static_cast<double>(iy);
+  const int ix = x.index;
+  const int iy = y.index;
+  const double fx = x.fraction;
+  const double fy = y.fraction;
   const size_t w = static_cast<size_t>(width_);
 
   if (interpolation_ == InterpolationMode::QUADRATIC && ix >= 1 && iy >= 1 && ix + 1 < width_ &&
@@ -248,8 +259,8 @@ void DynamicLayer::evaluate(const Eigen::Vector3d & pos, double & dist, Eigen::V
       grad.setZero();
       return;
     }
-    grad.x() = dd_dx_pix / resolution_;
-    grad.y() = dd_dy_pix / resolution_;
+    grad.x() = x.constant ? 0.0 : dd_dx_pix / resolution_;
+    grad.y() = y.constant ? 0.0 : dd_dy_pix / resolution_;
     grad.z() = 0.0;
     if (!grad.allFinite()) {
       grad.setZero();
@@ -290,8 +301,8 @@ void DynamicLayer::evaluate(const Eigen::Vector3d & pos, double & dist, Eigen::V
 
   const double dd_dx_pix = (1.0 - fy) * (d10 - d00) + fy * (d11 - d01);
   const double dd_dy_pix = (1.0 - fx) * (d01 - d00) + fx * (d11 - d10);
-  grad.x() = dd_dx_pix / resolution_;
-  grad.y() = dd_dy_pix / resolution_;
+  grad.x() = x.constant ? 0.0 : dd_dx_pix / resolution_;
+  grad.y() = y.constant ? 0.0 : dd_dy_pix / resolution_;
   grad.z() = 0.0;
   if (!grad.allFinite()) {
     grad.setZero();

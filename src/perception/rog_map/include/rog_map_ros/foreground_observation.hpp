@@ -1,7 +1,11 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <rog_map/projection_layer.hpp>
+#include <rog_map/rog_map_core/point_index.hpp>
 
 namespace rog_map {
 struct ForegroundObservation
@@ -20,11 +24,22 @@ struct ForegroundObservation
     const double distance = d.norm();
     if (!(distance > radius && radius > 0))
       return false;
-    const int span = static_cast<int>(std::ceil(std::asin(radius / distance) * 36 / M_PI));
-    const int center = sector(d.x(), d.y());
-    for (int i = -span; i <= span; ++i) {
-      const int j = (center + i + 72) % 72;
-      if (!(range[j] > distance + radius) || (nearReturn[j] > 0 && nearReturn[j] <= distance + radius))
+    // Bound the entire disk inside each intersected sector. At its edges,
+    // the last ray through the disk can end well before distance + radius.
+    // A return beyond that edge is evidence, even beside a wall or a cart.
+    constexpr double step = M_PI / 36.;
+    const double bearing = std::atan2(d.y(), d.x()) / step;
+    const double span = std::asin(radius / distance) / step;
+    const int first = static_cast<int>(std::floor(bearing - span));
+    const int last = static_cast<int>(std::floor(bearing + span));
+    for (int i = first; i <= last; ++i) {
+      // The ray nearest the centre direction has the farthest intersection.
+      const double angle = step * std::max({0., i - bearing, bearing - (i + 1)});
+      const double across = distance * std::sin(angle);
+      const double far = distance * std::cos(angle) +
+                         std::sqrt(std::max(0., radius * radius - across * across));
+      const int j = (i + 72) % 72;
+      if (!(range[j] > far) || (nearReturn[j] > 0 && nearReturn[j] <= far))
         return false;
     }
     return true;
@@ -38,7 +53,7 @@ struct ForegroundObservation
 inline ForegroundObservation currentHits(const std::vector<Eigen::Vector3f> & points,
   const std::vector<CellData> & cells,
   const std::vector<uint8_t> & mask,
-  const Eigen::Vector2d & origin,
+  const Eigen::Vector2i & min_id,
   int width,
   double resolution,
   double low,
@@ -47,17 +62,38 @@ inline ForegroundObservation currentHits(const std::vector<Eigen::Vector3f> & po
 {
   ForegroundObservation out;
   out.sensor = sensor;
-  if (width <= 0 || !(resolution > 0) || mask.empty() || cells.size() != mask.size() ||
-      !sensor.allFinite() || !origin.allFinite())
+  if (width <= 0 || mask.empty() || cells.size() != mask.size() || cells.size() % width != 0 ||
+      cells.size() / width > std::numeric_limits<int>::max() || !sensor.allFinite() ||
+      !std::isfinite(resolution) || resolution <= 0.)
+    return out;
+  const double inverse = 1.0 / resolution;
+  if (!std::isfinite(inverse) || inverse > std::numeric_limits<float>::max())
+    return out;
+  const float inv_f = static_cast<float>(inverse);
+  if (!(inv_f > 0.f))
     return out;
   const int height = static_cast<int>(cells.size() / width);
+  const auto localIndex = [inv_f](float position, int minimum, int count) -> int64_t {
+    const double product = position * inv_f;
+    if (!std::isfinite(product) || product < std::numeric_limits<int>::min() ||
+        product > std::numeric_limits<int>::max())
+      return -1;
+#ifndef ORIGIN_AT_CENTER
+    // In the corner grid, the half-open window also bounds the product before truncation.
+    if (product < minimum || product >= static_cast<double>(minimum) + count)
+      return -1;
+#endif
+    const int64_t local = static_cast<int64_t>(posAxisToGlobalIndexF(position, inv_f)) - minimum;
+    return local >= 0 && local < count ? local : -1;
+  };
   for (const auto & p : points) {
     if (!p.allFinite())
       continue;
-    Eigen::Vector2d xy = (p.head<2>().cast<double>() - origin) / resolution;
-    if (xy.x() < 0 || xy.y() < 0 || xy.x() >= width || xy.y() >= height)
+    const auto x = localIndex(p.x(), min_id.x(), width);
+    const auto y = localIndex(p.y(), min_id.y(), height);
+    if (x < 0 || y < 0)
       continue;
-    int x = static_cast<int>(xy.x()), y = static_cast<int>(xy.y()), idx = y * width + x;
+    const size_t idx = static_cast<size_t>(y) * width + x;
     Eigen::Vector2f d = (p - sensor).head<2>();
     const int sector = ForegroundObservation::sector(d.x(), d.y());
     auto & range = out.range[sector];
@@ -69,22 +105,7 @@ inline ForegroundObservation currentHits(const std::vector<Eigen::Vector3f> & po
     out.valid = true;
     if (!mask[idx])
       continue;
-    // Ground from the nearest non-obstacle column. Never use a moving box top as floor.
-    double ground = NAN;
-    for (int r = 1; r <= 5 && !std::isfinite(ground); ++r) {
-      for (int j = std::max(0, y - r); j <= std::min(height - 1, y + r) && !std::isfinite(ground); ++j)
-        for (int i = std::max(0, x - r); i <= std::min(width - 1, x + r); ++i) {
-          const auto & c = cells[j * width + i];
-          if ((c.terrain == TerrainType::FLAT_GROUND || c.terrain == TerrainType::SLOPE ||
-                c.terrain == TerrainType::TUNNEL) &&
-              std::isfinite(c.ground_z)) {
-            ground = c.ground_z;
-            break;
-          }
-        }
-    }
-    if (!std::isfinite(ground))
-      ground = cells[idx].occupied_z_min_abs;
+    const double ground = foregroundGroundZ(cells, width, static_cast<int>(x), static_cast<int>(y), low);
     if (!std::isfinite(ground) || (p.z() - ground >= low && p.z() - ground <= high))
       out.hits.push_back(p);
   }

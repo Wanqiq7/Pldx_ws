@@ -9,6 +9,15 @@
 
 namespace rog_map {
 
+// The two layers may both contribute the same occupied seed. Keep the
+// provenance with the immutable field so rejection diagnostics never read ahead.
+namespace obstacle_source {
+constexpr uint8_t kPrior = 1U;
+constexpr uint8_t kLive = 2U;
+constexpr uint8_t kHeld = 4U;
+constexpr uint8_t kFilled = 8U;
+}  // namespace obstacle_source
+
 struct MapSnapshot
 {
   uint64_t sequence{0};
@@ -23,6 +32,9 @@ struct MapSnapshot
   double origin_y{0.0};
   std::vector<uint8_t> values;
   std::vector<uint8_t> types;
+  std::vector<uint8_t> terrain_types;
+  std::vector<uint8_t> obstacle_sources;
+  std::vector<uint8_t> dynamic_foreground;
   std::vector<double> distances;
   std::vector<float> height_deltas;
   std::vector<float> confidence;
@@ -34,6 +46,10 @@ struct MapSnapshot
   bool field_clamp_distance{true};
   InterpolationMode interpolation{InterpolationMode::BILINEAR};
 };
+
+// Sufficient condition on the interpolated field and occupied cells, not a distance to physical geometry.
+bool boxHasClearance(
+  const MapSnapshot & snapshot, const Eigen::Vector2d & low, const Eigen::Vector2d & high, double limit);
 
 struct QueryCounters
 {

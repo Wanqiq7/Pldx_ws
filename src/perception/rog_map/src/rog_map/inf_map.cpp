@@ -187,21 +187,41 @@ void InfMap::resetLocalMap()
 
 void InfMap::updateInflation(const Vec3i & id_g, const bool is_hit)
 {
-  TimeConsuming tc("updateInflation", false);
+  const int delta = is_hit ? 1 : -1;
+  const int sx = sc_.map_size_i(0);
+  const int sy = sc_.map_size_i(1);
+  const int sz = sc_.map_size_i(2);
+  const int cx = wrapAxisToStorage(id_g.x(), 0);
+  const int cy = wrapAxisToStorage(id_g.y(), 1);
+  const int cz = wrapAxisToStorage(id_g.z(), 2);
   for (const auto & nei : cfg_.inf_spherical_neighbor) {
-    const Vec3i & id_shift = id_g + nei;
 #ifdef COUNTER_MAP_DEBUG
+    const Vec3i id_shift = id_g + nei;
     if (!insideLocalMap(id_shift)) {
       throw std::runtime_error(" -- [IM] inflation out of map.");
     }
 #endif
-    inf_num_++;
-    const int & addr = getHashIndexFromGlobalIndex(id_shift);
-    if (is_hit) {
-      imd_.occ_inflate_cnt[addr]++;
-    } else {
-      imd_.occ_inflate_cnt[addr]--;
+    int nx = cx + nei.x();
+    if (nx >= sx) {
+      nx -= sx;
+    } else if (nx < 0) {
+      nx += sx;
     }
+    int ny = cy + nei.y();
+    if (ny >= sy) {
+      ny -= sy;
+    } else if (ny < 0) {
+      ny += sy;
+    }
+    int nz = cz + nei.z();
+    if (nz >= sz) {
+      nz -= sz;
+    } else if (nz < 0) {
+      nz += sz;
+    }
+    inf_num_++;
+    const int addr = nx * sc_.stride_x + ny * sc_.stride_y + nz;
+    imd_.occ_inflate_cnt[addr] = static_cast<int16_t>(imd_.occ_inflate_cnt[addr] + delta);
 
 #ifdef COUNTER_MAP_DEBUG
     if (imd_.occ_inflate_cnt[addr] < 0 || imd_.occ_inflate_cnt[addr] > imd_.occ_neighbor_num) {
@@ -210,32 +230,51 @@ void InfMap::updateInflation(const Vec3i & id_g, const bool is_hit)
     }
 #endif
   }
-  inf_t_ += tc.stop();
 }
 
 void InfMap::updateUnkInflation(const Vec3i & id_g, const bool is_add)
 {
-  TimeConsuming tc("updateInflation", false);
   if (!cfg_.unk_inflation_en) {
     std::cout << YELLOW << "Cannot updateUnkInflation of InfMap when unk_inflation_en is false." << RESET
               << std::endl;
     return;
   }
 
+  const int delta = is_add ? 1 : -1;
+  const int sx = sc_.map_size_i(0);
+  const int sy = sc_.map_size_i(1);
+  const int sz = sc_.map_size_i(2);
+  const int cx = wrapAxisToStorage(id_g.x(), 0);
+  const int cy = wrapAxisToStorage(id_g.y(), 1);
+  const int cz = wrapAxisToStorage(id_g.z(), 2);
   for (const auto & nei : cfg_.unk_inf_spherical_neighbor) {
-    const Vec3i & id_shift = id_g + nei;
 #ifdef COUNTER_MAP_DEBUG
+    const Vec3i id_shift = id_g + nei;
     if (!insideLocalMap(id_shift)) {
       throw std::runtime_error(" -- [IM] Unknown inflation out of map.");
     }
 #endif
-    inf_num_++;
-    const int & addr = getHashIndexFromGlobalIndex(id_shift);
-    if (is_add) {
-      imd_.unk_inflate_cnt[addr]++;
-    } else {
-      imd_.unk_inflate_cnt[addr]--;
+    int nx = cx + nei.x();
+    if (nx >= sx) {
+      nx -= sx;
+    } else if (nx < 0) {
+      nx += sx;
     }
+    int ny = cy + nei.y();
+    if (ny >= sy) {
+      ny -= sy;
+    } else if (ny < 0) {
+      ny += sy;
+    }
+    int nz = cz + nei.z();
+    if (nz >= sz) {
+      nz -= sz;
+    } else if (nz < 0) {
+      nz += sz;
+    }
+    inf_num_++;
+    const int addr = nx * sc_.stride_x + ny * sc_.stride_y + nz;
+    imd_.unk_inflate_cnt[addr] = static_cast<int16_t>(imd_.unk_inflate_cnt[addr] + delta);
 
 #ifdef COUNTER_MAP_DEBUG
     // only for bug report
@@ -246,7 +285,6 @@ void InfMap::updateUnkInflation(const Vec3i & id_g, const bool is_add)
     }
 #endif
   }
-  inf_t_ += tc.stop();
 }
 
 void InfMap::triggerJumpingEdge(

@@ -6,7 +6,8 @@ int main(int argc, char ** argv)
   rclcpp::init(argc, argv);
   rclcpp::NodeOptions options;
   auto node = std::make_shared<icp_relocalization::GicpRosInterface>(options);
-  rclcpp::executors::MultiThreadedExecutor exec;
+  // GicpRosInterface uses three custom MutuallyExclusive callback groups plus the default group.
+  rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions{}, 4);
   exec.add_node(node);
   exec.spin();
   rclcpp::shutdown();

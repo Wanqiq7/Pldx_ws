@@ -1,5 +1,5 @@
 #include "gicp_ros_interface.hpp"
-#include "gicp_utils.hpp"
+
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
@@ -8,570 +8,529 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
-#include <pcl/filters/voxel_grid.h>
+#include <pcl/filters/passthrough.h>
+#include <pcl/io/pcd_io.h>
 #include <pcl_conversions/pcl_conversions.h>
-#include <tf2_eigen/tf2_eigen.hpp>
+#include <sstream>
 
 namespace icp_relocalization {
-using namespace color_text;
+namespace {
+
+class SingleFlightGuard
+{
+public:
+  explicit SingleFlightGuard(std::atomic_bool & flag) : flag_(flag)
+  {
+    bool expected = false;
+    acquired_ = flag_.compare_exchange_strong(expected, true);
+  }
+  ~SingleFlightGuard()
+  {
+    if (acquired_) {
+      flag_.store(false);
+    }
+  }
+  explicit operator bool() const noexcept { return acquired_; }
+
+private:
+  std::atomic_bool & flag_;
+  bool acquired_{false};
+};
+
+double stampToSeconds(const builtin_interfaces::msg::Time & t)
+{
+  return static_cast<double>(t.sec) + static_cast<double>(t.nanosec) * 1.0e-9;
+}
+
+Eigen::Matrix4d poseMsgToMatrix(const geometry_msgs::msg::Pose & p)
+{
+  Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+  T(0, 3) = p.position.x;
+  T(1, 3) = p.position.y;
+  T(2, 3) = p.position.z;
+  Eigen::Quaterniond q(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z);
+  if (q.squaredNorm() > 1.0e-12) {
+    T.block<3, 3>(0, 0) = q.normalized().toRotationMatrix();
+  }
+  return T;
+}
+
+std::string buildFileFingerprint(const std::string & path_str)
+{
+  std::error_code ec;
+  const std::filesystem::path p(path_str);
+  const auto sz = std::filesystem::file_size(p, ec);
+  const auto mt = std::filesystem::last_write_time(p, ec);
+  std::ostringstream oss;
+  oss << std::filesystem::weakly_canonical(p, ec).string() << "|sz=" << sz
+      << "|mt=" << mt.time_since_epoch().count();
+  return oss.str();
+}
+
+}  // namespace
+
 GicpRosInterface::GicpRosInterface(const rclcpp::NodeOptions & options)
 : Node("gicp_relocalization_node", options)
 {
-  // Default parameters
-  std::string mode_str = this->declare_parameter<std::string>("mode", "multi_guess");
-  if (mode_str == "multi_guess")
-    mode_ = Mode::MULTI_GUESS;
-  else if (mode_str == "initial_guess")
-    mode_ = Mode::INITIAL_GUESS;
-  else {
-    std::cout << color_text::YELLOW << "[GICP] Invalid mode: " << mode_str << ". Defaulting to multi_guess."
-              << color_text::RESET << std::endl;
-    mode_ = Mode::MULTI_GUESS;
+  start_wall_sec_ = nowSteadySeconds();
+  declareAndLoadParameters();
+  setupBackend(target_pcd_file_);
+  initializePublishersAndServices();
+  initializeResultsRecorder();
+  publishLocalizationState();
+}
+
+double GicpRosInterface::nowSteadySeconds() const
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+double GicpRosInterface::nowResetClockSeconds() const
+{
+  const rclcpp::Time ros_now = this->now();
+  if (ros_now.nanoseconds() > 0) {
+    return ros_now.seconds();
+  }
+  return nowSteadySeconds();
+}
+
+void GicpRosInterface::declareAndLoadParameters()
+{
+  const std::string mode_str = this->declare_parameter<std::string>("mode", "global");
+  if (mode_str == "initial_guess") {
+    init_mode_ = InitMode::INITIAL_GUESS;
+  } else {
+    init_mode_ = InitMode::GLOBAL;
   }
 
+  target_pcd_file_ = this->declare_parameter<std::string>("target_pcd_file", "map.pcd");
   map_frame_ = this->declare_parameter<std::string>("map_frame", "map");
-  visualization_en_ = this->declare_parameter<bool>("visualization_en", true);
-  source_cloud_topic_ = this->declare_parameter<std::string>("source_cloud_topic", "/livox/stdpc");
-  alignment_frequency_ = this->declare_parameter<double>("alignment_frequency", 1.0);
-  tf_publish_frequency_ = this->declare_parameter<double>("tf_publish_frequency", 10.0);
-  publish_planar_tf_ = this->declare_parameter<bool>("publish_planar_tf", true);
-  accumulate_frames_ = this->declare_parameter<int>("accumulate_frames", 5);
-  score_threshold_ = this->declare_parameter<double>("gicp.score_threshold", -1.0);
-  normalized_score_threshold_ = this->declare_parameter<double>("gicp.normalized_score_threshold", 0.1);
-  min_inlier_ratio_ = this->declare_parameter<double>("gicp.min_inlier_ratio", 0.3);
-  min_overlap_ratio_ = this->declare_parameter<double>("gicp.min_overlap_ratio", 0.3);
-  fine_alignment_enabled_ = this->declare_parameter<bool>("gicp.fine_alignment.enable", true);
-  coarse_first_window_only_ =
-    this->declare_parameter<bool>("gicp.fine_alignment.coarse_first_window_only", true);
-  fine_max_correspondence_distance_ =
-    this->declare_parameter<double>("gicp.fine_alignment.max_correspondence_distance", 0.2);
-  planar_observability_check_enabled_ =
-    this->declare_parameter<bool>("gicp.planar_observability.enable", false);
-  min_planar_eigen_ratio_ =
-    this->declare_parameter<double>("gicp.planar_observability.min_eigen_ratio", 1.0e-3);
-  converged_count_threshold_ = this->declare_parameter<int>("converged_count_threshold", 3);
-  max_stability_xy_spread_ = this->declare_parameter<double>("convergence.max_xy_spread", 0.05);
-  max_stability_yaw_spread_ = this->declare_parameter<double>("convergence.max_yaw_spread", 0.01);
-  initial_pose_guard_enabled_ = this->declare_parameter<bool>("initial_pose_guard.enable", true);
-  max_initial_translation_correction_ =
-    this->declare_parameter<double>("initial_pose_guard.max_translation_correction", 0.5);
-  max_initial_yaw_correction_ =
-    this->declare_parameter<double>("initial_pose_guard.max_yaw_correction", 0.15);
+  odom_frame_ = this->declare_parameter<std::string>("odom_frame", "camera_init");
+  odom_topic_ = this->declare_parameter<std::string>("odom_topic", "/aft_mapped_to_init");
+  source_cloud_topic_ =
+    this->declare_parameter<std::string>("source_cloud_topic", "/cloud_registered_full");
+  session_topic_ = this->declare_parameter<std::string>("session_topic", "/point_lio/session");
+  visualization_en_ = this->declare_parameter<bool>("visualization_en", false);
+  publish_planar_tf_ = this->declare_parameter<bool>("publish_planar_tf", false);
+  tf_publish_frequency_ = this->declare_parameter<double>("tf_publish_frequency", 100.0);
+  if (!(std::isfinite(tf_publish_frequency_) && tf_publish_frequency_ > 0.0)) {
+    tf_publish_frequency_ = 100.0;
+  }
+  maintenance_period_ = this->declare_parameter<double>("maintenance_period", 0.10);
+  if (!(std::isfinite(maintenance_period_) && maintenance_period_ >= 0.02)) {
+    maintenance_period_ = 0.10;
+  }
+  enable_continuous_relocalization_ =
+    this->declare_parameter<bool>("enable_continuous_relocalization", true);
+
+  // Backward-compatible parameter declarations (so existing YAMLs & launch overrides load cleanly)
+  (void)this->declare_parameter<double>("alignment_frequency", 5.0);
+  (void)this->declare_parameter<int>("accumulate_frames", 2);
+  (void)this->declare_parameter<double>("gicp.score_threshold", -1.0);
+  (void)this->declare_parameter<double>("gicp.normalized_score_threshold", 0.2);
+  (void)this->declare_parameter<double>("gicp.min_inlier_ratio", 0.4);
+  (void)this->declare_parameter<double>("gicp.min_overlap_ratio", 0.45);
+  (void)this->declare_parameter<bool>("gicp.fine_alignment.enable", true);
+  (void)this->declare_parameter<bool>("gicp.fine_alignment.coarse_first_window_only", true);
+  (void)this->declare_parameter<double>("gicp.fine_alignment.max_correspondence_distance", 0.2);
+  (void)this->declare_parameter<bool>("gicp.planar_observability.enable", false);
+  (void)this->declare_parameter<double>("gicp.planar_observability.min_eigen_ratio", 0.001);
+  (void)this->declare_parameter<double>("gicp.target_voxel_leaf_size", 0.10);
+  (void)this->declare_parameter<double>("gicp.source_voxel_leaf_size", 0.15);
+  (void)this->declare_parameter<double>("gicp.local_map_radius", 12.0);
+  (void)this->declare_parameter<double>("gicp.max_correspondence_distance", 0.40);
+  (void)this->declare_parameter<int>("gicp.max_iterations", 20);
+  (void)this->declare_parameter<double>("gicp.transformation_epsilon", 0.01);
+  (void)this->declare_parameter<double>("gicp.euclidean_fitness_epsilon", 0.01);
+  (void)this->declare_parameter<int>("converged_count_threshold", 2);
+  (void)this->declare_parameter<double>("convergence.max_xy_spread", 0.15);
+  (void)this->declare_parameter<double>("convergence.max_yaw_spread", 0.05);
+  (void)this->declare_parameter<bool>("initial_pose_guard.enable", false);
+  (void)this->declare_parameter<double>("initial_pose_guard.max_translation_correction", 0.5);
+  (void)this->declare_parameter<double>("initial_pose_guard.max_yaw_correction", 0.2);
+  (void)this->declare_parameter<int>("max_tracking_lost_count", 3);
+  (void)this->declare_parameter<double>("continuous_relocalization.max_translation_jump", 0.5);
+  (void)this->declare_parameter<double>("continuous_relocalization.max_yaw_jump", 0.25);
+  (void)this->declare_parameter<bool>("require_convergence_before_tf", true);
+  auto declareDoubleVector = [this](const std::string & name, const std::vector<double> & default_value) {
+    rcl_interfaces::msg::ParameterDescriptor desc;
+    desc.dynamic_typing = true;
+    const rclcpp::ParameterValue val =
+      this->declare_parameter(name, rclcpp::ParameterValue(default_value), desc);
+    if (val.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY) {
+      return val.get<std::vector<double>>();
+    }
+    if (val.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER_ARRAY) {
+      const auto ints = val.get<std::vector<int64_t>>();
+      std::vector<double> out;
+      out.reserve(ints.size());
+      for (const int64_t v : ints) {
+        out.push_back(static_cast<double>(v));
+      }
+      return out;
+    }
+    if (val.get_type() == rclcpp::ParameterType::PARAMETER_BYTE_ARRAY) {
+      // ROS 2 YAML parses empty `[]` as an empty byte_array.
+      const auto bytes = val.get<std::vector<uint8_t>>();
+      if (bytes.empty()) {
+        return std::vector<double>{};
+      }
+    }
+    return default_value;
+  };
+
+  (void)declareDoubleVector("multi_guess.search_rectangles", std::vector<double>{});
+  (void)declareDoubleVector("multi_guess.z_candidates", std::vector<double>{0.0});
+  (void)this->declare_parameter<double>("multi_guess.step_x", 2.0);
+  (void)this->declare_parameter<double>("multi_guess.step_y", 2.0);
+  (void)this->declare_parameter<double>("multi_guess.step_yaw", 0.785398);
+
+  // Optional target prior-map Z filter and automatic CAD underside-slab removal
+  map_filter_min_z_ = this->declare_parameter<double>("map_filter.min_z", -100.0);
+  map_filter_max_z_ = this->declare_parameter<double>("map_filter.max_z", 100.0);
+  map_filter_strip_underside_slab_ = this->declare_parameter<bool>("map_filter.strip_underside_slab", true);
+
+  // Height & source crop filters (applied in gravity-leveled body frame!)
+  height_filter_enabled_ = this->declare_parameter<bool>("height_filter.enable", true);
+  height_filter_min_z_ = this->declare_parameter<double>("height_filter.min_z", -0.6);
+  height_filter_max_z_ = this->declare_parameter<double>("height_filter.max_z", 2.8);
+  source_crop_enabled_ = this->declare_parameter<bool>("source_crop.enable", true);
+  source_crop_min_x_ = this->declare_parameter<double>("source_crop.min_x", -12.0);
+  source_crop_max_x_ = this->declare_parameter<double>("source_crop.max_x", 12.0);
+  source_crop_min_y_ = this->declare_parameter<double>("source_crop.min_y", -12.0);
+  source_crop_max_y_ = this->declare_parameter<double>("source_crop.max_y", 12.0);
+  source_crop_min_z_ = this->declare_parameter<double>("source_crop.min_z", -0.6);
+  source_crop_max_z_ = this->declare_parameter<double>("source_crop.max_z", 2.8);
+
+  // Startup hint & timeout fallback
+  initial_pose_ = declareDoubleVector("initial_pose", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+  startup_hint_enabled_ =
+    this->declare_parameter<bool>("startup_hint.enabled", init_mode_ == InitMode::INITIAL_GUESS);
+  startup_hint_force_until_matched_ =
+    this->declare_parameter<bool>("startup_hint.force_until_matched", false);
+  enable_timeout_fallback_ =
+    this->declare_parameter<bool>("enable_timeout_fallback", init_mode_ == InitMode::INITIAL_GUESS);
+  timeout_seconds_ = this->declare_parameter<double>("timeout_seconds", 30.0);
+  default_pose_on_timeout_ = declareDoubleVector("default_pose_on_timeout", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+
+  // Scan Context config
+  sc_cfg_.enabled = this->declare_parameter<bool>("scan_context.enabled", true);
+  sc_cfg_.num_rings = this->declare_parameter<int>("scan_context.num_rings", 30);
+  sc_cfg_.num_sectors = this->declare_parameter<int>("scan_context.num_sectors", 90);
+  sc_cfg_.max_radius = this->declare_parameter<double>("scan_context.max_radius", 25.0);
+  sc_cfg_.downsample = this->declare_parameter<double>("scan_context.downsample", 0.30);
+  sc_cfg_.lidar_height = this->declare_parameter<double>("scan_context.lidar_height", 0.35);
+  sc_cfg_.min_bin_points = this->declare_parameter<int>("scan_context.min_bin_points", 1);
+  sc_cfg_.augment_count = this->declare_parameter<int>("scan_context.augment_count", 3);
+  sc_cfg_.lateral_shift = this->declare_parameter<double>("scan_context.lateral_shift", 1.5);
+  sc_cfg_.search_ratio = this->declare_parameter<double>("scan_context.search_ratio", 1.0);
+  sc_cfg_.max_candidates = this->declare_parameter<int>("scan_context.max_candidates", 15);
+  sc_cfg_.distance_threshold = this->declare_parameter<double>("scan_context.distance_threshold", 0.85);
+  sc_cfg_.level_with_odom_roll_pitch =
+    this->declare_parameter<bool>("scan_context.level_with_odom_roll_pitch", true);
+
+  // Map index auto-build config
+  map_idx_cfg_.grid_step = this->declare_parameter<double>("map_index.grid_step", 1.5);
+  map_idx_cfg_.sensor_height_above_ground =
+    this->declare_parameter<double>("map_index.sensor_height_above_ground", 0.35);
+  const double fixed_z = this->declare_parameter<double>("map_index.fixed_sensor_z", -9999.0);
+  map_idx_cfg_.fixed_sensor_z =
+    (std::isfinite(fixed_z) && fixed_z > -1000.0) ? fixed_z : std::numeric_limits<double>::quiet_NaN();
+  map_idx_cfg_.fov_down_deg = this->declare_parameter<double>("map_index.fov_down_deg", -10.0);
+  map_idx_cfg_.fov_up_deg = this->declare_parameter<double>("map_index.fov_up_deg", 55.0);
+  map_idx_cfg_.min_range = this->declare_parameter<double>("map_index.min_range", 0.4);
+  map_idx_cfg_.max_range = this->declare_parameter<double>("map_index.max_range", 25.0);
+  map_idx_cfg_.occlusion = this->declare_parameter<bool>("map_index.occlusion", true);
+  map_idx_cfg_.scan_voxel = this->declare_parameter<double>("map_index.scan_voxel", 0.30);
+  map_idx_cfg_.min_scan_points = this->declare_parameter<int>("map_index.min_scan_points", 100);
+  map_idx_cfg_.max_keyframes = this->declare_parameter<int>("map_index.max_keyframes", 450);
+  map_idx_cfg_.bounds = declareDoubleVector("map_index.bounds", std::vector<double>{});
+  map_idx_cfg_.enable_disk_cache = this->declare_parameter<bool>("map_index.enable_disk_cache", true);
+  map_idx_cfg_.cache_dir =
+    this->declare_parameter<std::string>("map_index.cache_dir", "/tmp/icp_relocalization_sc_cache");
+
+  // Point-to-Plane Registration config
+  reg_cfg_.target_voxel_resolution =
+    this->declare_parameter<double>("registration.target_voxel_resolution", 0.10);
+  reg_cfg_.coarse_voxel_resolution =
+    this->declare_parameter<double>("registration.coarse_voxel_resolution", 0.25);
+  reg_cfg_.source_voxel_resolution =
+    this->declare_parameter<double>("registration.source_voxel_resolution", 0.15);
+  reg_cfg_.max_iterations = this->declare_parameter<int>("registration.max_iterations", 20);
+  reg_cfg_.coarse_max_iterations = this->declare_parameter<int>("registration.coarse_max_iterations", 14);
+  reg_cfg_.max_correspondence_distance =
+    this->declare_parameter<double>("registration.max_correspondence_distance", 0.40);
+  reg_cfg_.coarse_max_correspondence_distance =
+    this->declare_parameter<double>("registration.coarse_max_correspondence_distance", 1.80);
+  reg_cfg_.max_plane_neighbor_distance =
+    this->declare_parameter<double>("registration.max_plane_neighbor_distance", 0.60);
+  reg_cfg_.plane_knn = this->declare_parameter<int>("registration.plane_knn", 10);
+  reg_cfg_.max_plane_eigenvalue_ratio =
+    this->declare_parameter<double>("registration.max_plane_eigenvalue_ratio", 0.18);
+  reg_cfg_.min_plane_middle_eigenvalue_ratio =
+    this->declare_parameter<double>("registration.min_plane_middle_eigenvalue_ratio", 0.08);
+  reg_cfg_.min_correspondences = this->declare_parameter<int>("registration.min_correspondences", 60);
+  reg_cfg_.min_correspondence_ratio =
+    this->declare_parameter<double>("registration.min_correspondence_ratio", 0.35);
+  reg_cfg_.coarse_trigger_min_correspondence_ratio =
+    this->declare_parameter<double>("registration.coarse_trigger_min_correspondence_ratio", 0.30);
+  reg_cfg_.min_overlap_ratio = this->declare_parameter<double>("registration.min_overlap_ratio", 0.45);
+  reg_cfg_.overlap_distance = this->declare_parameter<double>("registration.overlap_distance", 0.35);
+  reg_cfg_.max_rmse = this->declare_parameter<double>("registration.max_rmse", 0.15);
+  reg_cfg_.huber_delta = this->declare_parameter<double>("registration.huber_delta", 0.10);
+  reg_cfg_.coarse_huber_delta = this->declare_parameter<double>("registration.coarse_huber_delta", 0.35);
+  reg_cfg_.residual_std_floor = this->declare_parameter<double>("registration.residual_std_floor", 0.025);
+  reg_cfg_.measurement_translation_std_floor =
+    this->declare_parameter<double>("registration.measurement_translation_std_floor", 0.006);
+  const double rot_floor_deg =
+    this->declare_parameter<double>("registration.measurement_rotation_std_floor_deg", 0.03);
+  reg_cfg_.measurement_rotation_std_floor_rad = v2::degreesToRadians(std::max(0.0, rot_floor_deg));
+  reg_cfg_.min_coverage_sectors = this->declare_parameter<int>("registration.min_coverage_sectors", 6);
+  reg_cfg_.degeneracy_condition_threshold =
+    this->declare_parameter<double>("registration.degeneracy_condition_threshold", 10.0);
+
+  // Tracking & anomaly detection config
+  tracking_correction_period_ = this->declare_parameter<double>("tracking.correction_period", 0.25);
+  tracking_source_cfg_.min_frames = this->declare_parameter<int>("tracking.source_min_frames", 1);
+  tracking_source_cfg_.max_frames = this->declare_parameter<int>("tracking.source_max_frames", 2);
+  tracking_source_cfg_.max_time_sec = this->declare_parameter<double>("tracking.source_max_time", 0.35);
+  tracking_source_cfg_.max_translation_m =
+    this->declare_parameter<double>("tracking.source_max_translation", 1.5);
+  max_translation_correction_ = this->declare_parameter<double>("tracking.max_translation_correction", 1.2);
+  max_rotation_correction_rad_ =
+    v2::degreesToRadians(this->declare_parameter<double>("tracking.max_rotation_correction_deg", 15.0));
+  suspicious_linear_speed_ = this->declare_parameter<double>("tracking.suspicious_linear_speed", 10.0);
+  suspicious_angular_speed_ = this->declare_parameter<double>("tracking.suspicious_angular_speed", 30.0);
+  max_odom_step_translation_ = this->declare_parameter<double>("tracking.max_odom_step_translation", 0.45);
+  max_odom_step_rotation_rad_ =
+    v2::degreesToRadians(this->declare_parameter<double>("tracking.max_odom_step_rotation_deg", 20.0));
+  severe_jump_translation_ = this->declare_parameter<double>("tracking.severe_jump_translation", 0.60);
+  severe_jump_rotation_rad_ =
+    v2::degreesToRadians(this->declare_parameter<double>("tracking.severe_jump_rotation_deg", 25.0));
+
+  // Innovation gating config
+  innovation_rejection_probability_ =
+    this->declare_parameter<double>("innovation.rejection_probability", 0.001);
+  conflicts_before_suspect_ = this->declare_parameter<int>("innovation.conflicts_before_suspect", 3);
+  model_invalid_before_suspect_ =
+    this->declare_parameter<int>("innovation.model_invalid_before_suspect", 2);
+
+  // Recovery & global relocalization config
+  recovery_period_ = this->declare_parameter<double>("recovery.period", 0.15);
+  recovery_source_cfg_.min_frames = this->declare_parameter<int>("recovery.source_min_frames", 2);
+  recovery_source_cfg_.max_frames = this->declare_parameter<int>("recovery.source_max_frames", 3);
+  recovery_source_cfg_.max_time_sec = this->declare_parameter<double>("recovery.source_max_time", 0.5);
+  recovery_source_cfg_.max_translation_m =
+    this->declare_parameter<double>("recovery.source_max_translation", 1.5);
+  reloc_cfg_.suspect_search_radius = this->declare_parameter<double>("recovery.suspect_search_radius", 8.0);
+  reloc_cfg_.lost_search_radius = this->declare_parameter<double>("recovery.lost_search_radius", 12.0);
+  reloc_cfg_.descriptor_distance_limit =
+    this->declare_parameter<double>("recovery.descriptor_distance_limit", sc_cfg_.distance_threshold);
+  reloc_cfg_.max_candidates =
+    this->declare_parameter<int>("recovery.max_candidates", sc_cfg_.max_candidates);
+  reloc_cfg_.global_fallback_candidates =
+    this->declare_parameter<int>("recovery.global_fallback_candidates", 10);
+  reloc_cfg_.yaw_sweep_count = this->declare_parameter<int>("recovery.yaw_sweep_count", 6);
+  reloc_cfg_.cold_start_region_bounds =
+    declareDoubleVector("recovery.cold_start_region_bounds", std::vector<double>{});
+  suspect_failures_before_lost_ = this->declare_parameter<int>("recovery.suspect_failures_before_lost", 2);
+  init_confirm_windows_ = this->declare_parameter<int>("recovery.init_confirm_windows", 2);
+  if (init_confirm_windows_ < 1) {
+    init_confirm_windows_ = 1;
+  }
+  init_confirm_xy_spread_ = this->declare_parameter<double>("recovery.init_confirm_xy_spread", 0.15);
+  init_confirm_yaw_spread_ = this->declare_parameter<double>("recovery.init_confirm_yaw_spread", 0.05);
+
+  // Pose chain filter odometry noise
+  odom_noise_cfg_.translation_variance_per_second =
+    this->declare_parameter<double>("filter.translation_variance_per_second", 0.0004);
+  odom_noise_cfg_.rotation_variance_per_second =
+    this->declare_parameter<double>("filter.rotation_variance_per_second", 1.0e-5);
+  odom_noise_cfg_.translation_variance_per_meter =
+    this->declare_parameter<double>("filter.translation_variance_per_meter", 0.0005);
+  odom_noise_cfg_.rotation_variance_per_radian =
+    this->declare_parameter<double>("filter.rotation_variance_per_radian", 2.0e-5);
+  pose_filter_.configure(odom_noise_cfg_);
+
+  // Frontend online reset config
+  reset_service_name_ = this->declare_parameter<std::string>("reset.service", "/point_lio/reset");
+  reset_enabled_ = this->declare_parameter<bool>("reset.enabled", true);
+  reset_on_severe_odom_jump_ = this->declare_parameter<bool>("reset.on_severe_odom_jump", true);
+  reset_response_timeout_ = this->declare_parameter<double>("reset.response_timeout", 3.0);
+  reset_min_gap_ = this->declare_parameter<double>("reset.min_gap", 2.5);
+  reset_pre_brake_delay_ =
+    std::max(0.0, this->declare_parameter<double>("reset.pre_reset_brake_delay", 0.45));
+
+  // CSV results recorder
   results_recording_enabled_ = this->declare_parameter<bool>("results.enable", false);
   results_path_ =
     this->declare_parameter<std::string>("results.path", "/tmp/gicp_relocalization_results.csv");
-  enable_continuous_relocalization_ =
-    this->declare_parameter<bool>("enable_continuous_relocalization", false);
-  max_tracking_lost_count_ = this->declare_parameter<int>("max_tracking_lost_count", 3);
-  max_translation_jump_ =
-    this->declare_parameter<double>("continuous_relocalization.max_translation_jump", 1.0);
-  max_yaw_jump_ = this->declare_parameter<double>("continuous_relocalization.max_yaw_jump", 0.35);
-
-  if (!(std::isfinite(max_translation_jump_) && max_translation_jump_ > 0.0)) {
-    max_translation_jump_ = 1.0;
-  }
-  if (!(std::isfinite(max_yaw_jump_) && max_yaw_jump_ > 0.0)) {
-    max_yaw_jump_ = 0.35;
-  }
-  if (!std::isfinite(score_threshold_)) {
-    score_threshold_ = -1.0;
-  }
-  if (!(std::isfinite(normalized_score_threshold_) && normalized_score_threshold_ > 0.0)) {
-    normalized_score_threshold_ = 0.1;
-  }
-  if (!(std::isfinite(min_inlier_ratio_) && min_inlier_ratio_ >= 0.0 && min_inlier_ratio_ <= 1.0)) {
-    min_inlier_ratio_ = 0.3;
-  }
-  if (!(std::isfinite(min_overlap_ratio_) && min_overlap_ratio_ >= 0.0 && min_overlap_ratio_ <= 1.0)) {
-    min_overlap_ratio_ = 0.3;
-  }
-  if (!(std::isfinite(fine_max_correspondence_distance_) && fine_max_correspondence_distance_ > 0.0)) {
-    fine_max_correspondence_distance_ = 0.2;
-  }
-  if (!(std::isfinite(min_planar_eigen_ratio_) && min_planar_eigen_ratio_ >= 0.0 &&
-        min_planar_eigen_ratio_ <= 1.0)) {
-    min_planar_eigen_ratio_ = 1.0e-3;
-  }
-  if (converged_count_threshold_ < 3) {
-    converged_count_threshold_ = 3;
-  }
-  if (!(std::isfinite(max_stability_xy_spread_) && max_stability_xy_spread_ > 0.0)) {
-    max_stability_xy_spread_ = 0.05;
-  }
-  if (!(std::isfinite(max_stability_yaw_spread_) && max_stability_yaw_spread_ > 0.0 &&
-        max_stability_yaw_spread_ <= M_PI)) {
-    max_stability_yaw_spread_ = 0.01;
-  }
-  if (!(std::isfinite(max_initial_translation_correction_) && max_initial_translation_correction_ > 0.0)) {
-    max_initial_translation_correction_ = 0.5;
-  }
-  if (!(std::isfinite(max_initial_yaw_correction_) && max_initial_yaw_correction_ > 0.0 &&
-        max_initial_yaw_correction_ <= M_PI)) {
-    max_initial_yaw_correction_ = 0.15;
-  }
   if (results_path_.empty()) {
     results_recording_enabled_ = false;
   }
 
-  std::string target_pcd_file = this->declare_parameter<std::string>("target_pcd_file", "map.pcd");
+  RCLCPP_INFO(get_logger(),
+    "[LocBackend V2] mode=%s, map_frame=%s, odom_frame=%s, continuous=%s, reset=%s, tf_hz=%.1f, "
+    "pcd=%s",
+    init_mode_ == InitMode::GLOBAL ? "global" : "initial_guess",
+    map_frame_.c_str(),
+    odom_frame_.c_str(),
+    enable_continuous_relocalization_ ? "true" : "false",
+    reset_enabled_ ? "true" : "false",
+    tf_publish_frequency_,
+    target_pcd_file_.c_str());
+}
 
-  // Map Offset Parameters
-  initial_pose_ =
-    this->declare_parameter<std::vector<double>>("initial_pose", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
-
-  // GICP Parameters
-  gicp_options_.target_voxel_leaf_size =
-    this->declare_parameter<double>("gicp.target_voxel_leaf_size", 0.1);
-  gicp_options_.source_voxel_leaf_size =
-    this->declare_parameter<double>("gicp.source_voxel_leaf_size", 0.1);
-  gicp_options_.local_map_radius = this->declare_parameter<double>("gicp.local_map_radius", 20.0);
-  gicp_options_.max_correspondence_distance =
-    this->declare_parameter<double>("gicp.max_correspondence_distance", 1.5);
-  gicp_options_.max_iterations = this->declare_parameter<int>("gicp.max_iterations", 100);
-  gicp_options_.transformation_epsilon =
-    this->declare_parameter<double>("gicp.transformation_epsilon", 1e-4);
-  gicp_options_.euclidean_fitness_epsilon =
-    this->declare_parameter<double>("gicp.euclidean_fitness_epsilon", 1e-4);
-  if (!(std::isfinite(gicp_options_.local_map_radius) && gicp_options_.local_map_radius > 0.0)) {
-    gicp_options_.local_map_radius = 20.0;
+void GicpRosInterface::setupBackend(const std::string & target_pcd_file)
+{
+  const auto t0 = std::chrono::steady_clock::now();
+  v2::Cloud::Ptr raw_map(new v2::Cloud());
+  if (pcl::io::loadPCDFile<pcl::PointXYZ>(target_pcd_file, *raw_map) == -1) {
+    RCLCPP_FATAL(get_logger(), "[LocBackend V2] Failed to read prior map PCD: %s", target_pcd_file.c_str());
+    rclcpp::shutdown();
+    return;
   }
 
-  // Height Filter Parameters (optional performance optimization)
-  gicp_options_.height_filter_enabled = this->declare_parameter<bool>("height_filter.enable", false);
-  gicp_options_.height_filter_min_z = this->declare_parameter<double>("height_filter.min_z", -1000.0);
-  gicp_options_.height_filter_max_z = this->declare_parameter<double>("height_filter.max_z", 1000.0);
-
-  // Source Crop Parameters
-  gicp_options_.source_crop_enabled = this->declare_parameter<bool>("source_crop.enable", true);
-  gicp_options_.source_crop_min_x = this->declare_parameter<double>("source_crop.min_x", -20.0);
-  gicp_options_.source_crop_max_x = this->declare_parameter<double>("source_crop.max_x", 20.0);
-  gicp_options_.source_crop_min_y = this->declare_parameter<double>("source_crop.min_y", -20.0);
-  gicp_options_.source_crop_max_y = this->declare_parameter<double>("source_crop.max_y", 20.0);
-  gicp_options_.source_crop_min_z = this->declare_parameter<double>("source_crop.min_z", -2.5);
-  gicp_options_.source_crop_max_z = this->declare_parameter<double>("source_crop.max_z", 2.5);
-
-  // Multi-Guess Parameters
-  const auto rects =
-    this->declare_parameter<std::vector<double>>("multi_guess.search_rectangles", std::vector<double>{});
-  gicp_options_.z_candidates =
-    this->declare_parameter<std::vector<double>>("multi_guess.z_candidates", std::vector<double>{0.0});
-  gicp_options_.step_x = this->declare_parameter<double>("multi_guess.step_x", 1.0);
-  gicp_options_.step_y = this->declare_parameter<double>("multi_guess.step_y", 1.0);
-  gicp_options_.step_yaw = this->declare_parameter<double>("multi_guess.step_yaw", 0.785);
-
-  if (rects.size() % 4 != 0) {
-    std::cout << color_text::YELLOW << "[GICP] multi_guess.search_rectangles size (" << rects.size()
-              << ") is not divisible by 4. Ignoring tail values." << color_text::RESET << std::endl;
-  }
-  gicp_options_.search_areas.clear();
-  for (size_t i = 0; i + 3 < rects.size(); i += 4) {
-    GicpFilter::SearchArea area;
-    area.min_x = rects[i];
-    area.max_x = rects[i + 1];
-    area.min_y = rects[i + 2];
-    area.max_y = rects[i + 3];
-    gicp_options_.search_areas.push_back(area);
+  v2::Cloud::Ptr clean_map = v2::finiteCloudCopy(*raw_map);
+  const double effective_min_z =
+    height_filter_enabled_ ? std::max(height_filter_min_z_, map_filter_min_z_) : map_filter_min_z_;
+  const double effective_max_z =
+    height_filter_enabled_ ? std::min(height_filter_max_z_, map_filter_max_z_) : map_filter_max_z_;
+  if (height_filter_enabled_ || map_filter_min_z_ > -99.0 || map_filter_max_z_ < 99.0) {
+    v2::Cloud::Ptr z_filtered(new v2::Cloud());
+    pcl::PassThrough<pcl::PointXYZ> pass;
+    pass.setInputCloud(clean_map);
+    pass.setFilterFieldName("z");
+    pass.setFilterLimits(static_cast<float>(effective_min_z), static_cast<float>(effective_max_z));
+    pass.filter(*z_filtered);
+    clean_map = z_filtered;
   }
 
-  // 超时参数
-  timeout_seconds_ = this->declare_parameter<double>("timeout_seconds", 30.0);
-  require_convergence_before_tf_ = this->declare_parameter<bool>("require_convergence_before_tf", false);
-  reloc_start_time_ = this->now();  // 记录开始时间
-
-  // 默认位姿参数 [x, y, z, roll, pitch, yaw]
-  default_pose_on_timeout_ = this->declare_parameter<std::vector<double>>(
-    "default_pose_on_timeout", std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
-
-  if (default_pose_on_timeout_.size() != 6) {
-    std::cout << color_text::YELLOW << "[GICP] default_pose_on_timeout size invalid ("
-              << default_pose_on_timeout_.size() << "), fallback to [0,0,0,0,0,0]" << color_text::RESET
-              << std::endl;
-    default_pose_on_timeout_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  }
-
-  reloc_start_time_ = this->now();  // 记录开始时间
-  std::cout << color_text::BLUE << "[GICP] Relocalization initialized: mode=" << mode_str
-            << ", map_frame=" << map_frame_ << ", source_topic=" << source_cloud_topic_
-            << ", alignment_hz=" << alignment_frequency_ << ", tf_hz=" << tf_publish_frequency_
-            << ", accumulate_frames=" << accumulate_frames_ << ", raw_score_limit=" << score_threshold_
-            << ", normalized_score_limit=" << normalized_score_threshold_
-            << ", min_inlier_ratio=" << min_inlier_ratio_ << ", min_overlap_ratio=" << min_overlap_ratio_
-            << ", target_pcd=" << target_pcd_file << color_text::RESET << std::endl;
-  std::cout << color_text::BLUE
-            << "[GICP] XY/Yaw validation: fine_alignment=" << (fine_alignment_enabled_ ? "true" : "false")
-            << ", coarse_first_window_only=" << (coarse_first_window_only_ ? "true" : "false")
-            << ", fine_max_corr_dist=" << fine_max_correspondence_distance_
-            << ", planar_check=" << (planar_observability_check_enabled_ ? "true" : "false")
-            << ", min_planar_ratio=" << min_planar_eigen_ratio_
-            << ", stability_xy=" << max_stability_xy_spread_
-            << ", stability_yaw=" << max_stability_yaw_spread_
-            << ", initial_guard=" << (initial_pose_guard_enabled_ ? "true" : "false")
-            << ", results=" << (results_recording_enabled_ ? results_path_ : "disabled")
-            << color_text::RESET << std::endl;
-  std::cout << color_text::BLUE << "[GICP] Timeout config: " << timeout_seconds_ << " s, default_pose=["
-            << default_pose_on_timeout_[0] << ", " << default_pose_on_timeout_[1] << ", "
-            << default_pose_on_timeout_[2] << ", " << default_pose_on_timeout_[3] << ", "
-            << default_pose_on_timeout_[4] << ", " << default_pose_on_timeout_[5] << "]"
-            << color_text::RESET << std::endl;
-  std::cout << color_text::BLUE << "[GICP] Options: target_leaf=" << gicp_options_.target_voxel_leaf_size
-            << ", source_leaf=" << gicp_options_.source_voxel_leaf_size
-            << ", local_map_radius=" << gicp_options_.local_map_radius
-            << ", max_corr_dist=" << gicp_options_.max_correspondence_distance
-            << ", max_iter=" << gicp_options_.max_iterations
-            << ", trans_eps=" << gicp_options_.transformation_epsilon
-            << ", fit_eps=" << gicp_options_.euclidean_fitness_epsilon << color_text::RESET << std::endl;
-  std::cout << color_text::BLUE << "[GICP] Multi-guess: step_x=" << gicp_options_.step_x
-            << ", step_y=" << gicp_options_.step_y << ", step_yaw=" << gicp_options_.step_yaw
-            << ", z_candidates=" << gicp_options_.z_candidates.size()
-            << ", areas=" << gicp_options_.search_areas.size() << color_text::RESET << std::endl;
-
-  if (mode_ == Mode::MULTI_GUESS) {
-    std::cout << color_text::BLUE << "[GICP] Mode: MULTI_GUESS. Waiting for lidar scan to initialize."
-              << color_text::RESET << std::endl;
-  } else {
-    std::cout << color_text::BLUE << "[GICP] Mode: INITIAL_GUESS. Waiting for initial pose."
-              << color_text::RESET << std::endl;
-    // 如果提供了初始位姿参数，则直接使用
-    if (initial_pose_.size() == 6) {
-      std::cout << color_text::BLUE << "[GICP] Using initial pose from parameters." << color_text::RESET
-                << std::endl;
+  v2::UndersideSlabStripResult slab_strip;
+  if (map_filter_strip_underside_slab_) {
+    slab_strip = v2::stripCadUndersideSlab(*clean_map);
+    if (slab_strip.stripped && slab_strip.cloud) {
+      clean_map = slab_strip.cloud;
+      RCLCPP_INFO(get_logger(),
+        "[LocBackend V2] Stripped CAD underside slab: removed %zu pts below z=%.3fm "
+        "(underside=%.3fm, floor=%.3fm, xy_overlap=%.1f%%)",
+        slab_strip.stripped_points,
+        slab_strip.cutoff_z,
+        slab_strip.underside_z,
+        slab_strip.floor_z,
+        slab_strip.xy_overlap * 100.0);
     }
   }
 
-  // ROS接口初始化
+  if (!registration_.setTargetMap(*clean_map, reg_cfg_)) {
+    RCLCPP_FATAL(get_logger(), "[LocBackend V2] Failed to build point-to-plane registration target");
+    rclcpp::shutdown();
+    return;
+  }
+  const auto t_reg = std::chrono::steady_clock::now();
+
+  target_cloud_viz_ = v2::voxelizeCloud(*clean_map, std::max(0.15, reg_cfg_.target_voxel_resolution));
+
+  std::ostringstream fp_oss;
+  fp_oss << buildFileFingerprint(target_pcd_file) << "|z=[" << effective_min_z << "," << effective_max_z
+         << "]";
+  if (slab_strip.stripped) {
+    fp_oss << "|slab_cut=" << std::fixed << std::setprecision(4) << slab_strip.cutoff_z;
+  }
+  const std::string fingerprint = fp_oss.str();
+  if (sc_cfg_.enabled) {
+    if (!scan_context_.buildFromGlobalCloud(*clean_map, fingerprint, sc_cfg_, map_idx_cfg_)) {
+      RCLCPP_WARN(get_logger(), "[LocBackend V2] Scan Context index build produced 0 keyframes");
+    }
+  }
+  const auto t_sc = std::chrono::steady_clock::now();
+
+  relocalizer_ = std::make_unique<v2::GlobalRelocalizer>(registration_, scan_context_, reloc_cfg_);
+  state_machine_.initialize(startup_hint_enabled_ ? "waiting for startup-hint or global scan-to-map"
+                                                  : "waiting for initial-pose-free global localization");
+
+  const double reg_ms = std::chrono::duration<double, std::milli>(t_reg - t0).count();
+  const double sc_ms = std::chrono::duration<double, std::milli>(t_sc - t_reg).count();
+  RCLCPP_INFO(get_logger(),
+    "[LocBackend V2] Prior map ready: raw=%zu, fine_target=%zu (%.1f ms), sc_keyframes=%zu (%.1f ms)",
+    raw_map->size(),
+    registration_.fineTargetCloud() ? registration_.fineTargetCloud()->size() : 0U,
+    reg_ms,
+    scan_context_.size(),
+    sc_ms);
+}
+
+void GicpRosInterface::initializePublishersAndServices()
+{
   callback_group_data_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   callback_group_compute_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  callback_group_tf_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   callback_group_utility_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
-  activateLidarSubscription();
-  rclcpp::SubscriptionOptions odom_sub_options;
-  odom_sub_options.callback_group = callback_group_data_;
-  odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>("/aft_mapped_to_init",
-    rclcpp::SensorDataQoS(),
-    std::bind(&GicpRosInterface::odomCallback, this, std::placeholders::_1),
-    odom_sub_options);
-
-  initializeDebugPublishers();
-
-  setupGicp(target_pcd_file);
-
   tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
-  tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
-  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+  pub_state_ = this->create_publisher<std_msgs::msg::String>(
+    "~/localization_state", rclcpp::QoS(1).reliable().transient_local());
+  pub_pose_ = this->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+    "~/localization_pose", rclcpp::QoS(20).reliable());
 
-  accumulated_cloud_ = std::make_shared<PointCloud>();
-  current_source_cloud_ = std::make_shared<PointCloud>();
-  initializeResultsRecorder();
-
-  // 初始化FSM定时器
-  if (alignment_frequency_ <= 0.0) {
-    alignment_frequency_ = 1.0;
+  if (visualization_en_) {
+    pub_source_raw_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/source_raw", 10);
+    pub_source_cropped_ =
+      this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/source_cropped", 10);
+    pub_source_aligned_ =
+      this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/source_aligned", 10);
+    pub_target_raw_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/target_raw", 10);
+    pub_target_cropped_ =
+      this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/target_cropped", 10);
   }
-  if (tf_publish_frequency_ <= 0.0) {
-    tf_publish_frequency_ = 10.0;
-  }
-  fsm_period_ = std::chrono::duration<double>(1.0 / alignment_frequency_);
-  tf_publish_period_ = std::chrono::duration<double>(1.0 / tf_publish_frequency_);
-  startFsmTimer();
-  startVisualizationTimer();
-  startTfPublishTimer();
 
-  // 初始化重定位服务
+  rclcpp::SubscriptionOptions data_opts;
+  data_opts.callback_group = callback_group_data_;
+  odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(odom_topic_,
+    rclcpp::SensorDataQoS().keep_last(200),
+    std::bind(&GicpRosInterface::odomCallback, this, std::placeholders::_1),
+    data_opts);
+  lidar_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(source_cloud_topic_,
+    rclcpp::SensorDataQoS().keep_last(10),
+    std::bind(&GicpRosInterface::lidarCallback, this, std::placeholders::_1),
+    data_opts);
+  session_sub_ = this->create_subscription<ros_interfaces::msg::LioSession>(session_topic_,
+    rclcpp::QoS(1).reliable().transient_local(),
+    std::bind(&GicpRosInterface::sessionCallback, this, std::placeholders::_1),
+    data_opts);
+
+  frontend_reset_client_ = this->create_client<ros_interfaces::srv::ResetLioFrontend>(
+    reset_service_name_, rclcpp::ServicesQoS(), callback_group_utility_);
+
   relocalize_srv_ = this->create_service<std_srvs::srv::Trigger>("/gicp_recall",
     std::bind(
-      &GicpRosInterface::relocalizeServiceCallback, this, std::placeholders::_1, std::placeholders::_2),
-    rmw_qos_profile_services_default,
+      &GicpRosInterface::handleRelocalizeService, this, std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS(),
     callback_group_utility_);
-}
-
-void GicpRosInterface::activateLidarSubscription()
-{
-  rclcpp::SubscriptionOptions lidar_sub_options;
-  lidar_sub_options.callback_group = callback_group_data_;
-  lidar_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(source_cloud_topic_,
-    rclcpp::SensorDataQoS(),
-    std::bind(&GicpRosInterface::lidarCallback, this, std::placeholders::_1),
-    lidar_sub_options);
-}
-
-void GicpRosInterface::initializeDebugPublishers()
-{
-  if (!visualization_en_) {
-    return;
-  }
-
-  pub_source_raw_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/source_raw", 10);
-  pub_source_cropped_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/source_cropped", 10);
-  pub_source_aligned_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/source_aligned", 10);
-  pub_target_raw_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/target_raw", 10);
-  pub_target_cropped_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug/target_cropped", 10);
-}
-
-void GicpRosInterface::startFsmTimer()
-{
-  if (fsm_timer_) {
-    fsm_timer_->cancel();
-    fsm_timer_.reset();
-  }
-
-  fsm_timer_ = this->create_wall_timer(
-    fsm_period_, std::bind(&GicpRosInterface::fsmTimerCallback, this), callback_group_compute_);
-}
-
-void GicpRosInterface::startVisualizationTimer()
-{
-  if (!visualization_en_) {
-    return;
-  }
-
-  if (visualization_timer_) {
-    visualization_timer_->cancel();
-    visualization_timer_.reset();
-  }
-
-  visualization_timer_ = this->create_wall_timer(std::chrono::milliseconds(1000),
-    std::bind(&GicpRosInterface::visualizationTimerCallback, this),
+  relocalize_private_srv_ = this->create_service<std_srvs::srv::Trigger>("~/relocalize",
+    std::bind(
+      &GicpRosInterface::handleRelocalizeService, this, std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS(),
     callback_group_utility_);
-}
-
-void GicpRosInterface::startTfPublishTimer()
-{
-  if (tf_publish_timer_) {
-    tf_publish_timer_->cancel();
-    tf_publish_timer_.reset();
-  }
-
-  tf_publish_timer_ = this->create_wall_timer(tf_publish_period_,
-    std::bind(&GicpRosInterface::tfPublishTimerCallback, this),
+  reset_coord_srv_ = this->create_service<std_srvs::srv::Trigger>("/localization_reset",
+    std::bind(
+      &GicpRosInterface::handleCoordinatedResetService, this, std::placeholders::_1, std::placeholders::_2),
+    rclcpp::ServicesQoS(),
     callback_group_utility_);
-}
 
-void GicpRosInterface::tfPublishTimerCallback()
-{
-  Eigen::Matrix4f pose_snapshot = Eigen::Matrix4f::Identity();
-  {
-    std::lock_guard<std::mutex> lock(pose_mtx_);
-    if (!gicp_initialized_ || (require_convergence_before_tf_ && !has_localized_once_)) {
-      return;
-    }
-    pose_snapshot = map_to_camera_init_;
+  maintenance_timer_ = this->create_wall_timer(std::chrono::duration<double>(maintenance_period_),
+    std::bind(&GicpRosInterface::maintenanceTimerCallback, this),
+    callback_group_compute_);
+
+  tf_publish_timer_ = this->create_wall_timer(std::chrono::duration<double>(1.0 / tf_publish_frequency_),
+    std::bind(&GicpRosInterface::tfFallbackTimerCallback, this),
+    callback_group_tf_);
+
+  if (visualization_en_) {
+    visualization_timer_ = this->create_wall_timer(std::chrono::milliseconds(1000),
+      std::bind(&GicpRosInterface::visualizationTimerCallback, this),
+      callback_group_utility_);
   }
-  gicp_utils::publishCurrentTransform(
-    tf_broadcaster_, map_frame_, pose_snapshot, this->now(), publish_planar_tf_);
-}
-
-void GicpRosInterface::relocalizeServiceCallback(
-  const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
-  std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-  (void)request;
-  std::cout << color_text::BLUE << "[GICP] Received request to re-trigger relocalization."
-            << color_text::RESET << std::endl;
-
-  // 1. Reset State
-  mode_ = Mode::MULTI_GUESS;
-  state_ = State::UNINITIALIZED;
-  converged_count_ = 0;
-  has_localized_once_ = false;
-  has_last_successful_pose_ = false;
-  has_initial_reference_pose_ = false;
-  convergence_poses_.clear();
-  {
-    std::lock_guard<std::mutex> lock(cloud_mtx_);
-    current_accumulated_frames_ = 0;
-    if (accumulated_cloud_)
-      accumulated_cloud_->clear();
-    if (current_source_cloud_)
-      current_source_cloud_->clear();
-  }
-  gicp_initialized_ = false;
-  last_cloud_stamp_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
-
-  // 超时计时器重置
-  reloc_start_time_ = this->now();
-
-  // 2. Reactivate Lidar Subscription if needed
-  if (!lidar_sub_) {
-    activateLidarSubscription();
-  }
-
-  // 3. Restart FSM Timer
-  startFsmTimer();
-
-  response->success = true;
-  response->message = "Relocalization process restarted.";
-}
-
-void GicpRosInterface::setupGicp(const std::string & target_pcd_file)
-{
-  try {
-    // 1. 加载点云
-    PointCloud::Ptr target_cloud(new PointCloud());
-    if (pcl::io::loadPCDFile<pcl::PointXYZ>(target_pcd_file, *target_cloud) == -1) {
-      throw std::runtime_error("Couldn't read file " + target_pcd_file);
-    }
-
-    // 2. 初始化 GICP Filter
-    gicp_filter_ = std::make_unique<GicpFilter>(target_cloud, gicp_options_);
-  } catch (const std::runtime_error & e) {
-    std::cerr << color_text::RED << "[GICP] Failed to setup GICP: " << e.what() << color_text::RESET
-              << std::endl;
-    rclcpp::shutdown();
-  }
-}
-
-void GicpRosInterface::publishDefaultPose()
-{
-  std::cout << color_text::YELLOW << "[GICP] Publishing timeout default pose: ["
-            << default_pose_on_timeout_[0] << ", " << default_pose_on_timeout_[1] << ", "
-            << default_pose_on_timeout_[2] << ", " << default_pose_on_timeout_[3] << ", "
-            << default_pose_on_timeout_[4] << ", " << default_pose_on_timeout_[5] << "]"
-            << color_text::RESET << std::endl;
-
-  Eigen::Matrix4f default_transform = Eigen::Matrix4f::Identity();
-
-  default_transform(0, 3) = default_pose_on_timeout_[0];  // x
-  default_transform(1, 3) = default_pose_on_timeout_[1];  // y
-  default_transform(2, 3) = default_pose_on_timeout_[2];  // z
-
-  tf2::Quaternion q;
-  q.setRPY(default_pose_on_timeout_[3],  // roll
-    default_pose_on_timeout_[4],         // pitch
-    default_pose_on_timeout_[5]);        // yaw
-  Eigen::Quaternionf eigen_q(q.w(), q.x(), q.y(), q.z());
-  default_transform.block<3, 3>(0, 0) = eigen_q.toRotationMatrix();
-
-  Eigen::Matrix4f pose_snapshot = Eigen::Matrix4f::Identity();
-  {
-    std::lock_guard<std::mutex> lock(pose_mtx_);
-    map_to_camera_init_ = default_transform;
-    gicp_initialized_ = true;
-    pose_snapshot = map_to_camera_init_;
-  }
-
-  gicp_utils::publishCurrentTransform(
-    tf_broadcaster_, map_frame_, pose_snapshot, this->now(), publish_planar_tf_);
-  std::cout << color_text::GREEN << "[GICP] Default pose published" << color_text::RESET << std::endl;
-}
-
-void GicpRosInterface::lidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
-{
-  PointCloud::Ptr temp_cloud(new PointCloud());
-  pcl::fromROSMsg(*msg, *temp_cloud);
-
-  {
-    std::lock_guard<std::mutex> lock(cloud_mtx_);
-    if (current_accumulated_frames_ >= accumulate_frames_) {
-      return;
-    }
-
-    *accumulated_cloud_ += *temp_cloud;
-    current_accumulated_frames_++;
-    last_cloud_stamp_ = msg->header.stamp;
-    cloud_frame_id_ = msg->header.frame_id;
-
-    // Full cloud 输入可能超过 10 万点：用已有 source leaf 压缩，不再清空整个累积窗口。
-    if (accumulated_cloud_->size() > 100000 && std::isfinite(gicp_options_.source_voxel_leaf_size) &&
-        gicp_options_.source_voxel_leaf_size > 0.0) {
-      pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
-      const float leaf = static_cast<float>(gicp_options_.source_voxel_leaf_size);
-      voxel_filter.setLeafSize(leaf, leaf, leaf);
-      voxel_filter.setInputCloud(accumulated_cloud_);
-      PointCloud::Ptr compacted_cloud(new PointCloud());
-      voxel_filter.filter(*compacted_cloud);
-      accumulated_cloud_.swap(compacted_cloud);
-    }
-  }
-}
-
-void GicpRosInterface::odomCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
-{
-  const auto & pose = msg->pose.pose;
-
-  Eigen::Matrix4f odom_pose = Eigen::Matrix4f::Identity();
-  odom_pose(0, 3) = static_cast<float>(pose.position.x);
-  odom_pose(1, 3) = static_cast<float>(pose.position.y);
-  odom_pose(2, 3) = static_cast<float>(pose.position.z);
-
-  Eigen::Quaternionf q(static_cast<float>(pose.orientation.w),
-    static_cast<float>(pose.orientation.x),
-    static_cast<float>(pose.orientation.y),
-    static_cast<float>(pose.orientation.z));
-  odom_pose.block<3, 3>(0, 0) = q.normalized().toRotationMatrix();
-
-  std::lock_guard<std::mutex> lock(odom_mtx_);
-  latest_odom_pose_ = odom_pose;
-}
-
-void GicpRosInterface::fsmTimerCallback()
-{
-  runFSM();
-}
-
-void GicpRosInterface::visualizationTimerCallback()
-{
-  if (!visualization_en_) {
-    return;
-  }
-
-  rclcpp::Time now_stamp = this->now();
-  Eigen::Matrix4f pose_snapshot = Eigen::Matrix4f::Identity();
-  {
-    std::lock_guard<std::mutex> lock(pose_mtx_);
-    pose_snapshot = map_to_camera_init_;
-  }
-
-  if (pub_source_raw_ && current_source_cloud_ && !current_source_cloud_->empty() &&
-      pub_source_raw_->get_subscription_count() > 0) {
-    sensor_msgs::msg::PointCloud2 source_raw_msg;
-    pcl::toROSMsg(*current_source_cloud_, source_raw_msg);
-    source_raw_msg.header.frame_id = cloud_frame_id_.empty() ? map_frame_ : cloud_frame_id_;
-    source_raw_msg.header.stamp = (last_cloud_stamp_.nanoseconds() == 0) ? now_stamp : last_cloud_stamp_;
-    pub_source_raw_->publish(source_raw_msg);
-  }
-
-  if (pub_target_raw_ && gicp_filter_ && pub_target_raw_->get_subscription_count() > 0) {
-    sensor_msgs::msg::PointCloud2 target_raw_msg;
-    pcl::toROSMsg(*gicp_filter_->getTargetCloud(), target_raw_msg);
-    target_raw_msg.header.frame_id = map_frame_;
-    target_raw_msg.header.stamp = now_stamp;
-    pub_target_raw_->publish(target_raw_msg);
-  }
-
-  if (!current_source_cloud_ || current_source_cloud_->empty()) {
-    return;
-  }
-
-  rclcpp::Time cloud_stamp = (last_cloud_stamp_.nanoseconds() == 0) ? now_stamp : last_cloud_stamp_;
-  const std::string source_frame = cloud_frame_id_.empty() ? map_frame_ : cloud_frame_id_;
-
-  PointCloud::Ptr source_cropped = gicp_utils::publishSourceCroppedDebug(visualization_en_,
-    gicp_options_,
-    source_frame,
-    current_source_cloud_,
-    cloud_stamp,
-    pub_source_cropped_);
-
-  gicp_utils::publishTargetCroppedDebug(
-    visualization_en_, map_frame_, cloud_stamp, gicp_filter_.get(), pub_target_cropped_);
-
-  gicp_utils::publishVisualization(source_cropped,
-    cloud_stamp,
-    visualization_en_,
-    gicp_initialized_,
-    map_frame_,
-    pose_snapshot,
-    pub_source_aligned_);
-}
-
-double GicpRosInterface::poseYaw(const Eigen::Matrix4f & pose)
-{
-  return std::atan2(static_cast<double>(pose(1, 0)), static_cast<double>(pose(0, 0)));
-}
-
-double GicpRosInterface::wrappedYawDifference(const double lhs, const double rhs)
-{
-  return std::atan2(std::sin(lhs - rhs), std::cos(lhs - rhs));
 }
 
 void GicpRosInterface::initializeResultsRecorder()
@@ -579,681 +538,1158 @@ void GicpRosInterface::initializeResultsRecorder()
   if (!results_recording_enabled_) {
     return;
   }
-
-  const std::string results_header =
-    "ros_time,cloud_time,state,stage,converged,quality_accepted,initial_guard_accepted,"
-    "stability_ready,stability_accepted,localized,time_ms,source_preprocess_ms,"
-    "local_map_update_ms,coarse_registration_ms,fine_registration_ms,quality_evaluation_ms,"
-    "raw_score,normalized_score,num_inliers,source_points,inlier_ratio,overlap_ratio,"
-    "planar_min_eigenvalue,planar_eigen_ratio,planar_yaw_scale,x,y,z,yaw,initial_dxy,"
-    "initial_dyaw,stability_xy,stability_yaw";
-  const std::filesystem::path results_path(results_path_);
-  std::error_code error;
-  if (results_path.has_parent_path()) {
-    std::filesystem::create_directories(results_path.parent_path(), error);
+  const std::filesystem::path p(results_path_);
+  std::error_code ec;
+  if (p.has_parent_path()) {
+    std::filesystem::create_directories(p.parent_path(), ec);
   }
-  if (error) {
-    std::cerr << color_text::YELLOW << "[GICP] Failed to create results directory: " << error.message()
-              << color_text::RESET << std::endl;
+  if (ec) {
     results_recording_enabled_ = false;
     return;
   }
-
-  const bool write_header = !std::filesystem::exists(results_path, error) ||
-                            (!error && std::filesystem::file_size(results_path, error) == 0);
-  if (error) {
-    std::cerr << color_text::YELLOW << "[GICP] Failed to inspect results file: " << error.message()
-              << color_text::RESET << std::endl;
-    results_recording_enabled_ = false;
-    return;
-  }
-
-  if (!write_header) {
-    std::ifstream existing_results(results_path_);
-    std::string existing_header;
-    std::getline(existing_results, existing_header);
-    if (existing_header != results_header) {
-      std::cerr << color_text::YELLOW
-                << "[GICP] Results CSV schema changed. Archive or rename the existing file: "
-                << results_path_ << color_text::RESET << std::endl;
-      results_recording_enabled_ = false;
-      return;
-    }
-  }
-
+  const bool write_header =
+    !std::filesystem::exists(p, ec) || (!ec && std::filesystem::file_size(p, ec) == 0);
   results_stream_.open(results_path_, std::ios::out | std::ios::app);
   if (!results_stream_.is_open()) {
-    std::cerr << color_text::YELLOW << "[GICP] Failed to open results file: " << results_path_
-              << color_text::RESET << std::endl;
     results_recording_enabled_ = false;
     return;
   }
-
   if (write_header) {
-    results_stream_ << results_header << '\n';
+    results_stream_
+      << "ros_time,status,stage,epoch,accepted,localized,elapsed_ms,rmse,correspondences,source_points,"
+         "corr_ratio,overlap_ratio,sectors,rank,nis,nis_p,tx,ty,tz,yaw\n";
     results_stream_.flush();
   }
-
-  std::cout << color_text::BLUE << "[GICP] Results recording enabled: " << results_path_
-            << color_text::RESET << std::endl;
 }
 
-void GicpRosInterface::recordAlignmentResult(const std::string & stage,
-  const GicpFilter::Result & result,
-  const bool quality_accepted,
-  const bool initial_guard_accepted,
-  const bool stability_ready,
-  const bool stability_accepted,
+void GicpRosInterface::recordCsvRow(const std::string & stage,
+  const v2::RegistrationResult & reg,
+  const bool accepted,
   const bool localized,
-  const double time_ms,
-  const double initial_dxy,
-  const double initial_dyaw,
-  const double stability_xy,
-  const double stability_yaw)
+  const double nis,
+  const double nis_p,
+  const Eigen::Matrix4d & map_to_odom)
 {
   if (!results_recording_enabled_ || !results_stream_.is_open()) {
     return;
   }
-
-  const char * state_name = "unknown";
-  switch (state_) {
-  case State::UNINITIALIZED:
-    state_name = "uninitialized";
-    break;
-  case State::INITIALIZING:
-    state_name = "initializing";
-    break;
-  case State::CONVERGING:
-    state_name = "converging";
-    break;
-  case State::LOCALIZED:
-    state_name = "localized";
-    break;
-  }
-
-  const Eigen::Matrix4f & pose = result.final_transformation;
-  results_stream_ << std::fixed << std::setprecision(9) << this->now().seconds() << ','
-                  << last_cloud_stamp_.seconds() << ',' << state_name << ',' << stage << ','
-                  << (result.converged ? 1 : 0) << ',' << (quality_accepted ? 1 : 0) << ','
-                  << (initial_guard_accepted ? 1 : 0) << ',' << (stability_ready ? 1 : 0) << ','
-                  << (stability_accepted ? 1 : 0) << ',' << (localized ? 1 : 0) << ',' << time_ms << ','
-                  << result.source_preprocess_time_ms << ',' << result.local_map_update_time_ms << ','
-                  << result.coarse_registration_time_ms << ',' << result.fine_registration_time_ms << ','
-                  << result.quality_evaluation_time_ms << ',' << result.score << ','
-                  << result.normalized_score << ',' << result.num_inliers << ',' << result.source_points
-                  << ',' << result.inlier_ratio << ',' << result.overlap_ratio << ','
-                  << result.planar_min_eigenvalue << ',' << result.planar_eigen_ratio << ','
-                  << result.planar_yaw_scale << ',' << pose(0, 3) << ',' << pose(1, 3) << ',' << pose(2, 3)
-                  << ',' << poseYaw(pose) << ',' << initial_dxy << ',' << initial_dyaw << ','
-                  << stability_xy << ',' << stability_yaw << '\n';
+  std::lock_guard<std::mutex> lock(results_mtx_);
+  results_stream_ << std::fixed << std::setprecision(6) << this->now().seconds() << ','
+                  << v2::LocalizationStateMachine::statusName(state_machine_.status()) << ',' << stage
+                  << ',' << active_epoch_ << ',' << (accepted ? 1 : 0) << ',' << (localized ? 1 : 0) << ','
+                  << reg.elapsed_ms << ',' << reg.quality.rmse << ',' << reg.quality.correspondences << ','
+                  << reg.quality.source_points << ',' << reg.quality.correspondence_ratio << ','
+                  << reg.quality.overlap_ratio << ',' << reg.quality.coverage_sectors << ','
+                  << reg.quality.observable_rank << ',' << nis << ',' << nis_p << ',' << map_to_odom(0, 3)
+                  << ',' << map_to_odom(1, 3) << ',' << map_to_odom(2, 3) << ','
+                  << v2::yawFromMatrix(map_to_odom) << '\n';
   results_stream_.flush();
 }
 
-GicpFilter::Result GicpRosInterface::runTwoStageAlignment(const PointCloud::Ptr & source_cloud,
-  const Eigen::Matrix4f & initial_guess,
-  const bool coarse_required,
-  double & time_ms,
-  std::string & final_stage)
+v2::Cloud::Ptr GicpRosInterface::convertOdomCloudToFilteredLocal(
+  const v2::Cloud & cloud_odom, const Eigen::Matrix4d & T_odom_body) const
 {
-  const auto start_time = std::chrono::high_resolution_clock::now();
-  Eigen::Vector3f source_origin = Eigen::Vector3f::Zero();
-  if (enable_continuous_relocalization_) {
-    std::lock_guard<std::mutex> lock(odom_mtx_);
-    source_origin = latest_odom_pose_.block<3, 1>(0, 3);
-  }
-  const GicpFilter::PreparedSource prepared_source =
-    gicp_filter_->prepareSource(source_cloud, source_origin);
-  GicpFilter::Result result;
-  double coarse_registration_time_ms = 0.0;
-  double fine_registration_time_ms = 0.0;
-  double local_map_update_time_ms = 0.0;
-  double quality_evaluation_time_ms = 0.0;
+  auto out = std::make_shared<v2::Cloud>();
+  out->points.reserve(cloud_odom.points.size());
 
-  if (coarse_required || !fine_alignment_enabled_) {
-    result = gicp_filter_->alignPrepared(prepared_source, initial_guess, -1.0, !fine_alignment_enabled_);
-    coarse_registration_time_ms = result.registration_time_ms;
-    local_map_update_time_ms += result.local_map_update_time_ms;
-    quality_evaluation_time_ms += result.quality_evaluation_time_ms;
-    final_stage = "coarse";
+  const Eigen::Matrix4d T_body_odom = v2::poseInverse(T_odom_body);
+  const Eigen::Matrix3d R_bo = T_body_odom.block<3, 3>(0, 0);
+  const Eigen::Vector3d t_bo = T_body_odom.block<3, 1>(0, 3);
 
-    if (fine_alignment_enabled_ && result.converged && result.final_transformation.allFinite()) {
-      result = gicp_filter_->alignPrepared(
-        prepared_source, result.final_transformation, fine_max_correspondence_distance_, true);
-      fine_registration_time_ms = result.registration_time_ms;
-      local_map_update_time_ms += result.local_map_update_time_ms;
-      quality_evaluation_time_ms += result.quality_evaluation_time_ms;
-      final_stage = "coarse_fine";
+  // Gravity-leveled body frame: Z matches gravity-up (camera_init Z), origin at body.
+  const double yaw_odom = v2::yawFromMatrix(T_odom_body);
+  const Eigen::Matrix3d R_level_odom =
+    Eigen::AngleAxisd(-yaw_odom, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  const Eigen::Vector3d t_odom = T_odom_body.block<3, 1>(0, 3);
+
+  for (const auto & p : cloud_odom.points) {
+    if (!v2::pointIsFinite(p)) {
+      continue;
     }
-  } else {
-    result =
-      gicp_filter_->alignPrepared(prepared_source, initial_guess, fine_max_correspondence_distance_, true);
-    fine_registration_time_ms = result.registration_time_ms;
-    local_map_update_time_ms = result.local_map_update_time_ms;
-    quality_evaluation_time_ms = result.quality_evaluation_time_ms;
-    final_stage = "fine_only";
-  }
-
-  const auto end_time = std::chrono::high_resolution_clock::now();
-  time_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
-  result.source_preprocess_time_ms = prepared_source.preprocessing_time_ms;
-  result.local_map_update_time_ms = local_map_update_time_ms;
-  result.coarse_registration_time_ms = coarse_registration_time_ms;
-  result.fine_registration_time_ms = fine_registration_time_ms;
-  result.quality_evaluation_time_ms = quality_evaluation_time_ms;
-  return result;
-}
-
-bool GicpRosInterface::isInitialCorrectionAccepted(
-  const Eigen::Matrix4f & candidate, double & translation_correction, double & yaw_correction) const
-{
-  translation_correction = std::numeric_limits<double>::quiet_NaN();
-  yaw_correction = std::numeric_limits<double>::quiet_NaN();
-  if (!initial_pose_guard_enabled_ || !has_initial_reference_pose_ || has_localized_once_) {
-    return true;
-  }
-
-  const auto delta = gicp_utils::transformDelta(initial_reference_pose_, candidate, publish_planar_tf_);
-  translation_correction = delta.translation;
-  yaw_correction = delta.rotation;
-  return translation_correction <= max_initial_translation_correction_ &&
-         yaw_correction <= max_initial_yaw_correction_;
-}
-
-bool GicpRosInterface::evaluatePoseStability(
-  Eigen::Matrix4f & representative, double & max_xy_spread, double & max_yaw_spread) const
-{
-  max_xy_spread = 0.0;
-  max_yaw_spread = 0.0;
-  if (convergence_poses_.size() < static_cast<std::size_t>(converged_count_threshold_)) {
-    return false;
-  }
-
-  for (std::size_t i = 0; i < convergence_poses_.size(); ++i) {
-    for (std::size_t j = i + 1; j < convergence_poses_.size(); ++j) {
-      const auto delta =
-        gicp_utils::transformDelta(convergence_poses_[i], convergence_poses_[j], publish_planar_tf_);
-      max_xy_spread = std::max(max_xy_spread, delta.translation);
-      max_yaw_spread = std::max(max_yaw_spread, delta.rotation);
-    }
-  }
-
-  std::size_t medoid_index = 0;
-  double best_distance_sum = std::numeric_limits<double>::infinity();
-  for (std::size_t i = 0; i < convergence_poses_.size(); ++i) {
-    double distance_sum = 0.0;
-    for (std::size_t j = 0; j < convergence_poses_.size(); ++j) {
-      const auto delta =
-        gicp_utils::transformDelta(convergence_poses_[i], convergence_poses_[j], publish_planar_tf_);
-      const double xy_distance = delta.translation / max_stability_xy_spread_;
-      const double yaw_distance = delta.rotation / max_stability_yaw_spread_;
-      distance_sum += xy_distance + yaw_distance;
-    }
-    if (distance_sum < best_distance_sum) {
-      best_distance_sum = distance_sum;
-      medoid_index = i;
-    }
-  }
-  representative = convergence_poses_[medoid_index];
-
-  return max_xy_spread <= max_stability_xy_spread_ && max_yaw_spread <= max_stability_yaw_spread_;
-}
-
-bool GicpRosInterface::isAlignmentAccepted(const GicpFilter::Result & result) const
-{
-  const bool raw_score_ok = score_threshold_ <= 0.0 || result.score <= score_threshold_;
-  const bool planar_observability_ok =
-    !planar_observability_check_enabled_ ||
-    (std::isfinite(result.planar_eigen_ratio) && result.planar_eigen_ratio >= min_planar_eigen_ratio_);
-  return result.converged && result.final_transformation.allFinite() && result.num_inliers > 0 &&
-         result.source_points > 0 && std::isfinite(result.score) &&
-         std::isfinite(result.normalized_score) && std::isfinite(result.inlier_ratio) &&
-         std::isfinite(result.overlap_ratio) && raw_score_ok &&
-         result.normalized_score <= normalized_score_threshold_ &&
-         result.inlier_ratio >= min_inlier_ratio_ && result.overlap_ratio >= min_overlap_ratio_ &&
-         planar_observability_ok;
-}
-
-void GicpRosInterface::runFSM()
-{
-  // 检查当前状态是否正在进行重定位
-  if ((state_ == State::INITIALIZING || state_ == State::CONVERGING) && !has_localized_once_) {
-    const double elapsed = (this->now() - reloc_start_time_).seconds();
-
-    // 如果超过设定的超时时间
-    if (!require_convergence_before_tf_ && elapsed > timeout_seconds_) {
-      std::cout << color_text::YELLOW << "[GICP] Relocalization timeout after " << elapsed
-                << " s (threshold: " << timeout_seconds_ << " s), fallback to default pose"
-                << color_text::RESET << std::endl;
-
-      publishDefaultPose();
-      convergence_poses_.clear();
-
-      // 进入定位完成状态
-      state_ = State::LOCALIZED;
-
-      // 停止计算以节省资源
-      if (fsm_timer_) {
-        fsm_timer_->cancel();
+    const Eigen::Vector3d p_o(p.x, p.y, p.z);
+    if (source_crop_enabled_ || height_filter_enabled_) {
+      const Eigen::Vector3d p_lvl = R_level_odom * (p_o - t_odom);
+      if (height_filter_enabled_ &&
+          (p_lvl.z() < height_filter_min_z_ || p_lvl.z() > height_filter_max_z_)) {
+        continue;
       }
-      if (lidar_sub_) {
-        lidar_sub_.reset();
+      if (source_crop_enabled_ && (p_lvl.x() < source_crop_min_x_ || p_lvl.x() > source_crop_max_x_ ||
+                                    p_lvl.y() < source_crop_min_y_ || p_lvl.y() > source_crop_max_y_ ||
+                                    p_lvl.z() < source_crop_min_z_ || p_lvl.z() > source_crop_max_z_)) {
+        continue;
       }
-
-      // 清空累积的点云
-      {
-        std::lock_guard<std::mutex> lock(cloud_mtx_);
-        accumulated_cloud_->clear();
-        current_accumulated_frames_ = 0;
-      }
-
-      return;  // 直接返回，不再执行后续的重定位逻辑
     }
+    const Eigen::Vector3d p_b = R_bo * p_o + t_bo;
+    out->points.emplace_back(
+      static_cast<float>(p_b.x()), static_cast<float>(p_b.y()), static_cast<float>(p_b.z()));
   }
 
-  PointCloud::Ptr source_cloud(new PointCloud());
+  out->width = static_cast<uint32_t>(out->points.size());
+  out->height = 1U;
+  out->is_dense = true;
+  return out;
+}
+
+void GicpRosInterface::drainPendingCloudsLocked()
+{
+  if (odom_history_.empty()) {
+    return;
+  }
+  const double latest_odom_t = odom_history_.latest().stamp_sec;
+  while (!pending_clouds_.empty()) {
+    const auto & front = pending_clouds_.front();
+    if (epoch_boundary_stamp_ >= 0.0 && front.stamp_sec <= epoch_boundary_stamp_) {
+      pending_clouds_.pop_front();
+      continue;
+    }
+    // Wait briefly if odom hasn't reached the cloud timestamp yet so we get exact bracketing interpolation.
+    if (front.stamp_sec > latest_odom_t + 0.002 && pending_clouds_.size() < 3U) {
+      break;
+    }
+    const auto odom_pose = odom_history_.poseAt(front.stamp_sec, 0.05);
+    if (odom_pose.has_value() && front.cloud_odom && !front.cloud_odom->empty()) {
+      v2::SyncedFrame frame;
+      frame.epoch = active_epoch_;
+      frame.stamp_sec = front.stamp_sec;
+      frame.T_odom_body = *odom_pose;
+      frame.cloud_local = convertOdomCloudToFilteredLocal(*front.cloud_odom, *odom_pose);
+      if (frame.cloud_local && !frame.cloud_local->empty()) {
+        frame_history_.append(std::move(frame));
+      }
+    }
+    pending_clouds_.pop_front();
+  }
+}
+
+void GicpRosInterface::sessionCallback(const ros_interfaces::msg::LioSession::SharedPtr msg)
+{
+  bool state_changed = false;
+  const double boundary_t = stampToSeconds(msg->boundary_stamp);
   {
-    std::lock_guard<std::mutex> lock(cloud_mtx_);
-
-    // 检查是否有足够的点云帧进行累积
-    if (current_accumulated_frames_ < accumulate_frames_) {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (frontend_instance_id_ == 0U) {
+      frontend_instance_id_ = msg->instance_id;
+      active_epoch_ = msg->epoch;
+      if (boundary_t > 0.0) {
+        epoch_boundary_stamp_ = std::max(epoch_boundary_stamp_, boundary_t);
+      }
+      RCLCPP_INFO(get_logger(),
+        "[LocBackend V2] Bound to Point-LIO session: instance=%llu, epoch=%llu",
+        static_cast<unsigned long long>(frontend_instance_id_),
+        static_cast<unsigned long long>(active_epoch_));
       return;
     }
 
-    *source_cloud = *accumulated_cloud_;
-    *current_source_cloud_ = *accumulated_cloud_;
+    const bool restarted = (msg->instance_id != frontend_instance_id_);
+    const bool new_epoch = restarted || (msg->epoch > active_epoch_);
+    if (!new_epoch) {
+      return;
+    }
 
-    // 提取后立即清空，避免锁覆盖后续耗时配准过程
-    accumulated_cloud_->clear();
-    current_accumulated_frames_ = 0;
+    RCLCPP_WARN(get_logger(),
+      "[LocBackend V2] Frontend session boundary: instance %llu->%llu, epoch %llu->%llu, boundary=%.6f, "
+      "reason=%s",
+      static_cast<unsigned long long>(frontend_instance_id_),
+      static_cast<unsigned long long>(msg->instance_id),
+      static_cast<unsigned long long>(active_epoch_),
+      static_cast<unsigned long long>(msg->epoch),
+      boundary_t,
+      msg->reason.c_str());
+
+    frontend_instance_id_ = msg->instance_id;
+    active_epoch_ = msg->epoch;
+    if (boundary_t > 0.0) {
+      epoch_boundary_stamp_ = std::max(epoch_boundary_stamp_, boundary_t);
+    } else if (has_odom_) {
+      epoch_boundary_stamp_ = std::max(epoch_boundary_stamp_, latest_odom_.stamp_sec);
+    }
+    odom_history_.clear();
+    frame_history_.clear();
+    pending_clouds_.clear();
+    pose_filter_.reset();
+    has_odom_ = false;
+    init_confirm_poses_.clear();
+    recent_suspect_recovery_sec_.clear();
+    // A new frontend session supersedes any reset still waiting for brake/cooldown.
+    reset_coordinator_.cancelUnsent();
+    deferred_reset_tx_.reset();
+    last_tracking_frame_stamp_ = -1.0;
+    last_recovery_frame_stamp_ = -1.0;
+
+    if (restarted && v2::LocalizationStateMachine::poseTrusted(state_machine_.status())) {
+      state_machine_.forceLost("frontend process restarted");
+    } else {
+      state_machine_.onFrontendResetCompleted();
+    }
+    state_changed = true;
   }
 
-  if (source_cloud->empty() || source_cloud->size() < 100) {
-    std::cout << color_text::YELLOW << "[GICP] Accumulated cloud is empty or too small ("
-              << source_cloud->size() << " points)." << color_text::RESET << std::endl;
+  if (state_changed) {
+    publishLocalizationState();
+  }
+}
+
+void GicpRosInterface::odomCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
+{
+  const double stamp_sec = stampToSeconds(msg->header.stamp);
+  const Eigen::Matrix4d T_odom_body = poseMsgToMatrix(msg->pose.pose);
+  const Eigen::Vector3d lin_vel(
+    msg->twist.twist.linear.x, msg->twist.twist.linear.y, msg->twist.twist.linear.z);
+  const Eigen::Vector3d ang_vel(
+    msg->twist.twist.angular.x, msg->twist.twist.angular.y, msg->twist.twist.angular.z);
+
+  if (!T_odom_body.allFinite() || !std::isfinite(stamp_sec)) {
     return;
   }
 
-  // 状态机逻辑
-  switch (state_) {
-  case State::UNINITIALIZED: {
-    if (mode_ == Mode::MULTI_GUESS) {
-      has_initial_reference_pose_ = false;
-      convergence_poses_.clear();
-      converged_count_ = 0;
-      state_ = State::INITIALIZING;
-    } else if (mode_ == Mode::INITIAL_GUESS) {
-      std::cout << color_text::BLUE << "[GICP] Initializing from parameter pose..." << color_text::RESET
-                << std::endl;
+  bool publish_tf = false;
+  bool state_changed = false;
+  bool should_trigger_reset = false;
+  std::string reset_reason;
+  Eigen::Matrix4d tf_map_odom = Eigen::Matrix4d::Identity();
+  Eigen::Matrix4d pose_map_body = Eigen::Matrix4d::Identity();
+  v2::Matrix6d pose_cov = v2::Matrix6d::Identity() * 0.01;
 
-      // Initial pose from param (map -> camera_init)
-      Eigen::Matrix4f initial_pose = Eigen::Matrix4f::Identity();
-      initial_pose.block<3, 1>(0, 3) =
-        Eigen::Vector3f(initial_pose_[0], initial_pose_[1], initial_pose_[2]);
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (epoch_boundary_stamp_ >= 0.0 && stamp_sec <= epoch_boundary_stamp_) {
+      return;
+    }
 
-      tf2::Quaternion q;
-      q.setRPY(initial_pose_[3], initial_pose_[4], initial_pose_[5]);
-      Eigen::Quaternionf q_eigen(q.w(), q.x(), q.y(), q.z());
-      initial_pose.block<3, 3>(0, 0) = q_eigen.toRotationMatrix();
+    const v2::OdomSample sample{stamp_sec, T_odom_body, lin_vel, ang_vel};
+    const auto st_now = state_machine_.status();
+    const bool trusted_now = v2::LocalizationStateMachine::poseTrusted(st_now);
+    const bool check_odom_anomaly =
+      enable_continuous_relocalization_ && !reset_coordinator_.pending() &&
+      (trusted_now || st_now == v2::LocalizationStatus::Suspect);
 
-      {
-        std::lock_guard<std::mutex> lock(pose_mtx_);
-        map_to_camera_init_ = initial_pose;
+    // Real-time drift / jump / velocity-spike guard BEFORE forwarding pose to TF!
+    if (check_odom_anomaly) {
+      bool anomaly = false;
+      bool severe = false;
+      std::ostringstream reason;
+      const double pos_norm = T_odom_body.block<3, 1>(0, 3).norm();
+      if (lin_vel.norm() > suspicious_linear_speed_ || ang_vel.norm() > suspicious_angular_speed_ ||
+          pos_norm > 200.0) {
+        anomaly = true;
+        severe = reset_on_severe_odom_jump_;
+        reason << "velocity/divergence spike: lin=" << lin_vel.norm() << "m/s, ang=" << ang_vel.norm()
+               << "rad/s, |p|=" << pos_norm << "m";
+      }
+      if (has_odom_ && stamp_sec >= latest_odom_.stamp_sec) {
+        const auto step_delta = v2::computePoseDelta(latest_odom_.T_odom_body, T_odom_body, false);
+        const double dt = stamp_sec - latest_odom_.stamp_sec;
+        if (dt < 0.25 && (step_delta.translation > max_odom_step_translation_ ||
+                           step_delta.rotation_rad > max_odom_step_rotation_rad_)) {
+          anomaly = true;
+          severe = severe || (reset_on_severe_odom_jump_ &&
+                              (step_delta.translation >= severe_jump_translation_ ||
+                                step_delta.rotation_rad >= severe_jump_rotation_rad_));
+          reason << "odom discontinuity: dtrans=" << step_delta.translation
+                 << "m, drot=" << v2::radiansToDegrees(step_delta.rotation_rad) << "deg in " << dt << "s";
+        }
       }
 
-      initial_reference_pose_ = initial_pose;
-      has_initial_reference_pose_ = true;
-      convergence_poses_.clear();
-      gicp_initialized_ = true;
-      converged_count_ = 0;
-      state_ = State::CONVERGING;
+      if (anomaly) {
+        if (!trusted_now && severe && reset_enabled_) {
+          const auto tr = state_machine_.forceLost(reason.str());
+          state_changed = tr.changed || true;
+          frame_history_.beginRecoveryBoundary();
+          last_recovery_frame_stamp_ = -1.0;
+          last_recovery_cycle_wall_ = -1.0e9;
+          RCLCPP_WARN(get_logger(),
+            "[LocBackend V2] Severe anomaly in %s -> LOST (%s)",
+            v2::LocalizationStateMachine::statusName(tr.previous),
+            tr.reason.c_str());
+          should_trigger_reset = true;
+          reset_reason = tr.reason;
+        } else if (trusted_now) {
+          const auto tr = state_machine_.onVelocityOrJumpSpike(reason.str(), severe && reset_enabled_);
+          if (tr.changed) {
+            state_changed = true;
+            frame_history_.beginRecoveryBoundary();
+            last_recovery_frame_stamp_ = -1.0;
+            last_recovery_cycle_wall_ = -1.0e9;
+            RCLCPP_WARN(get_logger(),
+              "[LocBackend V2] State %s -> %s (%s)",
+              v2::LocalizationStateMachine::statusName(tr.previous),
+              v2::LocalizationStateMachine::statusName(tr.current),
+              tr.reason.c_str());
+            if (tr.current == v2::LocalizationStatus::Lost && reset_enabled_) {
+              should_trigger_reset = true;
+              reset_reason = tr.reason;
+            }
+          }
+        }
+      }
     }
-    break;
+
+    has_odom_ = true;
+    latest_odom_ = sample;
+    last_odom_wall_sec_ = nowSteadySeconds();
+    odom_history_.add(sample);
+    drainPendingCloudsLocked();
+
+    const bool still_trusted = v2::LocalizationStateMachine::poseTrusted(state_machine_.status());
+    const Eigen::Matrix4d nominal_T_map_odom = pose_filter_.mapFromOdom();
+    if (still_trusted && pose_filter_.anchored()) {
+      trusted_projector_.updateIfNewer(nominal_T_map_odom * T_odom_body, stamp_sec, active_epoch_);
+    }
+
+    const auto proj = trusted_projector_.project(still_trusted, nominal_T_map_odom, T_odom_body);
+    if (proj.global_pose_available && state_machine_.status() != v2::LocalizationStatus::Initializing) {
+      publish_tf = true;
+      tf_map_odom = proj.T_map_odom;
+      pose_map_body = proj.T_map_body;
+      pose_cov = pose_filter_.lastCovariance();
+    }
   }
 
-  case State::INITIALIZING: {
-    std::cout << color_text::BLUE << "[GICP] Starting initial alignment (MULTI_GUESS)..."
-              << color_text::RESET << std::endl;
+  if (publish_tf) {
+    publishTransformIfMonotonic(tf_map_odom, rclcpp::Time(msg->header.stamp));
+    publishLocalizedPose(pose_map_body, pose_cov, rclcpp::Time(msg->header.stamp));
+  }
+  if (state_changed) {
+    publishLocalizationState();
+  }
+  if (should_trigger_reset) {
+    triggerFrontendReset(reset_reason, /*force_lost=*/false);
+  }
+}
 
-    const auto start_time = std::chrono::high_resolution_clock::now();
-    const GicpFilter::PreparedSource prepared_source = gicp_filter_->prepareSource(current_source_cloud_);
-    auto result = gicp_filter_->initialAlignPrepared(prepared_source, min_inlier_ratio_);
-    const double multi_guess_registration_time_ms = result.registration_time_ms;
-    double local_map_update_time_ms = result.local_map_update_time_ms;
-    double quality_evaluation_time_ms = result.quality_evaluation_time_ms;
-    std::string final_stage = "multi_guess";
-    if (fine_alignment_enabled_ && result.converged && result.final_transformation.allFinite()) {
-      result = gicp_filter_->alignPrepared(
-        prepared_source, result.final_transformation, fine_max_correspondence_distance_, true);
-      local_map_update_time_ms += result.local_map_update_time_ms;
-      quality_evaluation_time_ms += result.quality_evaluation_time_ms;
-      result.coarse_registration_time_ms = multi_guess_registration_time_ms;
-      result.fine_registration_time_ms = result.registration_time_ms;
-      final_stage = "multi_guess_fine";
+void GicpRosInterface::lidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+{
+  const double stamp_sec = stampToSeconds(msg->header.stamp);
+  if (!std::isfinite(stamp_sec)) {
+    return;
+  }
+
+  auto raw = std::make_shared<v2::Cloud>();
+  pcl::fromROSMsg(*msg, *raw);
+  if (raw->empty()) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(state_mtx_);
+  if (epoch_boundary_stamp_ >= 0.0 && stamp_sec <= epoch_boundary_stamp_) {
+    return;
+  }
+
+  PendingCloud item;
+  item.stamp_sec = stamp_sec;
+  item.frame_id = msg->header.frame_id;
+  item.cloud_odom = std::move(raw);
+  pending_clouds_.push_back(std::move(item));
+  while (pending_clouds_.size() > 8U) {
+    pending_clouds_.pop_front();
+  }
+  drainPendingCloudsLocked();
+}
+
+void GicpRosInterface::tfFallbackTimerCallback()
+{
+  bool should_publish = false;
+  Eigen::Matrix4d tf_map_odom = Eigen::Matrix4d::Identity();
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    const double since_odom = nowSteadySeconds() - last_odom_wall_sec_;
+    // When 100Hz odom is actively arriving, odomCallback publishes exact-stamped TF directly.
+    // Wait >250ms (more than one 10Hz LiDAR scan period) before fallback timer stamps with
+    // this->now(), so fallback never steals timestamps from regular 100Hz odom bursts.
+    if (since_odom < 0.25) {
+      return;
     }
-    result.source_preprocess_time_ms = prepared_source.preprocessing_time_ms;
-    result.local_map_update_time_ms = local_map_update_time_ms;
-    result.quality_evaluation_time_ms = quality_evaluation_time_ms;
-    const auto end_time = std::chrono::high_resolution_clock::now();
-    const double time_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
-    const bool quality_accepted = isAlignmentAccepted(result);
+    const auto st = state_machine_.status();
+    if (st == v2::LocalizationStatus::Initializing) {
+      return;
+    }
+    const bool trusted = v2::LocalizationStateMachine::poseTrusted(st);
+    const Eigen::Matrix4d odom_pose = has_odom_ ? latest_odom_.T_odom_body : Eigen::Matrix4d::Identity();
+    const auto proj = trusted_projector_.project(trusted, pose_filter_.mapFromOdom(), odom_pose);
+    if (proj.global_pose_available) {
+      should_publish = true;
+      tf_map_odom = proj.T_map_odom;
+    }
+  }
+  if (should_publish) {
+    publishTransformIfMonotonic(tf_map_odom, this->now());
+  }
+}
 
-    if (quality_accepted) {
-      std::cout << color_text::GREEN << "[GICP] Initial alignment accepted: raw_score=" << result.score
-                << ", normalized_score=" << result.normalized_score << ", inliers=" << result.num_inliers
-                << "/" << result.source_points << ", inlier_ratio=" << result.inlier_ratio
-                << ", overlap=" << result.overlap_ratio << ", planar_ratio=" << result.planar_eigen_ratio
-                << color_text::RESET << std::endl;
+void GicpRosInterface::publishTransformIfMonotonic(
+  const Eigen::Matrix4d & T_map_odom, const rclcpp::Time & stamp)
+{
+  if (!tf_broadcaster_ || !T_map_odom.allFinite()) {
+    return;
+  }
+  const int64_t stamp_ns = stamp.nanoseconds();
+  {
+    std::lock_guard<std::mutex> lock(tf_mtx_);
+    if (stamp_ns <= 0 || stamp_ns <= last_tf_stamp_ns_) {
+      return;
+    }
+    last_tf_stamp_ns_ = stamp_ns;
+  }
 
-      // GICP 计算的是 Source(camera_init) -> Target(map) 的变换
-      {
-        std::lock_guard<std::mutex> lock(pose_mtx_);
-        map_to_camera_init_ = result.final_transformation;
+  const Eigen::Matrix4d T_out = publish_planar_tf_ ? v2::projectPlanar(T_map_odom) : T_map_odom;
+  geometry_msgs::msg::TransformStamped tf_msg;
+  tf_msg.header.stamp = stamp;
+  tf_msg.header.frame_id = map_frame_;
+  tf_msg.child_frame_id = odom_frame_;
+  tf_msg.transform.translation.x = T_out(0, 3);
+  tf_msg.transform.translation.y = T_out(1, 3);
+  tf_msg.transform.translation.z = T_out(2, 3);
+  const Eigen::Quaterniond q(T_out.block<3, 3>(0, 0));
+  const Eigen::Quaterniond qn = q.normalized();
+  tf_msg.transform.rotation.x = qn.x();
+  tf_msg.transform.rotation.y = qn.y();
+  tf_msg.transform.rotation.z = qn.z();
+  tf_msg.transform.rotation.w = qn.w();
+  tf_broadcaster_->sendTransform(tf_msg);
+}
+
+void GicpRosInterface::publishLocalizedPose(
+  const Eigen::Matrix4d & T_map_body, const v2::Matrix6d & covariance_local, const rclcpp::Time & stamp)
+{
+  if (!pub_pose_ || pub_pose_->get_subscription_count() == 0U || !T_map_body.allFinite()) {
+    return;
+  }
+  geometry_msgs::msg::PoseWithCovarianceStamped msg;
+  msg.header.stamp = stamp;
+  msg.header.frame_id = map_frame_;
+  msg.pose.pose.position.x = T_map_body(0, 3);
+  msg.pose.pose.position.y = T_map_body(1, 3);
+  msg.pose.pose.position.z = T_map_body(2, 3);
+  const Eigen::Quaterniond q = Eigen::Quaterniond(T_map_body.block<3, 3>(0, 0)).normalized();
+  msg.pose.pose.orientation.x = q.x();
+  msg.pose.pose.orientation.y = q.y();
+  msg.pose.pose.orientation.z = q.z();
+  msg.pose.pose.orientation.w = q.w();
+  for (int r = 0; r < 6; ++r) {
+    for (int c = 0; c < 6; ++c) {
+      msg.pose.covariance[static_cast<std::size_t>(r * 6 + c)] = covariance_local(r, c);
+    }
+  }
+  pub_pose_->publish(msg);
+}
+
+void GicpRosInterface::publishLocalizationState()
+{
+  if (!pub_state_) {
+    return;
+  }
+  std_msgs::msg::String msg;
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    const auto snap = state_machine_.snapshot();
+    std::ostringstream oss;
+    oss << "status=" << v2::LocalizationStateMachine::statusName(snap.status)
+        << ";pose_trusted=" << (v2::LocalizationStateMachine::poseTrusted(snap.status) ? "true" : "false")
+        << ";tf_frozen=" << (v2::LocalizationStateMachine::tfFrozen(snap.status) ? "true" : "false")
+        << ";epoch=" << active_epoch_ << ";generation=" << snap.generation
+        << ";reset_pending=" << (reset_coordinator_.pending() ? "true" : "false")
+        << ";resets_completed=" << reset_coordinator_.completedResets() << ";rmse=" << std::fixed
+        << std::setprecision(4) << last_reg_result_.quality.rmse
+        << ";overlap=" << last_reg_result_.quality.overlap_ratio
+        << ";rank=" << last_reg_result_.quality.observable_rank << ";nis=" << last_innovation_.nis
+        << ";reason=" << snap.reason;
+    msg.data = oss.str();
+  }
+  pub_state_->publish(msg);
+}
+
+void GicpRosInterface::publishDefaultPose()
+{
+  const Eigen::Matrix4d default_T = v2::poseFromXyzRpy(default_pose_on_timeout_);
+  Eigen::Matrix4d tf_out = default_T;
+  rclcpp::Time stamp = this->now();
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    const Eigen::Matrix4d odom_T = has_odom_ ? latest_odom_.T_odom_body : Eigen::Matrix4d::Identity();
+    const double t_sec = has_odom_ ? latest_odom_.stamp_sec : stamp.seconds();
+    pose_filter_.anchor(default_T * odom_T, odom_T, v2::Matrix6d::Identity() * 0.05, t_sec, active_epoch_);
+    trusted_projector_.commitCorrection(default_T * odom_T, t_sec, active_epoch_);
+    state_machine_.onTrustedCorrection(
+      "timeout fallback to default pose", v2::TrustedCorrectionSource::Relocalization);
+    tf_out = pose_filter_.mapFromOdom();
+  }
+  publishTransformIfMonotonic(tf_out, stamp);
+  publishLocalizationState();
+}
+
+void GicpRosInterface::maintenanceTimerCallback()
+{
+  SingleFlightGuard guard(maintenance_running_);
+  if (!guard || !registration_.ready()) {
+    return;
+  }
+
+  // Check if a pre-reset brake settle window has elapsed and the deferred reset should now be sent.
+  std::optional<v2::FrontendResetTransaction> due_deferred_tx;
+  std::string due_deferred_reason;
+  bool waiting_to_send = false;
+  std::optional<v2::FrontendResetTransaction> retry_tx;
+  v2::LocalizationStatus current_status = v2::LocalizationStatus::Initializing;
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (deferred_reset_tx_.has_value()) {
+      if (nowResetClockSeconds() >= deferred_reset_ready_sec_ &&
+          reset_coordinator_.tryMarkSent(nowSteadySeconds())) {
+        due_deferred_tx = deferred_reset_tx_;
+        due_deferred_reason = deferred_reset_reason_;
+        deferred_reset_tx_.reset();
+      } else {
+        waiting_to_send = true;
       }
-
-      gicp_initialized_ = true;
-      last_icp_time_ = this->now();
-      converged_count_ = 0;
-      convergence_poses_.clear();
-      recordAlignmentResult(final_stage,
-        result,
-        true,
-        true,
-        false,
-        false,
-        false,
-        time_ms,
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::quiet_NaN(),
-        0.0,
-        0.0);
-      state_ = State::CONVERGING;
     } else {
-      std::cout << color_text::YELLOW
-                << "[GICP] Initial alignment rejected: converged=" << (result.converged ? "true" : "false")
-                << ", raw_score=" << result.score << ", normalized_score=" << result.normalized_score
-                << " (required<=" << normalized_score_threshold_ << "), inliers=" << result.num_inliers
-                << "/" << result.source_points << ", inlier_ratio=" << result.inlier_ratio
-                << " (required>=" << min_inlier_ratio_ << "), overlap=" << result.overlap_ratio
-                << " (required>=" << min_overlap_ratio_ << "), planar_ratio=" << result.planar_eigen_ratio
-                << ". Retrying..." << color_text::RESET << std::endl;
-      recordAlignmentResult(final_stage,
-        result,
-        false,
-        true,
-        false,
-        false,
-        false,
-        time_ms,
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::quiet_NaN(),
-        0.0,
-        0.0);
-      state_ = State::UNINITIALIZED;
+      retry_tx = reset_coordinator_.retryIfExpired(nowSteadySeconds(), reset_response_timeout_);
     }
-    break;
+    current_status = state_machine_.status();
   }
-  case State::CONVERGING: {
-    if (!gicp_initialized_) {
-      state_ = State::UNINITIALIZED;
-      break;
+  if (waiting_to_send) {
+    return;
+  }
+  if (due_deferred_tx.has_value()) {
+    sendFrontendResetTransaction(*due_deferred_tx, due_deferred_reason);
+    return;
+  }
+  if (retry_tx.has_value()) {
+    RCLCPP_WARN(get_logger(),
+      "[LocBackend V2] Frontend reset tx=%llu timed out; retrying with same idempotency key",
+      static_cast<unsigned long long>(retry_tx->transaction_id));
+    sendFrontendResetTransaction(*retry_tx, "idempotent_retry");
+    return;
+  }
+
+  if (v2::LocalizationStateMachine::recoveryPath(current_status)) {
+    runRecoveryCycle();
+  } else if (enable_continuous_relocalization_) {
+    runTrackingCycle();
+  }
+}
+
+void GicpRosInterface::runRecoveryCycle()
+{
+  const double now_wall = nowSteadySeconds();
+  v2::RelocalizationRequest req;
+  v2::SyncedFrame capture_frame;
+  uint64_t capture_epoch = 0;
+  uint64_t capture_generation = 0;
+  int accumulated_frames = 0;
+  bool timed_out = false;
+
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    const auto st = state_machine_.status();
+    if (!v2::LocalizationStateMachine::recoveryPath(st) || reset_coordinator_.pending()) {
+      return;
     }
 
-    std::cout << color_text::BLUE << "[GICP] Verifying convergence (Count: " << converged_count_ << "/"
-              << converged_count_threshold_ << ")..." << color_text::RESET << std::endl;
+    if (st == v2::LocalizationStatus::Initializing && enable_timeout_fallback_ &&
+        (now_wall - start_wall_sec_) > timeout_seconds_) {
+      timed_out = true;
+    } else {
+      if ((now_wall - last_recovery_cycle_wall_) < recovery_period_) {
+        return;
+      }
+      if (frame_history_.empty()) {
+        return;
+      }
+      const bool recovery_only = (st != v2::LocalizationStatus::Initializing);
+      const auto acc = frame_history_.accumulate(recovery_source_cfg_, recovery_only);
+      if (acc.frame_count < recovery_source_cfg_.min_frames || !acc.cloud || acc.cloud->empty()) {
+        return;
+      }
+      capture_frame = frame_history_.latest();
+      if (capture_frame.stamp_sec <= last_recovery_frame_stamp_ + 1.0e-9) {
+        return;
+      }
 
-    Eigen::Matrix4f initial_guess = Eigen::Matrix4f::Identity();
-    {
-      std::lock_guard<std::mutex> lock(pose_mtx_);
-      initial_guess = map_to_camera_init_;
+      last_recovery_cycle_wall_ = now_wall;
+      last_recovery_frame_stamp_ = capture_frame.stamp_sec;
+      capture_epoch = active_epoch_;
+      capture_generation = state_machine_.generation();
+      accumulated_frames = acc.frame_count;
+
+      req.status = st;
+      req.source_local = acc.cloud;
+      req.T_odom_body = capture_frame.T_odom_body;
+      req.source_information_scale = 1.0 / static_cast<double>(std::max(1, acc.frame_count));
+      if (!manual_global_recovery_ && trusted_projector_.hasPose()) {
+        req.last_trusted_map_body = trusted_projector_.trustedMapBodyPose();
+      }
+      if (st == v2::LocalizationStatus::Initializing && active_epoch_ == 0U && startup_hint_enabled_) {
+        // initial_pose represents map -> camera_init; compute expected map -> body.
+        const Eigen::Matrix4d T_map_init_hint = v2::poseFromXyzRpy(initial_pose_);
+        req.startup_hint_map_body = T_map_init_hint * capture_frame.T_odom_body;
+        req.force_startup_hint_only = startup_hint_force_until_matched_;
+      }
+    }
+  }
+
+  if (timed_out) {
+    RCLCPP_WARN(get_logger(),
+      "[LocBackend V2] Initialization timed out after %.1f s; falling back to default pose",
+      timeout_seconds_);
+    publishDefaultPose();
+    return;
+  }
+
+  // Heavy Scan Context + parallel coarse-to-fine verification executes OUTSIDE state_mtx_.
+  const v2::RelocalizationOutcome outcome = relocalizer_->run(req);
+
+  bool publish_state = false;
+  bool publish_tf = false;
+  bool should_reset_frontend = false;
+  std::string reset_reason;
+  Eigen::Matrix4d committed_map_odom = Eigen::Matrix4d::Identity();
+  rclcpp::Time committed_stamp = this->now();
+
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (active_epoch_ != capture_epoch || state_machine_.generation() != capture_generation ||
+        reset_coordinator_.pending()) {
+      return;
     }
 
-    double time_ms = 0.0;
-    std::string final_stage;
-    const bool coarse_required =
-      !fine_alignment_enabled_ || !coarse_first_window_only_ || convergence_poses_.empty();
-    auto result =
-      runTwoStageAlignment(current_source_cloud_, initial_guess, coarse_required, time_ms, final_stage);
-    const bool quality_accepted = isAlignmentAccepted(result);
-    double initial_dxy = std::numeric_limits<double>::quiet_NaN();
-    double initial_dyaw = std::numeric_limits<double>::quiet_NaN();
-    const bool initial_guard_accepted =
-      isInitialCorrectionAccepted(result.final_transformation, initial_dxy, initial_dyaw);
+    last_reg_result_ = outcome.best_registration;
+    latest_debug_source_local_ = req.source_local;
+    latest_debug_stamp_sec_ = capture_frame.stamp_sec;
 
-    if (quality_accepted && initial_guard_accepted) {
-      if (has_localized_once_ && has_last_successful_pose_) {
-        const Eigen::Matrix4f prev = last_successful_pose_;
-        const Eigen::Matrix4f candidate = result.final_transformation;
-
-        const double dx = static_cast<double>(candidate(0, 3) - prev(0, 3));
-        const double dy = static_cast<double>(candidate(1, 3) - prev(1, 3));
-        const double trans_jump = std::hypot(dx, dy);
-
-        const double prev_yaw =
-          std::atan2(static_cast<double>(prev(1, 0)), static_cast<double>(prev(0, 0)));
-        const double cand_yaw =
-          std::atan2(static_cast<double>(candidate(1, 0)), static_cast<double>(candidate(0, 0)));
-        const double yaw_jump = std::atan2(std::sin(cand_yaw - prev_yaw), std::cos(cand_yaw - prev_yaw));
-
-        if (trans_jump > max_translation_jump_ || std::abs(yaw_jump) > max_yaw_jump_) {
-          std::cout << color_text::YELLOW
-                    << "[GICP] Reject in CONVERGING due to jump from last successful pose: dxy="
-                    << trans_jump << "m (limit=" << max_translation_jump_ << "), dyaw=" << yaw_jump
-                    << "rad (limit=" << max_yaw_jump_ << ")" << color_text::RESET << std::endl;
-          recordAlignmentResult(final_stage,
-            result,
-            true,
-            true,
-            false,
-            false,
-            false,
-            time_ms,
-            initial_dxy,
-            initial_dyaw,
-            0.0,
-            0.0);
-          converged_count_ = 0;
-          convergence_poses_.clear();
-          state_ = State::UNINITIALIZED;
-          gicp_initialized_ = false;
-          break;
+    if (outcome.success) {
+      bool confirmed = true;
+      if (req.status == v2::LocalizationStatus::Initializing && init_confirm_windows_ > 1) {
+        init_confirm_poses_.push_back(outcome.T_map_odom);
+        while (init_confirm_poses_.size() > static_cast<std::size_t>(init_confirm_windows_)) {
+          init_confirm_poses_.pop_front();
         }
-      }
-
-      gicp_utils::printEvaluation(initial_guess, result.final_transformation, time_ms);
-
-      std::cout << color_text::GREEN << "[GICP] Converged: raw_score=" << result.score
-                << ", normalized_score=" << result.normalized_score << ", inliers=" << result.num_inliers
-                << "/" << result.source_points << ", inlier_ratio=" << result.inlier_ratio
-                << ", overlap=" << result.overlap_ratio << ", planar_ratio=" << result.planar_eigen_ratio
-                << color_text::RESET << std::endl;
-
-      convergence_poses_.push_back(result.final_transformation);
-      while (convergence_poses_.size() > static_cast<std::size_t>(converged_count_threshold_)) {
-        convergence_poses_.pop_front();
-      }
-      converged_count_ = static_cast<int>(convergence_poses_.size());
-
-      Eigen::Matrix4f representative = result.final_transformation;
-      double stability_xy = 0.0;
-      double stability_yaw = 0.0;
-      const bool stability_ready =
-        convergence_poses_.size() >= static_cast<std::size_t>(converged_count_threshold_);
-      const bool stability_accepted =
-        stability_ready && evaluatePoseStability(representative, stability_xy, stability_yaw);
-
-      if (stability_accepted) {
-        {
-          std::lock_guard<std::mutex> lock(pose_mtx_);
-          map_to_camera_init_ = representative;
-        }
-        std::cout << color_text::GREEN << "[GICP] Localization confirmed from " << converged_count_
-                  << " independent windows: max_dxy=" << stability_xy << "m, max_dyaw=" << stability_yaw
-                  << "rad" << color_text::RESET << std::endl;
-        state_ = State::LOCALIZED;
-        has_localized_once_ = true;
-        has_last_successful_pose_ = true;
-        {
-          std::lock_guard<std::mutex> lock(pose_mtx_);
-          last_successful_pose_ = map_to_camera_init_;
-        }
-
-        // Publish TF immediately, then keep periodic publish by tf timer
-        Eigen::Matrix4f pose_snapshot = Eigen::Matrix4f::Identity();
-        {
-          std::lock_guard<std::mutex> lock(pose_mtx_);
-          pose_snapshot = map_to_camera_init_;
-        }
-        gicp_utils::publishCurrentTransform(
-          tf_broadcaster_, map_frame_, pose_snapshot, this->now(), publish_planar_tf_);
-        if (!enable_continuous_relocalization_) {
-          // Suspend operations to save resources
-          std::cout << color_text::BLUE << "[GICP] Suspending GICP update timer and lidar subscription."
-                    << color_text::RESET << std::endl;
-          if (fsm_timer_) {
-            fsm_timer_->cancel();
-          }
-          // Reset subscriber to stop receiving data completely
-          if (lidar_sub_) {
-            lidar_sub_.reset();
-          }
+        if (static_cast<int>(init_confirm_poses_.size()) < init_confirm_windows_) {
+          confirmed = false;
+          RCLCPP_INFO(get_logger(),
+            "[LocBackend V2] Cold-start match %zu/%d (source=%s, rmse=%.4f, overlap=%.3f, tried=%d)",
+            init_confirm_poses_.size(),
+            init_confirm_windows_,
+            outcome.source_label.c_str(),
+            outcome.best_registration.quality.rmse,
+            outcome.best_registration.quality.overlap_ratio,
+            outcome.tried_verifications);
         } else {
-          tracking_lost_count_ = 0;
-        }
-      } else {
-        if (stability_ready) {
-          std::cout << color_text::YELLOW << "[GICP] Pose windows are not stable: max_dxy=" << stability_xy
-                    << "m (limit=" << max_stability_xy_spread_ << "), max_dyaw=" << stability_yaw
-                    << "rad (limit=" << max_stability_yaw_spread_ << "). Sliding the validation window."
-                    << color_text::RESET << std::endl;
-          convergence_poses_.pop_front();
-          converged_count_ = static_cast<int>(convergence_poses_.size());
-        }
-        {
-          std::lock_guard<std::mutex> lock(pose_mtx_);
-          map_to_camera_init_ = result.final_transformation;
+          double max_xy = 0.0;
+          double max_yaw = 0.0;
+          for (std::size_t i = 0; i < init_confirm_poses_.size(); ++i) {
+            for (std::size_t j = i + 1; j < init_confirm_poses_.size(); ++j) {
+              const auto d = v2::computePoseDelta(init_confirm_poses_[i], init_confirm_poses_[j], true);
+              max_xy = std::max(max_xy, d.translation);
+              max_yaw = std::max(max_yaw, d.rotation_rad);
+            }
+          }
+          if (max_xy > init_confirm_xy_spread_ || max_yaw > init_confirm_yaw_spread_) {
+            confirmed = false;
+            RCLCPP_WARN(get_logger(),
+              "[LocBackend V2] Cold-start confirmation spread too large (dxy=%.3fm, dyaw=%.3frad); sliding",
+              max_xy,
+              max_yaw);
+            init_confirm_poses_.pop_front();
+          }
         }
       }
-      GicpFilter::Result recorded_result = result;
-      if (stability_accepted) {
-        recorded_result.final_transformation = representative;
+
+      if (confirmed && req.status == v2::LocalizationStatus::Suspect && reset_enabled_ &&
+          pose_filter_.anchored()) {
+        const auto odom_shift = v2::computePoseDelta(pose_filter_.mapFromOdom(), outcome.T_map_odom, false);
+        const double now_reset_t = nowResetClockSeconds();
+        while (!recent_suspect_recovery_sec_.empty() &&
+               (now_reset_t - recent_suspect_recovery_sec_.front()) > 10.0) {
+          recent_suspect_recovery_sec_.pop_front();
+        }
+        const bool large_odom_shift =
+          (odom_shift.translation > 0.80 || v2::radiansToDegrees(odom_shift.rotation_rad) > 10.0);
+        const bool repeated_suspect_drift = (recent_suspect_recovery_sec_.size() >= 2U);
+        if (large_odom_shift || repeated_suspect_drift) {
+          std::ostringstream oss;
+          oss << "frontend drift detected in SUSPECT (map->odom shift=" << odom_shift.translation
+              << "m, " << v2::radiansToDegrees(odom_shift.rotation_rad)
+              << "deg, recent_suspect_recoveries=" << recent_suspect_recovery_sec_.size() << ")";
+          state_machine_.forceLost(oss.str());
+          publish_state = true;
+          should_reset_frontend = true;
+          reset_reason = oss.str();
+          confirmed = false;
+          RCLCPP_WARN(get_logger(), "[LocBackend V2] Escalating SUSPECT -> LOST + reset: %s",
+            reset_reason.c_str());
+        } else {
+          recent_suspect_recovery_sec_.push_back(now_reset_t);
+        }
       }
-      recordAlignmentResult(final_stage,
-        recorded_result,
-        true,
-        true,
-        stability_ready,
-        stability_accepted,
-        stability_accepted,
-        time_ms,
-        initial_dxy,
-        initial_dyaw,
-        stability_xy,
-        stability_yaw);
+
+      if (confirmed) {
+        manual_global_recovery_ = false;
+        init_confirm_poses_.clear();
+        pose_filter_.anchor(outcome.T_map_body,
+          capture_frame.T_odom_body,
+          outcome.covariance_local,
+          capture_frame.stamp_sec,
+          capture_epoch);
+        committed_map_odom = pose_filter_.mapFromOdom();
+        const Eigen::Matrix4d latest_odom_T =
+          has_odom_ ? latest_odom_.T_odom_body : capture_frame.T_odom_body;
+        const double latest_t = has_odom_ ? latest_odom_.stamp_sec : capture_frame.stamp_sec;
+        trusted_projector_.commitCorrection(committed_map_odom * latest_odom_T, latest_t, active_epoch_);
+        latest_debug_map_body_ = committed_map_odom * capture_frame.T_odom_body;
+
+        const auto tr = state_machine_.onTrustedCorrection(
+          "recovered via " + outcome.source_label, v2::TrustedCorrectionSource::Relocalization);
+        last_tracking_frame_stamp_ = capture_frame.stamp_sec;
+        last_tracking_cycle_wall_ = now_wall;
+        publish_state = true;
+        publish_tf = true;
+        committed_stamp =
+          rclcpp::Time(static_cast<int64_t>(latest_t * 1.0e9), this->get_clock()->get_clock_type());
+        if (committed_stamp.nanoseconds() <= 0) {
+          committed_stamp = this->now();
+        }
+        RCLCPP_INFO(get_logger(),
+          "[LocBackend V2] LOCALIZED -> NORMAL (prev=%s, source=%s, epoch=%llu, frames=%d, "
+          "rmse=%.4fm, corr=%d/%d, overlap=%.3f, rank=%d/6, tried=%d, map->odom=[%.3f, %.3f, %.3f, "
+          "yaw=%.2fdeg])",
+          v2::LocalizationStateMachine::statusName(tr.previous),
+          outcome.source_label.c_str(),
+          static_cast<unsigned long long>(active_epoch_),
+          accumulated_frames,
+          outcome.best_registration.quality.rmse,
+          outcome.best_registration.quality.correspondences,
+          outcome.best_registration.quality.source_points,
+          outcome.best_registration.quality.overlap_ratio,
+          outcome.best_registration.quality.observable_rank,
+          outcome.tried_verifications,
+          committed_map_odom(0, 3),
+          committed_map_odom(1, 3),
+          committed_map_odom(2, 3),
+          v2::radiansToDegrees(v2::yawFromMatrix(committed_map_odom)));
+        recordCsvRow(
+          outcome.source_label, outcome.best_registration, true, true, 0.0, 1.0, committed_map_odom);
+      }
     } else {
-      if (!quality_accepted) {
-        std::cout << color_text::YELLOW
-                  << "[GICP] Rejected: converged=" << (result.converged ? "true" : "false")
-                  << ", raw_score=" << result.score << ", normalized_score=" << result.normalized_score
-                  << " (required<=" << normalized_score_threshold_ << "), inliers=" << result.num_inliers
-                  << "/" << result.source_points << ", inlier_ratio=" << result.inlier_ratio
-                  << " (required>=" << min_inlier_ratio_ << "), overlap=" << result.overlap_ratio
-                  << " (required>=" << min_overlap_ratio_ << "), planar_ratio=" << result.planar_eigen_ratio
-                  << ". Resetting validation window." << color_text::RESET << std::endl;
-      } else {
-        std::cout << color_text::YELLOW << "[GICP] Rejected by initial pose guard: dxy=" << initial_dxy
-                  << "m (limit=" << max_initial_translation_correction_ << "), dyaw=" << initial_dyaw
-                  << "rad (limit=" << max_initial_yaw_correction_ << ")" << color_text::RESET << std::endl;
-      }
-      recordAlignmentResult(final_stage,
-        result,
-        quality_accepted,
-        initial_guard_accepted,
+      const auto tr = state_machine_.onRecoveryFailure(suspect_failures_before_lost_, "scan_context");
+      publish_state = true;
+      RCLCPP_WARN(get_logger(),
+        "[LocBackend V2] Recovery pending: status=%s, reason=%s, tried=%d, outside_radius=%d, "
+        "best_sc_dist=%.3f",
+        v2::LocalizationStateMachine::statusName(tr.current),
+        tr.reason.c_str(),
+        outcome.tried_verifications,
+        outcome.outside_radius,
+        outcome.best_descriptor_distance);
+      recordCsvRow("recovery_failed",
+        outcome.best_registration,
         false,
         false,
-        false,
-        time_ms,
-        initial_dxy,
-        initial_dyaw,
+        std::numeric_limits<double>::quiet_NaN(),
         0.0,
-        0.0);
-      converged_count_ = 0;
-      convergence_poses_.clear();
-      state_ = State::UNINITIALIZED;
-      gicp_initialized_ = false;
-    }
-    break;
-  }
-  case State::LOCALIZED: {
-    if (!enable_continuous_relocalization_) {
-      break;
-    }
-
-    Eigen::Matrix4f initial_guess = Eigen::Matrix4f::Identity();
-    {
-      std::lock_guard<std::mutex> lock(pose_mtx_);
-      initial_guess = map_to_camera_init_;
-    }
-    double time_ms = 0.0;
-    std::string final_stage;
-    const bool coarse_required = !fine_alignment_enabled_ || !coarse_first_window_only_;
-    auto result =
-      runTwoStageAlignment(current_source_cloud_, initial_guess, coarse_required, time_ms, final_stage);
-    const bool quality_accepted = isAlignmentAccepted(result);
-    bool jump_accepted = false;
-
-    if (quality_accepted) {
-      const Eigen::Matrix4f prev = has_last_successful_pose_ ? last_successful_pose_ : map_to_camera_init_;
-      const Eigen::Matrix4f candidate = result.final_transformation;
-
-      const auto delta = gicp_utils::transformDelta(prev, candidate, publish_planar_tf_);
-      const double trans_jump = delta.translation;
-      const double yaw_jump = delta.rotation;
-
-      if (trans_jump <= max_translation_jump_ && std::abs(yaw_jump) <= max_yaw_jump_) {
-        jump_accepted = true;
-        {
-          std::lock_guard<std::mutex> lock(pose_mtx_);
-          map_to_camera_init_ = candidate;
-        }
-        has_last_successful_pose_ = true;
-        last_successful_pose_ = candidate;
-        tracking_lost_count_ = 0;
-      } else {
-        std::cout << color_text::YELLOW
-                  << "[GICP] Reject large jump in LOCALIZED: translation=" << trans_jump
-                  << "m (limit=" << max_translation_jump_ << "), dyaw=" << yaw_jump
-                  << "rad (limit=" << max_yaw_jump_ << ")" << color_text::RESET << std::endl;
-        tracking_lost_count_++;
+        pose_filter_.mapFromOdom());
+      // An implausible global match alone is not evidence of a bad frontend.
+      if (tr.current == v2::LocalizationStatus::Lost && reset_enabled_ && outcome.outside_radius == 0) {
+        should_reset_frontend = true;
+        reset_reason = tr.reason;
       }
-    } else {
-      tracking_lost_count_++;
     }
-
-    recordAlignmentResult(final_stage,
-      result,
-      quality_accepted,
-      jump_accepted,
-      false,
-      false,
-      quality_accepted && jump_accepted,
-      time_ms,
-      std::numeric_limits<double>::quiet_NaN(),
-      std::numeric_limits<double>::quiet_NaN(),
-      0.0,
-      0.0);
-
-    if (tracking_lost_count_ >= max_tracking_lost_count_) {
-      std::cerr << color_text::RED << "[GICP] Tracking lost reached threshold, fallback to UNINITIALIZED."
-                << color_text::RESET << std::endl;
-      state_ = State::UNINITIALIZED;
-      gicp_initialized_ = false;
-      convergence_poses_.clear();
-    }
-    break;
   }
 
-  default:
-    break;
+  if (publish_tf) {
+    publishTransformIfMonotonic(committed_map_odom, committed_stamp);
+  }
+  if (publish_state) {
+    publishLocalizationState();
+  }
+  if (should_reset_frontend) {
+    triggerFrontendReset(reset_reason, /*force_lost=*/false);
+  }
+}
+
+void GicpRosInterface::runTrackingCycle()
+{
+  const double now_wall = nowSteadySeconds();
+  v2::SyncedFrame capture_frame;
+  v2::Cloud::Ptr source_cloud;
+  v2::FilterPrediction prediction;
+  uint64_t capture_epoch = 0;
+  uint64_t capture_generation = 0;
+  int accumulated_frames = 0;
+
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (!v2::LocalizationStateMachine::poseTrusted(state_machine_.status()) || !pose_filter_.anchored() ||
+        reset_coordinator_.pending()) {
+      return;
+    }
+    if ((now_wall - last_tracking_cycle_wall_) < tracking_correction_period_) {
+      return;
+    }
+    if (frame_history_.empty()) {
+      return;
+    }
+    capture_frame = frame_history_.latest();
+    if (capture_frame.stamp_sec <= last_tracking_frame_stamp_ + 1.0e-9) {
+      return;
+    }
+    const auto acc = frame_history_.accumulate(tracking_source_cfg_, /*recovery_only=*/false);
+    if (acc.frame_count < tracking_source_cfg_.min_frames || !acc.cloud || acc.cloud->empty()) {
+      return;
+    }
+
+    last_tracking_cycle_wall_ = now_wall;
+    last_tracking_frame_stamp_ = capture_frame.stamp_sec;
+    capture_epoch = active_epoch_;
+    capture_generation = state_machine_.generation();
+    accumulated_frames = acc.frame_count;
+    source_cloud = acc.cloud;
+    prediction = pose_filter_.predict(capture_frame.T_odom_body, capture_frame.stamp_sec);
+  }
+
+  // Run fine-first adaptive coarse-to-fine registration OUTSIDE state_mtx_.
+  const double info_scale = 1.0 / static_cast<double>(std::max(1, accumulated_frames));
+  const v2::RegistrationResult reg =
+    registration_.align(*source_cloud, prediction.T_map_body, info_scale, /*force_coarse=*/false);
+
+  bool publish_state = false;
+  bool publish_tf = false;
+  Eigen::Matrix4d updated_map_odom = Eigen::Matrix4d::Identity();
+  rclcpp::Time updated_stamp = this->now();
+
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (active_epoch_ != capture_epoch || state_machine_.generation() != capture_generation ||
+        !v2::LocalizationStateMachine::poseTrusted(state_machine_.status())) {
+      return;
+    }
+
+    last_reg_result_ = reg;
+    latest_debug_source_local_ = source_cloud;
+    latest_debug_stamp_sec_ = capture_frame.stamp_sec;
+
+    const bool degraded = state_machine_.status() == v2::LocalizationStatus::ObsDegraded;
+    if (!(degraded ? reg.canRestoreTracking() : reg.modelValid())) {
+      pose_filter_.propagateOnly(prediction, capture_frame.T_odom_body, capture_frame.stamp_sec);
+      std::ostringstream reason;
+      reason << "rmse=" << reg.quality.rmse << ", corr=" << reg.quality.correspondences << "/"
+             << reg.quality.source_points << ", overlap=" << reg.quality.overlap_ratio
+             << ", rank=" << reg.quality.observable_rank;
+      const auto tr = state_machine_.onObservationModelInvalid(reason.str(), model_invalid_before_suspect_);
+      publish_state = true;
+      if (tr.current == v2::LocalizationStatus::Suspect) {
+        frame_history_.beginRecoveryBoundary();
+        last_recovery_frame_stamp_ = -1.0;
+        last_recovery_cycle_wall_ = -1.0e9;
+      }
+      RCLCPP_WARN(get_logger(),
+        "[LocBackend V2] Tracking ModelInvalid -> %s (%s)",
+        v2::LocalizationStateMachine::statusName(tr.current),
+        tr.reason.c_str());
+      recordCsvRow("tracking_model_invalid", reg, false, false, 0.0, 0.0, pose_filter_.mapFromOdom());
+    } else {
+      const Eigen::Matrix4d corr = v2::poseInverse(prediction.T_map_body) * reg.T_map_source;
+      const double delta_t = corr.block<3, 1>(0, 3).norm();
+      const double delta_r = v2::rotationAngleFromMatrix(corr);
+      const bool physical_conflict =
+        (max_translation_correction_ > 0.0 && delta_t > max_translation_correction_) ||
+        (max_rotation_correction_rad_ > 0.0 && delta_r > max_rotation_correction_rad_);
+
+      const auto inn = v2::PoseChainFilter::assessInnovation(prediction.T_map_body,
+        prediction.covariance_local,
+        reg.T_map_source,
+        reg.measurement_information.sqrt_information_right);
+      last_innovation_ = inn;
+
+      const bool nis_conflict = inn.valid && inn.upper_tail_probability < innovation_rejection_probability_;
+
+      if (physical_conflict || nis_conflict) {
+        pose_filter_.propagateOnly(prediction, capture_frame.T_odom_body, capture_frame.stamp_sec);
+        std::ostringstream reason;
+        if (physical_conflict) {
+          reason << "physical cap delta_t=" << delta_t << "m, delta_r=" << v2::radiansToDegrees(delta_r)
+                 << "deg";
+        } else {
+          reason << "NIS=" << inn.nis << "/" << inn.degrees_of_freedom
+                 << " p=" << inn.upper_tail_probability << " delta_t=" << delta_t
+                 << "m delta_r=" << v2::radiansToDegrees(delta_r) << "deg";
+        }
+        const auto tr = state_machine_.onCorrectionConflict(reason.str(), conflicts_before_suspect_);
+        publish_state = true;
+        if (tr.current == v2::LocalizationStatus::Suspect) {
+          frame_history_.beginRecoveryBoundary();
+          last_recovery_frame_stamp_ = -1.0;
+          last_recovery_cycle_wall_ = -1.0e9;
+        }
+        RCLCPP_WARN(get_logger(),
+          "[LocBackend V2] Tracking conflict -> %s (%s)",
+          v2::LocalizationStateMachine::statusName(tr.current),
+          tr.reason.c_str());
+        recordCsvRow("tracking_conflict",
+          reg,
+          false,
+          true,
+          inn.nis,
+          inn.upper_tail_probability,
+          pose_filter_.mapFromOdom());
+      } else if (inn.valid) {
+        const auto upd = pose_filter_.update(prediction,
+          reg.T_map_source,
+          reg.measurement_information.sqrt_information_right,
+          capture_frame.T_odom_body,
+          capture_frame.stamp_sec);
+        if (upd.updated) {
+          updated_map_odom = upd.T_map_odom;
+          const Eigen::Matrix4d latest_odom_T =
+            has_odom_ ? latest_odom_.T_odom_body : capture_frame.T_odom_body;
+          const double latest_t = has_odom_ ? latest_odom_.stamp_sec : capture_frame.stamp_sec;
+          trusted_projector_.commitCorrection(updated_map_odom * latest_odom_T, latest_t, active_epoch_);
+          latest_debug_map_body_ = upd.T_map_body;
+          const auto tr = state_machine_.onTrustedCorrection(
+            "tracking scan-to-map accepted", v2::TrustedCorrectionSource::RegularObservation);
+          publish_state = tr.changed;
+          publish_tf = true;
+          updated_stamp =
+            rclcpp::Time(static_cast<int64_t>(latest_t * 1.0e9), this->get_clock()->get_clock_type());
+          if (updated_stamp.nanoseconds() <= 0) {
+            updated_stamp = this->now();
+          }
+          recordCsvRow(reg.used_coarse_level ? "tracking_coarse_fine" : "tracking_fine",
+            reg,
+            true,
+            true,
+            inn.nis,
+            inn.upper_tail_probability,
+            updated_map_odom);
+        }
+      } else {
+        pose_filter_.propagateOnly(prediction, capture_frame.T_odom_body, capture_frame.stamp_sec);
+      }
+    }
+  }
+
+  if (publish_tf) {
+    publishTransformIfMonotonic(updated_map_odom, updated_stamp);
+  }
+  if (publish_state) {
+    publishLocalizationState();
+  }
+}
+
+bool GicpRosInterface::triggerFrontendReset(const std::string & reason, const bool force_lost)
+{
+  if (!reset_enabled_ || !frontend_reset_client_) {
+    return false;
+  }
+  if (!frontend_reset_client_->service_is_ready()) {
+    RCLCPP_WARN_THROTTLE(get_logger(),
+      *get_clock(),
+      2000,
+      "[LocBackend V2] Frontend reset service %s is not ready yet",
+      reset_service_name_.c_str());
+    return false;
+  }
+
+  std::optional<v2::FrontendResetTransaction> tx;
+  bool defer_send = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    const double now_wall = nowSteadySeconds();
+    // Automatic escalation has already declared this epoch LOST. Keep recovery
+    // inhibited until dispatch even when the previous reset is still cooling down.
+    if (!force_lost && state_machine_.status() != v2::LocalizationStatus::Lost) {
+      return false;
+    }
+    tx = reset_coordinator_.begin(
+      now_wall, reset_min_gap_, active_epoch_, /*queue_during_cooldown=*/!force_lost);
+    if (!tx.has_value()) {
+      return false;
+    }
+    if (force_lost && state_machine_.status() != v2::LocalizationStatus::Lost) {
+      state_machine_.forceLost(reason);
+    }
+    if (reset_pre_brake_delay_ > 0.0 || !reset_coordinator_.tryMarkSent(now_wall)) {
+      defer_send = true;
+      deferred_reset_tx_ = *tx;
+      deferred_reset_reason_ = reason;
+      deferred_reset_ready_sec_ = nowResetClockSeconds() + reset_pre_brake_delay_;
+    }
+  }
+
+  // Always publish state immediately so downstream NavExecutor brakes on reset_pending=true.
+  publishLocalizationState();
+  if (defer_send) {
+    RCLCPP_WARN(get_logger(),
+      "[LocBackend V2] Holding Point-LIO online reset for %.2fs brake settle and remaining cooldown: "
+      "tx=%llu, target_epoch=%llu, "
+      "reason=%s",
+      reset_pre_brake_delay_,
+      static_cast<unsigned long long>(tx->transaction_id),
+      static_cast<unsigned long long>(tx->target_epoch),
+      reason.c_str());
+    return true;
+  }
+  sendFrontendResetTransaction(*tx, reason);
+  return true;
+}
+
+void GicpRosInterface::sendFrontendResetTransaction(
+  const v2::FrontendResetTransaction & tx, const std::string & reason)
+{
+  auto req = std::make_shared<ros_interfaces::srv::ResetLioFrontend::Request>();
+  req->requester_instance_id = tx.requester_instance_id;
+  req->transaction_id = tx.transaction_id;
+  req->target_epoch = tx.target_epoch;
+  req->reason = reason;
+
+  RCLCPP_WARN(get_logger(),
+    "[LocBackend V2] Requesting Point-LIO online reset: tx=%llu, target_epoch=%llu, reason=%s",
+    static_cast<unsigned long long>(tx.transaction_id),
+    static_cast<unsigned long long>(tx.target_epoch),
+    reason.c_str());
+
+  const uint64_t tx_id = tx.transaction_id;
+  frontend_reset_client_->async_send_request(
+    req, [this, tx_id](rclcpp::Client<ros_interfaces::srv::ResetLioFrontend>::SharedFuture future) {
+      this->handleFrontendResetResponse(std::move(future), tx_id);
+    });
+}
+
+void GicpRosInterface::handleFrontendResetResponse(
+  rclcpp::Client<ros_interfaces::srv::ResetLioFrontend>::SharedFuture future, const uint64_t tx_id)
+{
+  ros_interfaces::srv::ResetLioFrontend::Response::SharedPtr resp;
+  try {
+    resp = future.get();
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_logger(), "[LocBackend V2] Frontend reset call threw: %s", e.what());
+    return;
+  }
+  if (!resp) {
+    return;
+  }
+
+  using Resp = ros_interfaces::srv::ResetLioFrontend::Response;
+  bool publish_state = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (resp->outcome == Resp::IN_PROGRESS) {
+      return;
+    }
+    const bool ok = (resp->outcome == Resp::COMPLETED || resp->outcome == Resp::INDETERMINATE);
+    if (!reset_coordinator_.completeTransaction(tx_id, ok)) {
+      return;
+    }
+    if (ok) {
+      frontend_instance_id_ = resp->frontend_instance_id;
+      active_epoch_ = std::max(active_epoch_, resp->current_epoch);
+      const double boundary_t = stampToSeconds(resp->boundary_stamp);
+      if (boundary_t > 0.0) {
+        epoch_boundary_stamp_ = std::max(epoch_boundary_stamp_, boundary_t);
+      } else if (has_odom_) {
+        epoch_boundary_stamp_ = std::max(epoch_boundary_stamp_, latest_odom_.stamp_sec);
+      }
+      odom_history_.clear();
+      frame_history_.clear();
+      pending_clouds_.clear();
+      pose_filter_.reset();
+      has_odom_ = false;
+      init_confirm_poses_.clear();
+      recent_suspect_recovery_sec_.clear();
+      last_tracking_frame_stamp_ = -1.0;
+      last_recovery_frame_stamp_ = -1.0;
+      last_recovery_cycle_wall_ = -1.0e9;
+      state_machine_.onFrontendResetCompleted();
+      publish_state = true;
+      RCLCPP_INFO(get_logger(),
+        "[LocBackend V2] Point-LIO online reset COMPLETED: epoch=%llu, boundary=%.6f; awaiting clean "
+        "frames "
+        "for global relocalization",
+        static_cast<unsigned long long>(active_epoch_),
+        epoch_boundary_stamp_);
+    } else {
+      RCLCPP_WARN(get_logger(),
+        "[LocBackend V2] Point-LIO reset REJECTED (tx=%llu, current_epoch=%llu): %s",
+        static_cast<unsigned long long>(tx_id),
+        static_cast<unsigned long long>(resp->current_epoch),
+        resp->message.c_str());
+    }
+  }
+  if (publish_state) {
+    publishLocalizationState();
+  }
+}
+
+void GicpRosInterface::handleRelocalizeService(
+  const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+  std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+{
+  (void)request;
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    state_machine_.forceLost("manual relocalization requested");
+    manual_global_recovery_ = true;
+    frame_history_.beginRecoveryBoundary();
+    last_recovery_frame_stamp_ = -1.0;
+    last_recovery_cycle_wall_ = -1.0e9;
+    init_confirm_poses_.clear();
+  }
+  publishLocalizationState();
+  response->success = true;
+  response->message = "Global relocalization triggered";
+}
+
+void GicpRosInterface::handleCoordinatedResetService(
+  const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+  std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+{
+  (void)request;
+  const bool accepted = triggerFrontendReset("manual coordinated reset", /*force_lost=*/true);
+  response->success = accepted;
+  response->message =
+    accepted ? "Coordinated Point-LIO online reset initiated" : "Reset service unavailable or cooling down";
+}
+
+void GicpRosInterface::visualizationTimerCallback()
+{
+  if (!visualization_en_) {
+    return;
+  }
+  const rclcpp::Time now_stamp = this->now();
+  if (pub_target_raw_ && target_cloud_viz_ && pub_target_raw_->get_subscription_count() > 0U) {
+    sensor_msgs::msg::PointCloud2 msg;
+    pcl::toROSMsg(*target_cloud_viz_, msg);
+    msg.header.frame_id = map_frame_;
+    msg.header.stamp = now_stamp;
+    pub_target_raw_->publish(msg);
+  }
+
+  v2::Cloud::ConstPtr src;
+  Eigen::Matrix4d T_map_body = Eigen::Matrix4d::Identity();
+  bool has_pose = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    src = latest_debug_source_local_;
+    T_map_body = latest_debug_map_body_;
+    has_pose = trusted_projector_.hasPose();
+  }
+  if (!src || src->empty()) {
+    return;
+  }
+
+  if (pub_source_cropped_ && pub_source_cropped_->get_subscription_count() > 0U) {
+    sensor_msgs::msg::PointCloud2 msg;
+    pcl::toROSMsg(*src, msg);
+    msg.header.frame_id = "body";
+    msg.header.stamp = now_stamp;
+    pub_source_cropped_->publish(msg);
+  }
+  if (pub_source_aligned_ && has_pose && pub_source_aligned_->get_subscription_count() > 0U) {
+    const auto aligned = v2::transformCloud(*src, T_map_body);
+    sensor_msgs::msg::PointCloud2 msg;
+    pcl::toROSMsg(*aligned, msg);
+    msg.header.frame_id = map_frame_;
+    msg.header.stamp = now_stamp;
+    pub_source_aligned_->publish(msg);
   }
 }
 

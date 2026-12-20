@@ -37,6 +37,8 @@ public:
   KalmanTracker() = default;
 
   void configure(const TrackerConfig & config);
+  // Drop predictions after a processing gap, preserving the generation's ID allocator.
+  void clearTracks() { tracked_objects_.clear(); }
   void update(std::vector<Detected_Obj> & current_objects, float dt);
 
 private:

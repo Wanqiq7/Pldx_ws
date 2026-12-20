@@ -18,7 +18,8 @@ double elapsedMs(const std::chrono::steady_clock::time_point & start)
 long long steadyNowNs()
 {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
-    std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::chrono::steady_clock::now().time_since_epoch())
+    .count();
 }
 
 double hzFrom(double count, double first_stamp, double last_stamp)
@@ -53,7 +54,7 @@ void writeCsvLine(std::ofstream & stream, const std::vector<std::string> & field
 
 }  // namespace
 
-PerformanceMonitor::ScopedTimer::ScopedTimer(PerformanceMonitor * monitor, double RuntimeStats::*field)
+PerformanceMonitor::ScopedTimer::ScopedTimer(PerformanceMonitor * monitor, double RuntimeStats::* field)
 : monitor_(monitor), field_(field)
 {
   if (monitor_ && monitor_->enabled() && field_) {
@@ -256,7 +257,7 @@ void PerformanceMonitor::close()
   }
 }
 
-void PerformanceMonitor::addElapsed(double RuntimeStats::*field, double elapsed_ms)
+void PerformanceMonitor::addElapsed(double RuntimeStats::* field, double elapsed_ms)
 {
   if (!field) {
     return;
@@ -388,21 +389,20 @@ void PerformanceMonitor::maybeWriteSummary(double stamp)
     std::cerr << "[ROGMapPerf] win=" << std::fixed << std::setprecision(2) << duration
               << "s cloud_cb_hz=" << cloud_hz << " map_update_hz=" << valid_hz
               << "Hz field_update=" << field_hz << "Hz\n"
-              << "  time_ms: total=" << stats_.total_update_time
-              << " raycast=" << stats_.raycast_time
-              << " projection=" << stats_.projection_total_time
-              << " field=" << stats_.field_time
-              << '\n'
-              << "  cells: free=" << stats_.free_count
-              << " passable=" << stats_.passable_count
-              << " occupied=" << stats_.occupied_count
-              << " unknown=" << stats_.unknown_count << '\n'
+              << "  time_ms: total=" << stats_.total_update_time << " raycast=" << stats_.raycast_time
+              << " projection=" << stats_.projection_total_time << " field=" << stats_.field_time << '\n'
+              << "  cells: free=" << stats_.free_count << " passable=" << stats_.passable_count
+              << " occupied=" << stats_.occupied_count << " unknown=" << stats_.unknown_count << '\n'
               << "  classification: thin=" << stats_.projection_thin_surface_count
               << " solid_wall=" << stats_.projection_vertical_wall_count
               << " hollow_tunnel=" << stats_.projection_hollow_tunnel_count
               << " ambiguous=" << stats_.projection_ambiguous_occupied_count
               << " empty=" << stats_.projection_empty_column_count
-              << " insufficient=" << stats_.projection_insufficient_observation_count << std::endl;
+              << " insufficient=" << stats_.projection_insufficient_observation_count << '\n'
+              << "  terrain3d: flat=" << stats_.terrain_flat_count
+              << " slope=" << stats_.terrain_slope_count << " tunnel=" << stats_.terrain_tunnel_count
+              << " cliff=" << stats_.terrain_cliff_count << " obstacle=" << stats_.terrain_obstacle_count
+              << " dyn_fg=" << stats_.dynamic_foreground_count << std::endl;
   }
   resetWindow(stamp);
 }

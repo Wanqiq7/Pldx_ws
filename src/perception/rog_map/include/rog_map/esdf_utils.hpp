@@ -5,6 +5,15 @@
 
 namespace rog_map {
 
+struct EDTScratch
+{
+  std::vector<float> tmp;
+  std::vector<float> f;
+  std::vector<float> d;
+  std::vector<float> z;
+  std::vector<int> v;
+};
+
 class ESDFUtils
 {
 public:
@@ -12,6 +21,12 @@ public:
   // Output is squared distance in grid cells.
   static void computeEDT2D(
     int width, int height, const std::vector<uint8_t> & mask, std::vector<double> & dist_sq_out);
+
+  static void computeEDT2D(int width,
+    int height,
+    const std::vector<uint8_t> & mask,
+    std::vector<float> & dist_sq_out,
+    EDTScratch & scratch);
 
 private:
   static void computeEDT1D(const std::vector<double> & f, std::vector<double> & d);

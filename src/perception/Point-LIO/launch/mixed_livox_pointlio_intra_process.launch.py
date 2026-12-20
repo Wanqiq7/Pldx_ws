@@ -11,6 +11,7 @@ def generate_launch_description():
     return LaunchDescription(
         [
             DeclareLaunchArgument("chassis_enabled", default_value="true"),
+            DeclareLaunchArgument("container_thread_num", default_value="4"),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
                     PathJoinSubstitution(
@@ -36,6 +37,7 @@ def generate_launch_description():
                     "chassis_enabled": LaunchConfiguration("chassis_enabled"),
                     "use_intra_process": "true",
                     "container_name": "livox_pointlio_container",
+                    "container_thread_num": LaunchConfiguration("container_thread_num"),
                     "log_level": "info",
                 }.items(),
             )

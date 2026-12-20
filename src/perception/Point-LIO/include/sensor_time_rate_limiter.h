@@ -3,8 +3,7 @@
 #include <cmath>
 #include <limits>
 
-namespace point_lio
-{
+namespace point_lio {
 
 class SensorTimeRateLimiter
 {
@@ -15,8 +14,7 @@ public:
       return false;
     }
 
-    if (!std::isfinite(last_publish_sensor_time_) ||
-        sensor_time < last_publish_sensor_time_) {
+    if (!std::isfinite(last_publish_sensor_time_) || sensor_time < last_publish_sensor_time_) {
       last_publish_sensor_time_ = sensor_time;
       return true;
     }
@@ -30,6 +28,8 @@ public:
     last_publish_sensor_time_ = sensor_time;
     return true;
   }
+
+  void reset() { last_publish_sensor_time_ = std::numeric_limits<double>::quiet_NaN(); }
 
 private:
   double last_publish_sensor_time_ = std::numeric_limits<double>::quiet_NaN();

@@ -54,6 +54,15 @@ void transformPriorMapPoint(
 bool initializePriorMapTransformOnce(
   PriorMapData & prior_map, const PriorMapTransform2D & transform);
 
+// Even a small yaw change can move distant samples across cell boundaries.
+// Only reuse the same transform by default. Approximation requires explicit tolerances.
+bool updatePriorMapTransform(PriorMapData & prior_map,
+  const PriorMapTransform2D & transform,
+  double translation_eps = 0.0,
+  double yaw_eps = 0.0);
+
+void invalidatePriorMapTransform(PriorMapData & prior_map);
+
 bool refreshPriorMapProjectionCache(PriorMapData & prior_map,
   int min_global_x,
   int min_global_y,

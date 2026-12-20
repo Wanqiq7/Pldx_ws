@@ -86,6 +86,15 @@
             interval: 3600                                    # how many LiDAR frames saved in each pcd file;
                                                             # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
 
+        reset:
+            service_name: "/point_lio/reset"
+            session_topic: "/point_lio/session"
+            online_imu_init_count: 30
+
+        debug:
+            allow_drift_injection: False
+            inject_drift_service: "/point_lio/inject_drift"
+
         # Physical chassis output; enabled explicitly by this robot's launch files.
         chassis:
             pivot_xyz:

@@ -18,6 +18,8 @@ struct Track
   Eigen::Matrix2d covariance;
   bool confirmed{};
   double firstHit{};
+
+  static constexpr double coastTime() { return 0.45; }
 };
 
 struct TrackSnapshot

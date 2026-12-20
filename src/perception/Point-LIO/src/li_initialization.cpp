@@ -256,7 +256,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr & msg)
       // 直接处理单帧点云数据
 
       if (!ptr->points.empty()) {
-        pending_lidar_buffer.emplace_back(ptr);  // 加入点云缓冲区
+        pending_lidar_buffer.emplace_back(ptr);                                       // 加入点云缓冲区
         pending_time_buffer.emplace_back(rclcpp::Time(msg->header.stamp).seconds());  // 加入时间缓冲区
       }
     }
@@ -265,10 +265,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr & msg)
   if (statistics_enabled) {
     const double preprocess_ms = (omp_get_wtime() - preprocess_start_time) * 1000.0;
     point_lio::RuntimeStatistics::instance().recordLidarCallback(
-      last_timestamp_lidar,
-      preprocess_ms,
-      pending_lidar_buffer.size(),
-      lidar_buffer.size());
+      last_timestamp_lidar, preprocess_ms, pending_lidar_buffer.size(), lidar_buffer.size());
   }
 
   sig_buffer.notify_all();
@@ -359,10 +356,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::SharedPtr & msg)
   if (statistics_enabled) {
     const double preprocess_ms = (omp_get_wtime() - preprocess_start_time) * 1000.0;
     point_lio::RuntimeStatistics::instance().recordLidarCallback(
-      last_timestamp_lidar,
-      preprocess_ms,
-      pending_lidar_buffer.size(),
-      lidar_buffer.size());
+      last_timestamp_lidar, preprocess_ms, pending_lidar_buffer.size(), lidar_buffer.size());
   }
   sig_buffer.notify_all();
 }
@@ -423,8 +417,7 @@ void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in)
         status = 2;
       } else if (imu_time_inte > 0.0 && sensor_dt > 1.5 * imu_time_inte) {
         status = 1;
-        estimated_missing =
-          std::max(0, static_cast<int>(std::llround(sensor_dt / imu_time_inte)) - 1);
+        estimated_missing = std::max(0, static_cast<int>(std::llround(sensor_dt / imu_time_inte)) - 1);
       }
     }
 
@@ -436,16 +429,10 @@ void imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr & msg_in)
     imu_record.arrival_dt = arrival_dt;
     imu_record.estimated_missing = estimated_missing;
     imu_record.status = status;
-    imu_record.gyro = {
-      msg_in->angular_velocity.x,
-      msg_in->angular_velocity.y,
-      msg_in->angular_velocity.z};
+    imu_record.gyro = {msg_in->angular_velocity.x, msg_in->angular_velocity.y, msg_in->angular_velocity.z};
     imu_record.acc = {
-      msg_in->linear_acceleration.x,
-      msg_in->linear_acceleration.y,
-      msg_in->linear_acceleration.z};
-    imu_record.pending_queue_size =
-      pending_imu_deque.size() + static_cast<std::size_t>(status != 3);
+      msg_in->linear_acceleration.x, msg_in->linear_acceleration.y, msg_in->linear_acceleration.z};
+    imu_record.pending_queue_size = pending_imu_deque.size() + static_cast<std::size_t>(status != 3);
     point_lio::RuntimeStatistics::instance().recordImu(imu_record);
     last_imu_arrival_time = arrival_time;
     has_last_imu_arrival_time = true;
@@ -504,10 +491,7 @@ bool sync_packages(MeasureGroup & meas)
     flush_pending_sensor_data_locked();
     available_last_timestamp_imu = last_timestamp_imu;
     point_lio::RuntimeStatistics::instance().recordSensorQueues(
-      pending_lidar_frames,
-      lidar_buffer.size(),
-      pending_imu_samples,
-      imu_deque.size());
+      pending_lidar_frames, lidar_buffer.size(), pending_imu_samples, imu_deque.size());
   }
 
   {
@@ -617,6 +601,7 @@ bool sync_packages(MeasureGroup & meas)
       // 收集从LiDAR开始到结束时间段内的所有IMU数据
 
       if (p_imu->imu_need_init_) {  // 检查IMU是否需要初始化数据
+        meas.imu.clear();
         double imu_time = get_time_sec(imu_deque.front()->header.stamp);
         imu_next = *(imu_deque.front());  // 保存下一帧IMU数据
         meas.imu.shrink_to_fit();         // 优化IMU数据向量内存
@@ -643,6 +628,7 @@ bool sync_packages(MeasureGroup & meas)
       // 收集LiDAR时间窗口 + 积分时间内的IMU数据，用于纯惯导传播
 
       if (p_imu->imu_need_init_) {  // 检查IMU是否需要初始化数据
+        meas.imu.clear();
         double imu_time = get_time_sec(imu_deque.front()->header.stamp);
         meas.imu.shrink_to_fit();  // 优化内存使用
         imu_next = *(imu_deque.front());
@@ -673,4 +659,24 @@ bool sync_packages(MeasureGroup & meas)
 
     return true;  // 同步完成，返回成功
   }
+}
+
+double clear_sensor_buffers_for_reset()
+{
+  std::lock_guard<std::mutex> lock(mtx_buffer);
+  const double boundary = std::max({last_timestamp_lidar, last_timestamp_imu, 0.0});
+  pending_lidar_buffer.clear();
+  pending_time_buffer.clear();
+  pending_imu_deque.clear();
+  lidar_buffer.clear();
+  time_buffer.clear();
+  imu_deque.clear();
+  if (ptr_con) {
+    ptr_con->clear();
+  }
+  frame_ct = 0;
+  lidar_pushed = false;
+  imu_pushed = false;
+  lose_lid = false;
+  return boundary;
 }

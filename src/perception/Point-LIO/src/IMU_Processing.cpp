@@ -74,14 +74,16 @@ ImuProcess::~ImuProcess()
  *          - IMU失效需要重新初始化时
  *          - 检测到大幅跳跃或异常时
  */
-void ImuProcess::Reset()
+void ImuProcess::Reset(int custom_init_count)
 {
-  RCLCPP_WARN(logger, "reset ImuProcess");  // 输出重置警告信息
-  mean_acc = V3D(0, 0, 0.0);                // 重置加速度计均值
-  mean_gyr = V3D(0, 0, 0);                  // 重置陀螺仪均值
-  imu_need_init_ = true;                    // 设置需要重新初始化
-  init_iter_num = 1;                        // 重置初始化计数器
-  after_imu_init_ = false;                  // 重置初始化完成标志
+  RCLCPP_WARN(logger, "reset ImuProcess (init_count_limit=%d)", custom_init_count);
+  mean_acc = V3D(0, 0, 0.0);  // 重置加速度计均值
+  mean_gyr = V3D(0, 0, 0);    // 重置陀螺仪均值
+  imu_need_init_ = true;      // 设置需要重新初始化
+  b_first_frame_ = true;      // 重置首帧标志，确保重新初始化均值
+  init_iter_num = 1;          // 重置初始化计数器
+  init_count_limit = custom_init_count > 0 ? custom_init_count : MAX_INI_COUNT;
+  after_imu_init_ = false;  // 重置初始化完成标志
 
   time_last_scan = 0.0;  // 重置上次扫描时间
 }
@@ -115,7 +117,7 @@ void ImuProcess::Set_init(Eigen::Vector3d & tmp_gravity, Eigen::Matrix3d & rot)
 
   // 计算两个重力向量的余弦值（点积）
   double align_cos = gravity_.transpose() * tmp_gravity;
-  align_cos = align_cos / gravity_.norm() / tmp_gravity.norm();
+  align_cos = std::clamp(align_cos / gravity_.norm() / tmp_gravity.norm(), -1.0, 1.0);
 
   // 根据对齐情况计算旋转矩阵
   if (align_norm < 1e-6) {  // 向量几乎平行或反平行
@@ -153,12 +155,13 @@ void ImuProcess::IMU_init(const MeasureGroup & meas, int & N)
    ** 2. 将加速度测量值归一化为单位重力 **/
 
   // 输出初始化进度
-  RCLCPP_INFO(logger, "IMU Initializing: %.1f %%", double(N) / MAX_INI_COUNT * 100);
+  RCLCPP_INFO(logger, "IMU Initializing: %.1f %%", double(N) / std::max(1, init_count_limit) * 100);
   V3D cur_acc, cur_gyr;  // 当前帧的加速度和角速度
 
   // 处理第一帧数据
   if (b_first_frame_) {
-    Reset();                 // 重置所有状态
+    mean_acc = V3D(0, 0, 0.0);
+    mean_gyr = V3D(0, 0, 0.0);
     N = 1;                   // 初始化计数器
     b_first_frame_ = false;  // 清除首帧标志
 
@@ -169,6 +172,8 @@ void ImuProcess::IMU_init(const MeasureGroup & meas, int & N)
     // 初始化均值为第一帧数据
     mean_acc << imu_acc.x, imu_acc.y, imu_acc.z;
     mean_gyr << gyr_acc.x, gyr_acc.y, gyr_acc.z;
+    initial_gyro = mean_gyr;
+    initial_stamp = rclcpp::Time(meas.imu.front()->header.stamp).seconds();
   }
 
   // 处理当前测量组中的所有IMU数据
@@ -186,6 +191,9 @@ void ImuProcess::IMU_init(const MeasureGroup & meas, int & N)
 
     N++;  // 增加样本计数
   }
+  const double dt = rclcpp::Time(meas.imu.back()->header.stamp).seconds() - initial_stamp;
+  if (dt > 0.)
+    angular_acceleration = (cur_gyr - initial_gyro) / dt;
 }
 
 /**
@@ -227,7 +235,7 @@ void ImuProcess::Process(const MeasureGroup & meas, PointCloudXYZI::Ptr cur_pcl_
         imu_need_init_ = true;
 
         // 检查是否达到初始化完成条件
-        if (init_iter_num > MAX_INI_COUNT) {
+        if (init_iter_num > init_count_limit) {
           // 初始化完成
           RCLCPP_INFO(logger, "IMU Initializing: %.1f %%", 100.0);
           imu_need_init_ = false;        // 清除初始化标志

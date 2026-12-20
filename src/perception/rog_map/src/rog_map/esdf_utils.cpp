@@ -7,6 +7,73 @@
 namespace rog_map {
 namespace {
 constexpr double kInf = 1.0e20;
+constexpr float kInfF = 1.0e12f;
+
+inline void computeEDT1DFloat(const float * f, int n, float * d, int * v, float * z) noexcept
+{
+  if (n <= 0) {
+    return;
+  }
+
+  int k = 0;
+  v[0] = 0;
+  z[0] = -kInfF;
+  z[1] = kInfF;
+
+  for (int q = 1; q < n; ++q) {
+    const float fq = f[q];
+    if (fq >= kInfF * 0.5f) {
+      continue;
+    }
+    const float q_f = static_cast<float>(q);
+    const float fq_plus_qq = fq + q_f * q_f;
+    float s = 0.0f;
+    while (true) {
+      const int p = v[k];
+      const float fp = f[p];
+      if (fp >= kInfF * 0.5f) {
+        if (k == 0) {
+          v[0] = q;
+          z[0] = -kInfF;
+          z[1] = kInfF;
+          goto next_q;
+        }
+        --k;
+        continue;
+      }
+      const float p_f = static_cast<float>(p);
+      s = (fq_plus_qq - (fp + p_f * p_f)) / (2.0f * static_cast<float>(q - p));
+      if (s > z[k]) {
+        break;
+      }
+      if (k == 0) {
+        break;
+      }
+      --k;
+    }
+    ++k;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = kInfF;
+  next_q:;
+  }
+
+  if (f[v[0]] >= kInfF * 0.5f) {
+    std::fill(d, d + n, kInfF);
+    return;
+  }
+
+  int kk = 0;
+  for (int q = 0; q < n; ++q) {
+    const float q_f = static_cast<float>(q);
+    while (z[kk + 1] < q_f) {
+      ++kk;
+    }
+    const int p = v[kk];
+    const float diff = static_cast<float>(q - p);
+    d[q] = diff * diff + f[p];
+  }
+}
 
 inline void computeEDT1DNoAlloc(
   const std::vector<double> & f, std::vector<double> & d, std::vector<int> & v, std::vector<double> & z)
@@ -129,6 +196,64 @@ void ESDFUtils::computeEDT2D(
         dist_sq_out[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] =
           d_col[static_cast<size_t>(y)];
       }
+    }
+  }
+}
+
+void ESDFUtils::computeEDT2D(int width,
+  int height,
+  const std::vector<uint8_t> & mask,
+  std::vector<float> & dist_sq_out,
+  EDTScratch & scratch)
+{
+  if (width <= 0 || height <= 0) {
+    throw std::invalid_argument("ESDFUtils::computeEDT2D: invalid width/height");
+  }
+  const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height);
+  if (mask.size() != expected) {
+    throw std::invalid_argument("ESDFUtils::computeEDT2D: mask size mismatch");
+  }
+
+  const size_t max_dim = static_cast<size_t>(std::max(width, height));
+  if (scratch.tmp.size() != expected) {
+    scratch.tmp.resize(expected);
+  }
+  if (scratch.f.size() < max_dim) {
+    scratch.f.resize(max_dim);
+    scratch.d.resize(max_dim);
+    scratch.v.resize(max_dim);
+    scratch.z.resize(max_dim + 1);
+  }
+  if (dist_sq_out.size() != expected) {
+    dist_sq_out.resize(expected);
+  }
+
+  float * f_ptr = scratch.f.data();
+  float * d_ptr = scratch.d.data();
+  int * v_ptr = scratch.v.data();
+  float * z_ptr = scratch.z.data();
+  const uint8_t * mask_ptr = mask.data();
+  float * tmp_ptr = scratch.tmp.data();
+  float * out_ptr = dist_sq_out.data();
+
+  // Pass 1: 1D EDT along rows; write transposed into tmp (column-major for Pass 2 cache locality!)
+  for (int y = 0; y < height; ++y) {
+    const uint8_t * mrow = mask_ptr + static_cast<size_t>(y) * static_cast<size_t>(width);
+    for (int x = 0; x < width; ++x) {
+      f_ptr[x] = (mrow[x] == 0U) ? 0.0f : kInfF;
+    }
+    computeEDT1DFloat(f_ptr, width, d_ptr, v_ptr, z_ptr);
+    for (int x = 0; x < width; ++x) {
+      tmp_ptr[static_cast<size_t>(x) * static_cast<size_t>(height) + static_cast<size_t>(y)] = d_ptr[x];
+    }
+  }
+
+  // Pass 2: 1D EDT along contiguous columns of transposed tmp
+  for (int x = 0; x < width; ++x) {
+    const float * col = tmp_ptr + static_cast<size_t>(x) * static_cast<size_t>(height);
+    computeEDT1DFloat(col, height, d_ptr, v_ptr, z_ptr);
+    for (int y = 0; y < height; ++y) {
+      out_ptr[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] = d_ptr[y];
     }
   }
 }

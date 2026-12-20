@@ -227,12 +227,14 @@ void DBSCANClusterAlg::clusterSegment(const pcl::PointCloud<pcl::PointXYZ>::Ptr 
     if (width > length) {
       std::swap(length, width);
       std::swap(primary, secondary);
-      if (primary.x() * secondary.y() - primary.y() * secondary.x() < 0.0f) {
-        secondary = -secondary;
-      }
-      // Keep projection center consistent after axis swap.
-      std::swap(min_p, min_s);
-      std::swap(max_p, max_s);
+      // Right-handed basis (old secondary, -old primary). Reverse the
+      // interval as well as the axis so the physical center stays fixed.
+      secondary = -secondary;
+      const float old_min_p = min_p, old_max_p = max_p;
+      min_p = min_s;
+      max_p = max_s;
+      min_s = -old_max_p;
+      max_s = -old_min_p;
     }
 
     const float c_p = 0.5f * (min_p + max_p);

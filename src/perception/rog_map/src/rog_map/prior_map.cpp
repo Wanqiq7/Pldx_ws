@@ -403,6 +403,53 @@ bool initializePriorMapTransformOnce(
   return true;
 }
 
+bool updatePriorMapTransform(PriorMapData & prior_map,
+  const PriorMapTransform2D & transform,
+  double translation_eps,
+  double yaw_eps)
+{
+  if (!prior_map.loaded) {
+    return false;
+  }
+  if (!std::isfinite(transform.tx) || !std::isfinite(transform.ty) ||
+      !std::isfinite(transform.yaw) || !std::isfinite(prior_map.origin_yaw)) {
+    return false;
+  }
+
+  if (prior_map.transform_ready) {
+    const double dxy = std::hypot(
+      transform.tx - prior_map.fixed_transform.tx,
+      transform.ty - prior_map.fixed_transform.ty);
+    double dyaw = transform.yaw - prior_map.fixed_transform.yaw;
+    while (dyaw > M_PI) {
+      dyaw -= 2.0 * M_PI;
+    }
+    while (dyaw < -M_PI) {
+      dyaw += 2.0 * M_PI;
+    }
+    if (dxy <= translation_eps && std::abs(dyaw) <= yaw_eps) {
+      return false;
+    }
+  }
+
+  prior_map.fixed_transform = transform;
+  prior_map.fixed_transform_cos = std::cos(transform.yaw);
+  prior_map.fixed_transform_sin = std::sin(transform.yaw);
+  prior_map.fast_origin_yaw_cos = std::cos(prior_map.origin_yaw);
+  prior_map.fast_origin_yaw_sin = std::sin(prior_map.origin_yaw);
+  prior_map.transform_ready = true;
+  // Invalidate cached mask so refreshPriorMapProjectionCache rebuilds against the new TF.
+  prior_map.projection_cache_ready = false;
+  return true;
+}
+
+void invalidatePriorMapTransform(PriorMapData & prior_map)
+{
+  prior_map.transform_ready = false;
+  prior_map.projection_cache_ready = false;
+  prior_map.cached_mask.clear();
+}
+
 bool refreshPriorMapProjectionCache(PriorMapData & prior_map,
   int min_global_x,
   int min_global_y,

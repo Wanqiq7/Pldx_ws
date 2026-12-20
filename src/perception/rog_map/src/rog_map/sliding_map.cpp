@@ -63,10 +63,13 @@ void SlidingMap::initSlidingMap(const rog_map::Vec3i & half_map_size_i,
   sc_.half_map_size_i = half_map_size_i;
   sc_.map_size_i = 2 * sc_.half_map_size_i + Vec3i::Constant(1);
   sc_.map_vox_num = sc_.map_size_i.prod();
-  if (!map_sliding_en) {
-    local_map_origin_d_ = fix_map_origin;
-    posToGlobalIndex(local_map_origin_d_, local_map_origin_i_);
-  }
+  sc_.stride_y = sc_.map_size_i(2);
+  sc_.stride_x = sc_.map_size_i(1) * sc_.map_size_i(2);
+  // The first slide and the ring lookup cache both read the previous bounds.
+  const Vec3f origin = map_sliding_en ? Vec3f::Zero() : fix_map_origin;
+  Vec3i origin_id;
+  posToGlobalIndex(origin, origin_id);
+  updateLocalMapOriginAndBound(origin, origin_id);
   had_been_initialized = true;
 }
 
@@ -111,15 +114,38 @@ void SlidingMap::updateLocalMapOriginAndBound(
 
 void SlidingMap::clearMemoryOutOfMap(const vector<int> & clear_id, const int & i)
 {
-  vector<int> ids{i, (i + 1) % 3, (i + 2) % 3};
-  for (const auto & idd : clear_id) {
-    for (int x = -sc_.half_map_size_i(ids[1]); x <= sc_.half_map_size_i(ids[1]); x++) {
-      for (int y = -sc_.half_map_size_i(ids[2]); y <= sc_.half_map_size_i(ids[2]); y++) {
-        Vec3i temp_clear_id;
-        temp_clear_id(ids[0]) = idd;
-        temp_clear_id(ids[1]) = x;
-        temp_clear_id(ids[2]) = y;
-        resetCell(getLocalIndexHash(temp_clear_id));
+  const int sx = sc_.map_size_i(0);
+  const int sy = sc_.map_size_i(1);
+  const int sz = sc_.map_size_i(2);
+  const int half_i = sc_.half_map_size_i(i);
+  if (i == 0) {
+    const int plane = sy * sz;
+    for (const int idd : clear_id) {
+      const int base = (idd + half_i) * plane;
+      for (int off = 0; off < plane; ++off) {
+        resetCell(base + off);
+      }
+    }
+  } else if (i == 1) {
+    const int plane = sy * sz;
+    for (const int idd : clear_id) {
+      const int y_off = (idd + half_i) * sz;
+      for (int x = 0; x < sx; ++x) {
+        const int base = x * plane + y_off;
+        for (int z = 0; z < sz; ++z) {
+          resetCell(base + z);
+        }
+      }
+    }
+  } else {
+    const int plane = sy * sz;
+    for (const int idd : clear_id) {
+      const int z_off = idd + half_i;
+      for (int x = 0; x < sx; ++x) {
+        const int x_base = x * plane + z_off;
+        for (int y = 0; y < sy; ++y) {
+          resetCell(x_base + y * sz);
+        }
       }
     }
   }
@@ -131,7 +157,8 @@ void SlidingMap::mapSliding(const Vec3f & odom)
   /// Compute the shifting index
   Vec3i new_origin_i;
   posToGlobalIndex(odom, new_origin_i);
-  Vec3f new_origin_d = new_origin_i.cast<double>() * sc_.resolution;
+  Vec3f new_origin_d;
+  globalIndexToPos(new_origin_i, new_origin_d);
   /// Compute the delta shift
   Vec3i shift_num = new_origin_i - local_map_origin_i_;
   for (long unsigned int i = 0; i < 3; i++) {

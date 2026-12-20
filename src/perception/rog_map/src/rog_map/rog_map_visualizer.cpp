@@ -35,12 +35,14 @@ void ROGMapVisualizer::configure(const rclcpp::node_interfaces::NodeBaseInterfac
   }
   pubs_.layer_value_pub =
     createPublisher<nav_msgs::msg::OccupancyGrid>(parameters, topics, "/rog_map/layer_value", qos);
-  pubs_.layer_value_dynamic_pub = createPublisher<nav_msgs::msg::OccupancyGrid>(
-    parameters, topics, "/rog_map/layer_value_dynamic", qos);
-  pubs_.layer_value_static_pub = createPublisher<nav_msgs::msg::OccupancyGrid>(
-    parameters, topics, "/rog_map/layer_value_static", qos);
+  pubs_.layer_value_dynamic_pub =
+    createPublisher<nav_msgs::msg::OccupancyGrid>(parameters, topics, "/rog_map/layer_value_dynamic", qos);
+  pubs_.layer_value_static_pub =
+    createPublisher<nav_msgs::msg::OccupancyGrid>(parameters, topics, "/rog_map/layer_value_static", qos);
   pubs_.layer_type_pub =
     createPublisher<nav_msgs::msg::OccupancyGrid>(parameters, topics, "/rog_map/layer_type", qos);
+  pubs_.layer_terrain_pub =
+    createPublisher<nav_msgs::msg::OccupancyGrid>(parameters, topics, "/rog_map/layer_terrain", qos);
   pubs_.layer_confidence_pub =
     createPublisher<nav_msgs::msg::OccupancyGrid>(parameters, topics, "/rog_map/layer_confidence", qos);
   pubs_.layer_height_delta_pub =
@@ -49,6 +51,8 @@ void ROGMapVisualizer::configure(const rclcpp::node_interfaces::NodeBaseInterfac
     createPublisher<sensor_msgs::msg::PointCloud2>(parameters, topics, "/rog_map/field", qos);
   pubs_.decay_cells_pub =
     createPublisher<sensor_msgs::msg::PointCloud2>(parameters, topics, "/rog_map/decay_cells", qos);
+  pubs_.dynamic_foreground_pub =
+    createPublisher<sensor_msgs::msg::PointCloud2>(parameters, topics, "/rog_map/dynamic_foreground", qos);
   pubs_.mkr_arr_pub =
     createPublisher<visualization_msgs::msg::MarkerArray>(parameters, topics, "/rog_map/map_bound", qos);
 

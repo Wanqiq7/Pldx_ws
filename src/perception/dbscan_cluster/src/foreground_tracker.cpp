@@ -12,10 +12,10 @@ struct ForegroundTracker::Impl
   Impl()
   {
     TrackerConfig config;
-    config.max_missed_frames = 10;
+    config.max_missed_frames = 30;
     config.r_pos_x = config.r_pos_y = 0.016f;
-    config.q_pos_x = config.q_pos_y = 0.0002f;
-    config.q_vel_x = config.q_vel_y = 0.0003f;
+    config.q_pos_x = config.q_pos_y = 0.001f;
+    config.q_vel_x = config.q_vel_y = 0.006f;
     config.constantVelocity = true;
     config.dt_default = 0.2f;
     filter.configure(config);
@@ -40,12 +40,6 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
   if (stamp <= prev.stamp)
     return {};
   const double dt = stamp - prev.stamp;
-  if (prev.valid && dt > 0.30) {
-    auto sequence = prev.sequence;
-    impl_ = std::make_unique<Impl>();
-    impl_->last.sequence = sequence;
-    return update(generation, stamp, origin, hits);
-  }
   TrackSnapshot result;
   result.generation = generation;
   result.sequence = prev.sequence + 1;
@@ -62,11 +56,11 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
   ClusterConfig config;
   config.z_min = -2;
   config.z_max = 2;
-  config.min_cluster_size = 4;
+  config.min_cluster_size = 3;
   config.max_cluster_size = 3000;
   // Partial faces on the same 0.5 m cart can be separated by gaps in the foreground mask.
   config.cluster_tolerance = .72f;  // diagonal of the 0.5 m footprint, rounded up
-  config.dbscan_min_points = 3;
+  config.dbscan_min_points = 2;
   config.min_valid_size = 0.009f;
   DBSCANClusterAlg cluster;
   cluster.configure(config);
@@ -74,14 +68,19 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
   cluster.processCloud(cloud, objects);
   objects.erase(std::remove_if(objects.begin(),
                   objects.end(),
-                  [&](auto & obj) {
+                  [](const auto & obj) {
                     const float distance = obj.centroid.template head<2>().norm();
-                    return obj.pointCount < (distance < 2.f ? 8 : 4);
+                    return std::max(obj.size.x(), obj.size.y()) > 1.2f ||
+                           obj.pointCount < (distance < 2.f ? 8 : 3);
                   }),
     objects.end());
   for (auto & obj : objects)
     obj.centroid += origin;
   const auto measured = objects.size();
+  if (prev.valid && dt > 0.30) {
+    impl_->filter.clearTracks();
+    prev.tracks.clear();
+  }
   impl_->filter.update(objects, static_cast<float>(dt));
   for (size_t i = 0; i < measured; ++i) {
     const auto & obj = objects[i];
@@ -99,7 +98,7 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
         result.tracks.back().firstHit = prior.firstHit;
   }
   for (const auto & old : prev.tracks) {
-    if (stamp - old.hitStamp <= 0.50 &&
+    if (stamp - old.hitStamp <= old.coastTime() &&
         std::none_of(result.tracks.begin(), result.tracks.end(), [&](const auto & track) {
           return track.id == old.id;
         }))

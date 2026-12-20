@@ -1,3 +1,4 @@
+#include "field_coordinates.hpp"
 #include <rog_map/query_adapter.hpp>
 
 #include <algorithm>
@@ -109,9 +110,9 @@ QueryResult makeResult(const MapSnapshot & snap, QueryStatus status)
   result.mask_sequence = snap.mask_sequence;
   result.field_sequence = snap.field_sequence;
   result.snapshot_sequence = snap.snapshot_sequence != 0U ? snap.snapshot_sequence : snap.sequence;
-  result.field_age_ms =
-    snap.field_stamp > 0.0 && snap.stamp >= snap.field_stamp ? (snap.stamp - snap.field_stamp) * 1000.0
-                                                             : std::numeric_limits<double>::quiet_NaN();
+  result.field_age_ms = snap.field_stamp > 0.0 && snap.stamp >= snap.field_stamp
+                          ? (snap.stamp - snap.field_stamp) * 1000.0
+                          : std::numeric_limits<double>::quiet_NaN();
   return result;
 }
 
@@ -307,16 +308,16 @@ QueryResult QueryAdapter::query(const Eigen::Vector3d & pos) const
     return recorded(makeResult(*snap, QueryStatus::FIELD_UNINITIALIZED));
   }
 
-  const double px = (pos.x() - snap->origin_x) / snap->resolution;
-  const double py = (pos.y() - snap->origin_y) / snap->resolution;
-  const int ix = static_cast<int>(std::floor(px));
-  const int iy = static_cast<int>(std::floor(py));
-  if (ix < 0 || iy < 0 || ix >= snap->width - 1 || iy >= snap->height - 1) {
+  FieldCoordinate x, y;
+  if (!x.locate(pos.x(), snap->origin_x, snap->resolution, snap->width) ||
+      !y.locate(pos.y(), snap->origin_y, snap->resolution, snap->height)) {
     return recorded(makeResult(*snap, QueryStatus::OUT_OF_MAP));
   }
 
-  const double fx = px - static_cast<double>(ix);
-  const double fy = py - static_cast<double>(iy);
+  const int ix = x.index;
+  const int iy = y.index;
+  const double fx = x.fraction;
+  const double fy = y.fraction;
 
   double dist = std::numeric_limits<double>::quiet_NaN();
   Eigen::Vector3d grad = Eigen::Vector3d::Zero();
@@ -331,6 +332,12 @@ QueryResult QueryAdapter::query(const Eigen::Vector3d & pos) const
     return recorded(makeResult(*snap, QueryStatus::INTERPOLATION_FAILED));
   }
 
+  if (x.constant) {
+    grad.x() = 0.0;
+  }
+  if (y.constant) {
+    grad.y() = 0.0;
+  }
   clampResult(*snap, dist, grad);
   if (!std::isfinite(dist) || !grad.allFinite()) {
     return recorded(makeResult(*snap, QueryStatus::NONFINITE_OUTPUT));

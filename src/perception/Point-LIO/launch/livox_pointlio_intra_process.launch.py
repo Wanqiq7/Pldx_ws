@@ -15,6 +15,7 @@ def generate_launch_description():
     log_level = LaunchConfiguration("log_level")
     pointlio_imu_topic = LaunchConfiguration("pointlio_imu_topic")
     chassis_enabled = LaunchConfiguration("chassis_enabled")
+    container_thread_num = LaunchConfiguration("container_thread_num")
     intra_process_value = ParameterValue(use_intra_process, value_type=bool)
 
     container = ComposableNodeContainer(
@@ -23,6 +24,7 @@ def generate_launch_description():
         package="rclcpp_components",
         executable="component_container_mt",
         output="screen",
+        parameters=[{"thread_num": ParameterValue(container_thread_num, value_type=int)}],
         arguments=["--ros-args", "--log-level", log_level],
         composable_node_descriptions=[
             ComposableNode(
@@ -71,6 +73,11 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "container_name",
                 default_value="livox_pointlio_container",
+            ),
+            DeclareLaunchArgument(
+                "container_thread_num",
+                default_value="4",
+                description="Worker thread count for component_container_mt.",
             ),
             DeclareLaunchArgument("log_level", default_value="info"),
             DeclareLaunchArgument(
