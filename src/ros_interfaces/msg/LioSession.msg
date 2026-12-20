@@ -1,0 +1,5 @@
+uint64 instance_id
+uint64 epoch
+uint64 reset_generation
+builtin_interfaces/Time boundary_stamp
+string reason

@@ -1,0 +1,19 @@
+uint64 requester_instance_id
+uint64 transaction_id
+uint64 target_epoch
+string reason
+---
+uint8 REJECTED = 0
+uint8 COMPLETED = 1
+uint8 INDETERMINATE = 2
+uint8 IN_PROGRESS = 3
+
+uint8 outcome
+string message
+uint64 requester_instance_id
+uint64 transaction_id
+uint64 target_epoch
+uint64 frontend_instance_id
+uint64 reset_generation
+uint64 current_epoch
+builtin_interfaces/Time boundary_stamp

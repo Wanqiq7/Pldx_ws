@@ -1,0 +1,8 @@
+float64 dx
+float64 dy
+float64 dz
+float64 dyaw
+bool corrupt_map
+---
+bool success
+string message

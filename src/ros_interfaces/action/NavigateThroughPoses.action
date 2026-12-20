@@ -1,0 +1,20 @@
+# Goal
+geometry_msgs/PoseStamped[] poses
+---
+# Result
+uint16 NONE = 0
+uint16 UNKNOWN = 1
+uint16 INVALID_GOAL = 2
+uint16 NO_VALID_CONTROL = 3
+uint16 FAILED_TO_MAKE_PROGRESS = 4
+uint16 PREEMPTED = 5
+uint16 CANCELED = 6
+
+uint16 error_code
+string error_msg
+---
+# Feedback
+geometry_msgs/PoseStamped current_pose
+builtin_interfaces/Duration navigation_time
+float32 distance_remaining
+int16 number_of_poses_remaining
