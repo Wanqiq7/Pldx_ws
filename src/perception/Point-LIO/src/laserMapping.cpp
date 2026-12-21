@@ -10,6 +10,7 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,6 +21,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <thread>
@@ -108,8 +110,8 @@ class JointBuffer
 {
 public:
   void add(int64_t stamp, JointSample sample);
-  std::optional<JointSample> at(int64_t stamp) const;
-  std::optional<int64_t> oldestTime() const;
+  std::optional<JointSample> at(int64_t stamp, int64_t maxGapNs) const;
+  std::optional<int64_t> newestTime() const;
   void clear();
 
 private:
@@ -130,7 +132,7 @@ void JointBuffer::add(int64_t stamp, JointSample sample)
   samples_.erase(samples_.begin(), samples_.lower_bound(cutoff));
 }
 
-std::optional<JointSample> JointBuffer::at(int64_t stamp) const
+std::optional<JointSample> JointBuffer::at(int64_t stamp, int64_t maxGapNs) const
 {
   const auto right = samples_.lower_bound(stamp);
   if (right != samples_.end() && right->first == stamp) {
@@ -140,6 +142,9 @@ std::optional<JointSample> JointBuffer::at(int64_t stamp) const
     return std::nullopt;
   }
   const auto left = std::prev(right);
+  if (right->first - left->first > maxGapNs) {
+    return std::nullopt;
+  }
   const double fraction =
     static_cast<double>(stamp - left->first) / static_cast<double>(right->first - left->first);
   const double delta = std::remainder(right->second.angle - left->second.angle, 2.0 * M_PI);
@@ -147,9 +152,9 @@ std::optional<JointSample> JointBuffer::at(int64_t stamp) const
     left->second.velocity + fraction * (right->second.velocity - left->second.velocity)};
 }
 
-std::optional<int64_t> JointBuffer::oldestTime() const
+std::optional<int64_t> JointBuffer::newestTime() const
 {
-  return samples_.empty() ? std::nullopt : std::optional<int64_t>(samples_.begin()->first);
+  return samples_.empty() ? std::nullopt : std::optional<int64_t>(samples_.rbegin()->first);
 }
 
 void JointBuffer::clear()
@@ -224,6 +229,11 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
     if (!enabled) {
       return;
     }
+    const auto maxGapMs = node.declare_parameter<int>("chassis.max_joint_gap_ms", 20);
+    if (maxGapMs <= 0 || maxGapMs > 5000) {
+      throw std::invalid_argument("chassis.max_joint_gap_ms must be within (0, 5000]");
+    }
+    maxGapNs = maxGapMs * 1000000LL;
     rotatingStart = node.declare_parameter("chassis.rotating_start", false);
     publishTf = node.declare_parameter("chassis.publish_tf", true);
     world = node.declare_parameter<std::string>("chassis.world_frame", "camera_init");
@@ -253,8 +263,6 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
         (geometry.jointDirection != -1. && geometry.jointDirection != 1.)) {
       throw std::invalid_argument("chassis joint zero must be finite and direction must be +/-1");
     }
-    const auto visionPosition = vectorParameter("mount_to_vision_xyz", {0.17282073, -0.042, 0.092});
-    const auto visionRotation = rotationFromRpy(vectorParameter("mount_to_vision_rpy", {0., 0., 0.}));
     odomPublisher = node.create_publisher<nav_msgs::msg::Odometry>(
       node.declare_parameter<std::string>("chassis.odom_topic", "/chassis/odom"), 20);
     differencePublisher =
@@ -265,8 +273,9 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
       staticBroadcaster = std::make_unique<tf2_ros::StaticTransformBroadcaster>(node);
       std::vector<geometry_msgs::msg::TransformStamped> transforms{
         transform(clock->now(), mount, body, geometry.imuTranslation, geometry.imuRotation)};
-      if (!vision.empty()) {
-        transforms.push_back(transform(clock->now(), mount, vision, visionPosition, visionRotation));
+      if (!vision.empty() && vision != "small_pitch") {
+        transforms.push_back(transform(
+          clock->now(), "small_pitch", vision, Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity()));
       }
       staticBroadcaster->sendTransform(transforms);
     }
@@ -290,6 +299,17 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
         }
       },
       options);
+    if (publishTf && !vision.empty()) {
+      visionSubscription = node.create_subscription<sensor_msgs::msg::JointState>(
+        node.declare_parameter<std::string>("chassis.vision_joint_topic", "/sentry/gimbal/joint_states"),
+        200,
+        [weak](sensor_msgs::msg::JointState::ConstSharedPtr message) {
+          if (auto self = weak.lock(); self && !self->stopped.load()) {
+            self->onVision(*message);
+          }
+        },
+        options);
+    }
     timer = node.create_wall_timer(
       std::chrono::milliseconds(1),
       [weak] {
@@ -360,9 +380,67 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
     // publication completes first; no old history survives into the new epoch.
     if (generation != outputGeneration) {
       joints.clear();
+      for (auto & axis : visionJoints) {
+        axis.clear();
+      }
+      lastVisionStamp = 0;
       previous.reset();
       outputGeneration = generation;
     }
+  }
+
+  // The MCU sends each axis at its own sample time. MuJoCo sends one
+  // JointState with all axes. Publish only a common, bracketed measurement.
+  void onVision(const sensor_msgs::msg::JointState & message)
+  {
+    synchronizeGeneration();
+    const auto stamp = stampOf(message.header.stamp);
+    if (message.header.frame_id != base || stamp <= 0 || message.name.size() != message.position.size()) {
+      return;
+    }
+    static constexpr std::array<const char *, 3> names{"yaw_joint1", "yaw_joint4", "yaw_joint5"};
+    static constexpr std::array<const char *, 3> children{"yaw_link1", "yaw_link4", "small_pitch"};
+    // 360_asm.urdf: yaw_base coincides with the rotating lidar mount.
+    static const std::array<Eigen::Vector3d, 3> origins{Eigen::Vector3d{.05782073, 0., .059},
+      Eigen::Vector3d{0., -.05, .033},
+      Eigen::Vector3d{.115, .008, 0.}};
+    std::array<std::optional<double>, 3> angles{};
+    for (size_t j = 0; j < message.name.size(); ++j) {
+      const auto it = std::find(names.begin(), names.end(), message.name[j]);
+      if (it != names.end()) {
+        auto & angle = angles[it - names.begin()];
+        if (angle || !std::isfinite(message.position[j])) {
+          return;
+        }
+        angle = message.position[j];
+      }
+    }
+    int64_t common = std::numeric_limits<int64_t>::max();
+    for (size_t i = 0; i < angles.size(); ++i) {
+      auto & axis = visionJoints[i];
+      if (angles[i] && stamp > axis.newestTime().value_or(0)) {
+        axis.add(stamp, {*angles[i], 0.});
+      }
+      common = std::min(common, axis.newestTime().value_or(0));
+    }
+    if (common <= lastVisionStamp) {
+      return;
+    }
+    std::vector<geometry_msgs::msg::TransformStamped> edges;
+    for (size_t i = 0; i < angles.size(); ++i) {
+      const auto joint = visionJoints[i].at(common, maxGapNs);
+      if (!joint) {
+        return;
+      }
+      const auto axis = i == 0 ? Eigen::Vector3d::UnitZ() : Eigen::Vector3d::UnitY();
+      edges.push_back(transform(rclcpp::Time(common),
+        i == 0 ? mount : children[i - 1],
+        children[i],
+        origins[i],
+        Eigen::Quaterniond(Eigen::AngleAxisd(joint->angle, axis))));
+    }
+    broadcaster->sendTransform(edges);
+    lastVisionStamp = common;
   }
 
   void onJoint(const ros_interfaces::msg::YawJointState & message)
@@ -388,10 +466,11 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
           return;
         }
         const auto stamp = stampOf(pending.front().header.stamp);
-        joint = joints.at(stamp);
+        joint = joints.at(stamp, maxGapNs);
         if (!joint) {
-          const auto oldest = joints.oldestTime();
-          if (oldest && stamp < *oldest) {
+          const auto newest = joints.newestTime();
+          if (newest && stamp < *newest) {
+            previous.reset();
             pending.pop_front();
             continue;
           }
@@ -461,6 +540,7 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
   }
 
   static constexpr size_t maxPending = 2000, maxBatch = 64;
+  int64_t maxGapNs{};
   bool enabled{false}, publishTf{false}, rotatingStart{false};
   std::atomic<bool> stopped{false};
   rclcpp::Logger logger;
@@ -484,6 +564,9 @@ struct ChassisOutput::Impl : std::enable_shared_from_this<ChassisOutput::Impl>
   uint64_t generation{0};  // Protected by queueMutex; applied by the output group.
   uint64_t outputGeneration{0};
   JointBuffer joints;
+  std::array<JointBuffer, 3> visionJoints;
+  int64_t lastVisionStamp{0};
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr visionSubscription;
   std::optional<std::pair<int64_t, RigidBodyState>> previous;
 };
 

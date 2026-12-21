@@ -149,7 +149,7 @@ void MincoMpcController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPt
   }
 
   global_frame_ = global_frame.empty() ? "camera_init" : std::move(global_frame);
-  base_frame_ = base_frame.empty() ? "base_link_fake" : std::move(base_frame);
+  base_frame_ = base_frame.empty() ? "base_link" : std::move(base_frame);
   configureMpcPerfLogging(node);
 
   // 声明/读取参数
@@ -376,25 +376,24 @@ bool MincoMpcController::cancel()
 bool MincoMpcController::getLatestOdom(nav_msgs::msg::Odometry & out) const
 {
   std::lock_guard<std::mutex> lk(data_mtx_);
-  auto odom = latest_odom_;
-  if (guard_) {
-    const auto node = node_.lock();
-    if (!node)
-      return false;
-    const auto now = node->now();
-    const bool simulated = execution_enabled_ && node->get_clock()->ros_time_is_active();
-    odom = selectOdomLocked(now, simulated).message;
-    const auto & observed = odom ? odom : latest_odom_;
-    const double age = observed && observed->header.stamp.sec >= 0
-                         ? now.seconds() - rclcpp::Time(observed->header.stamp).seconds()
-                         : INFINITY;
-    if (!odom || !(age >= 0. && age <= odom_timeout_sec_)) {
-      if (guardTrace_ && execution_enabled_)
-        RCLCPP_WARN(logger_,"[GuardState] odom rejected age=%.4f",age);
-      return false;
-    }
+  const auto node = node_.lock();
+  if (!node) {
+    return false;
   }
-  if (!odom) {
+  const auto now = node->now();
+  const bool simulated = execution_enabled_ && node->get_clock()->ros_time_is_active();
+  const auto sample = selectOdomLocked(now, simulated);
+  const auto & odom = sample.message;
+  if (!odom || odom->header.stamp.sec < 0 || odom->header.stamp.nanosec >= 1000000000u) {
+    return false;
+  }
+  const double age = (now - rclcpp::Time(odom->header.stamp, now.get_clock_type())).seconds();
+  const double receivedAge =
+    std::chrono::duration<double>(std::chrono::steady_clock::now() - sample.received).count();
+  if (age < 0. || age > odom_timeout_sec_ || (!simulated && receivedAge > odom_timeout_sec_)) {
+    if (guardTrace_ && execution_enabled_) {
+      RCLCPP_WARN(logger_, "[GuardState] odom rejected age=%.4f", age);
+    }
     return false;
   }
   out = *odom;
@@ -406,8 +405,8 @@ void MincoMpcController::stopForMissingState()
   std::lock_guard<std::mutex> lock(data_mtx_);
   if (guard_) {
     guard_->revoke();
-    publishZeroCommand();
   }
+  publishZeroCommand();
 }
 
 void MincoMpcController::reset()
@@ -1128,8 +1127,8 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   cmd.header.stamp = now;
   cmd.header.frame_id = global_frame_;
 
-  // base_link_fake removes yaw, so use the physical chassis orientation and angular
-  // velocity at the physical chassis reference point for the SE(2) model.
+  // Evaluate the goal and the SE(2) model with the same physical chassis pose.
+  auto chassisPose = pose.pose;
   State curr;
   curr.x = pose.pose.position.x;
   curr.y = pose.pose.position.y;
@@ -1150,6 +1149,7 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
     } else {
       chassis = ros_interfaces::chassisStateInWorld(*latest_odom);
     }
+    chassisPose = chassis.pose.pose;
     curr.x = chassis.pose.pose.position.x;
     curr.y = chassis.pose.pose.position.y;
     curr.yaw = normalizeYaw(chassis.yaw);
@@ -1190,8 +1190,8 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
     }
 
     geometry_msgs::msg::PoseStamped transformed_goal;
-    if (has_goal_pose && goalInPoseFrame(goal_pose, pose.header.frame_id, transformed_goal) &&
-        goal_checker->isGoalReached(pose.pose, transformed_goal.pose, velocity)) {
+    if (has_goal_pose && goalInPoseFrame(goal_pose, global_frame_, transformed_goal) &&
+        goal_checker->isGoalReached(chassisPose, transformed_goal.pose, velocity)) {
       {
         std::lock_guard<std::mutex> lk(data_mtx_);
         has_tracked_ref_ = false;

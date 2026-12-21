@@ -245,13 +245,23 @@ its own equivalent-IMU geometry.
 
 With `chassis.publish_tf=true`, the existing broadcaster publishes
 `camera_init -> base_link -> lidar_yaw_mount -> body` and
-`base_link -> base_link_fake`; static installation also attaches the optional
-`vision_gimbal` to `lidar_yaw_mount`. `body -> livox_frame` remains owned by the
-sensor launch. The original direct `camera_init -> body` branch is suppressed
-while chassis TF is enabled. Other mechanisms must stay locked in this stage.
+`base_link -> base_link_fake`. The sensor launch owns `body -> livox_frame`.
+The simulator attaches both `mid360` and `mid360_imu` to its equivalent `body`.
+Chassis TF suppresses the original direct `camera_init -> body` branch.
+
+The optional URDF chain is `lidar_yaw_mount -> yaw_link1 -> yaw_link4 -> small_pitch`.
+The static alias `vision_gimbal` shares the mechanical origin of `small_pitch`.
+Set `chassis.vision_frame` to an empty string to disable this branch.
+The `chassis.vision_joint_topic` input accepts stamped JointState messages in
+`base_link` from `/sentry/gimbal/joint_states` or `/sim/gimbal/joint_states`.
+Axes `yaw_joint1`, `yaw_joint4` and `yaw_joint5` can arrive separately. All
+three transforms use the latest common measurement time. Missing feedback
+stalls only this branch. Query tf2 at image time and check freshness.
 
 Joint samples bracket each IMU measurement; angles interpolate across the
-shortest wrap and rates interpolate from the same samples. The queue retains
+shortest wrap and rates interpolate from the same samples. Exact matches remain
+valid across outages. Interpolation requires a gap of at most
+`chassis.max_joint_gap_ms` (default 20 ms) on each axis. The queue retains
 at most 2000 states and five seconds of joint history. Waiting for a joint
 sample never blocks the LIO worker. Pose differences remain validation-only.
 

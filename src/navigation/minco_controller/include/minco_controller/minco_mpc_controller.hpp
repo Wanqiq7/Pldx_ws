@@ -41,7 +41,7 @@ public:
     std::string name,
     std::shared_ptr<tf2_ros::Buffer> tf,
     std::string global_frame = "camera_init",
-    std::string base_frame = "base_link_fake");
+    std::string base_frame = "base_link");
 
   void cleanup();
   void activate();

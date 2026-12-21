@@ -418,18 +418,31 @@ publish:
 | TF | `base_link` → `lidar_yaw_mount` → `body` | 大 Yaw 动态关节与固定 IMU 安装 |
 | TF | `body` → `livox_frame` | 雷达相对 IMU 的静态外参，沿用传感器 launch |
 | TF | `base_link` → `base_link_fake` | 在 camera_init 中保持单位朝向的导航参考系 |
-| TF | `lidar_yaw_mount` → `vision_gimbal` | 当前其他机构锁定时的安装关系 |
+| TF | `lidar_yaw_mount → yaw_link1 → yaw_link4 → small_pitch` | 小 Yaw、折叠、俯仰三轴同步反馈 |
+| TF | `small_pitch → vision_gimbal` | 小云台机械原点的静态别名，相机光心需单独标定 |
 
 单雷达和双雷达启动显式启用 `chassis.enabled`，几何参数位于 Point-LIO 的
 `config/mid360.yaml`。底盘状态转换直接接在原有里程计发布处，并复用已有 TF
 broadcaster。启用底盘 TF 时，原始 `camera_init → body` 直连广播自动关闭；
 `fake_vel_transform` 不再同时发布这条物理链。
 
+大 Yaw 和小云台都按测量时间对齐，有精确样本时直接使用，否则只在间隔不超过
+`chassis.max_joint_gap_ms`（默认 20 ms）的两帧之间插值。大 Yaw 断流时，无法对齐的
+底盘状态在后样本到达后丢弃。小云台使用 `chassis.vision_joint_topic`，实车为
+`/sentry/gimbal/joint_states`，仿真为 `/sim/gimbal/joint_states`。三轴在最新共同
+测量时刻对齐后一起发布，缺轴时停止更新该链，底盘继续运行。将 `chassis.vision_frame`
+设为空字符串可关闭小云台链。tf2 仍会缓存旧数据，视觉端应按图像测量时间查询并检查时效。
+
+仿真导航使用 `map → pcd_map → camera_init`，由 GICP 收敛后提供第二段。
+仿真原始雷达帧 `mid360` 和 `mid360_imu` 均与等效 IMU 帧 `body` 重合，实车沿用其安装外参。
+
 ### 3. Planner / Controller 的底盘输入
 
 规划器、MPC 和通信桥使用 `/chassis/odom`。三维安装几何与关节运动仅在
 Point-LIO 的底盘输出中处理一次，消费者不再配置 `lidar_offset_x/y`。
 雷达随大 Yaw 转动而底盘静止时，恢复后的底盘位置、姿态与速度应保持不变。
+导航执行器按 `map → base_link` 判断到点位置和航向。TF 超过 `transform_tolerance`
+（默认 0.2 s）或底盘里程计不可用时，执行器发送零速并暂停航点推进。
 
 ### 4. ROGMap 滑窗与高度
 
@@ -589,25 +602,28 @@ map
 ├── minimap
 └── camera_init                    # GICP / LIO odom
      └── base_link                 # Point-LIO：实体底盘参考点
-          ├── base_link_fake       # 在 camera_init 中保持单位旋转，供 Nav2/MPC
+          ├── base_link_fake       # 在 camera_init 中保持单位旋转，供兼容使用
           └── lidar_yaw_mount      # 同期大 Yaw 关节测量
                ├── body            # 雷达内置 IMU 的固定安装
                │    └── livox_frame # 雷达相对 IMU 的小外参
-               └── vision_gimbal   # 当前锁定机构下的固定安装
+               └── yaw_link1       # yaw_joint1，绕 +Z
+                    └── yaw_link4  # yaw_joint4，绕 +Y
+                         └── small_pitch  # yaw_joint5，绕 +Y
+                              └── vision_gimbal
 ```
 
 - `map`：先验全局地图坐标系
 - `camera_init`：Point-LIO 世界坐标系，也是 ROGMap 工作坐标系
 - `body`：雷达内置 IMU 坐标系（随大 Yaw 转动）
 - `lidar_yaw_mount`：大 Yaw 转动端，角度和角速度取自 `/sentry/yaw_joint_state`
-- `vision_gimbal`：当前其他机构锁定时，固定在大 Yaw 转动端的视觉参考帧
+- `vision_gimbal`：与 URDF 的 `small_pitch` 重合，跟随小云台三轴运动
 - `base_link`：由同期 IMU 状态和关节测量恢复的实体底盘参考点
-- `base_link_fake`：Nav2 规划用假车头，在 `camera_init` 中朝 +X
+- `base_link_fake`：兼容参考帧，在 `camera_init` 中朝 +X，到点航向使用 `base_link`
 - `minimap`：裁判系统小地图坐标系（红蓝方变换在 launch 中配置）
 
 如果 `tf2_tools view_frames` 出现跳变或成环，检查关键 child 是否存在重复发布者，
 以及是否仍有旧的 `camera_init → body`、`body → base_link`、`base_link → gimbal`、
-`body → vision_gimbal`、独立 `gimbal`/`slambase` 或 `base_link → livox_frame` 发布链。
+`body → vision_gimbal`、`lidar_yaw_mount → vision_gimbal`、独立 `gimbal`/`slambase` 或 `base_link → livox_frame` 发布链。
 
 ## 📂 文件结构
 
@@ -645,7 +661,7 @@ navi_minco_bit_jazzy/
 ## ⚠️ 注意事项
 
 - 当前配置与 launch 包含实车 IP、雷达外参、地图路径、红蓝方小地图 TF 和赛场初始位姿，尚未抽象成通用硬件 profile。
-- `base_link → vision_gimbal` 的云台角符号 `joint_yaw_sign`（默认 `+1`）与云台高度 `base_to_gimbal_z`（默认 `0.5 m`）需在实车上标定；方向反了只翻 `joint_yaw_sign`。
+- 实车部署需同步更新 Gimbal、HostData 和 ros2_libxr，按[实机验收](docs/validation/yaw-chassis-bench.md)复核大、小 Yaw 零位、折叠与俯仰方向及 `gimbal_deployed_pitch_rad`（仿真初值 1.6 rad）。旧固件缺少三轴反馈时，视觉链不会连通。
 - `start.bash` 只是后台进程启动脚本，不是通用服务管理器；仅 `PTP_ENABLE=1` 时需要 sudo。
 - 实车启用 `ros2_libxr` 或视觉工程前，必须确认下位机实现了相同的 XR topic、domain、payload 布局和版本。
 - 修改速度、加速度、TF、外参、QoS 或恢复策略后，请依次完成静态检查、离线回放、架空轮测试、低速空场测试，再进入对抗环境。

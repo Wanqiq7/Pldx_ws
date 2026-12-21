@@ -203,7 +203,7 @@ class ReplayTest(unittest.TestCase):
                     [virtual.x,virtual.y,virtual.z,virtual.w])
                 self.assertLess(np.linalg.norm(identity.as_rotvec()), 1e-9)
                 self.assertEqual(static['body'].header.frame_id, 'lidar_yaw_mount')
-                self.assertEqual(static['vision_gimbal'].header.frame_id, 'lidar_yaw_mount')
+                self.assertEqual(static['vision_gimbal'].header.frame_id, 'small_pitch')
                 def matrix(transform):
                     q = transform.transform.rotation
                     p = transform.transform.translation

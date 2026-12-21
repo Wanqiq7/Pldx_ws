@@ -128,7 +128,7 @@ private:
   bool autostart_{true};
   std::string global_frame_{"map"};
   std::string odom_frame_{"camera_init"};
-  std::string robot_base_frame_{"base_link_fake"};
+  std::string robot_base_frame_{"base_link"};
   double controller_frequency_{100.0};
   double waypoint_pass_radius_{0.50};
   double transform_tolerance_{0.2};

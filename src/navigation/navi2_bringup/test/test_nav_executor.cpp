@@ -8,7 +8,7 @@
 #include "ros_interfaces/action/navigate_to_pose.hpp"
 #include "ros_interfaces/msg/speed_limit.hpp"
 #include "ros_interfaces/srv/load_map.hpp"
-#include "tf2_ros/static_transform_broadcaster.h"
+#include "tf2_ros/transform_broadcaster.h"
 
 #include <gtest/gtest.h>
 
@@ -83,7 +83,6 @@ TEST(NavExecutorTest, ConfiguresPublishesPriorMapAndServesNativeInterfaces)
       {"autostart", true},
       {"global_frame", "map"},
       {"odom_frame", "camera_init"},
-      {"robot_base_frame", "base_link"},
       {"controller_frequency", 50.0},
       {"prior_map.yaml_filename", yaml_path.string()},
       {"prior_map.robot_radius", 0.2},
@@ -116,7 +115,7 @@ TEST(NavExecutorTest, ConfiguresPublishesPriorMapAndServesNativeInterfaces)
     expectPrior(yaml_path);
 
     auto client_node = std::make_shared<rclcpp::Node>("test_nav_executor_client");
-    tf2_ros::StaticTransformBroadcaster tf_broadcaster(client_node);
+    tf2_ros::TransformBroadcaster tf_broadcaster(client_node);
     geometry_msgs::msg::TransformStamped tf_msg;
     tf_msg.header.stamp = client_node->now();
     tf_msg.header.frame_id = "map";
@@ -124,7 +123,27 @@ TEST(NavExecutorTest, ConfiguresPublishesPriorMapAndServesNativeInterfaces)
     tf_msg.transform.translation.x = 2.0;
     tf_msg.transform.translation.y = 2.0;
     tf_msg.transform.rotation.w = 1.0;
-    tf_broadcaster.sendTransform(tf_msg);
+    EXPECT_EQ(executor_node->get_parameter("robot_base_frame").as_string(), "base_link");
+    auto odom_pub = client_node->create_publisher<nav_msgs::msg::Odometry>("/chassis/odom", 10);
+    std::atomic<bool> aligned{false}, publish_odom{true}, publish_tf{true};
+    auto state_timer = client_node->create_wall_timer(10ms, [&] {
+      tf_msg.header.stamp = client_node->now();
+      const double half_yaw = aligned ? 0. : .5;
+      tf_msg.transform.rotation.z = std::sin(half_yaw);
+      tf_msg.transform.rotation.w = std::cos(half_yaw);
+      if (publish_tf) {
+        tf_broadcaster.sendTransform(tf_msg);
+      }
+      if (publish_odom) {
+        nav_msgs::msg::Odometry odom;
+        odom.header = tf_msg.header;
+        odom.header.frame_id = "camera_init";
+        odom.child_frame_id = "base_link";
+        odom.pose.pose.position.x = odom.pose.pose.position.y = 2.;
+        odom.pose.pose.orientation = tf_msg.transform.rotation;
+        odom_pub->publish(odom);
+      }
+    });
 
     std::atomic<uint32_t> latest_map_width{0u};
     auto map_sub = client_node->create_subscription<nav_msgs::msg::OccupancyGrid>("/map",
@@ -186,6 +205,18 @@ TEST(NavExecutorTest, ConfiguresPublishesPriorMapAndServesNativeInterfaces)
       ASSERT_NE(goal_handle, nullptr);
 
       auto result_future = to_pose_client->async_get_result(goal_handle);
+      // Position alone cannot finish a turn. Neither a stale odometry
+      // sample nor a stale aligned TF can confirm arrival.
+      EXPECT_EQ(result_future.wait_for(200ms), std::future_status::timeout);
+      publish_odom = false;
+      EXPECT_EQ(result_future.wait_for(500ms), std::future_status::timeout);
+      aligned = true;
+      EXPECT_EQ(result_future.wait_for(150ms), std::future_status::timeout);
+      publish_tf = false;
+      EXPECT_EQ(result_future.wait_for(300ms), std::future_status::timeout);
+      publish_odom = true;
+      EXPECT_EQ(result_future.wait_for(150ms), std::future_status::timeout);
+      publish_tf = true;
       ASSERT_EQ(result_future.wait_for(3s), std::future_status::ready);
       const auto wrapped = result_future.get();
       EXPECT_EQ(wrapped.code, rclcpp_action::ResultCode::SUCCEEDED);

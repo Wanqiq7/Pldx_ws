@@ -6,9 +6,9 @@
 ## 开始前记录
 
 保存机器人编号、电机型号/CAN ID、Gimbal/NavLink/ROS2_LIBXR/导航提交、实际传动比、
-电机 reverse、yaw_zero、其他机构锁定位置及照片。`vision_gimbal` 是小云台；第一阶段
-只随大 Yaw 运动，小云台/升降的其他自由度锁定。当前小云台 CAD 原点是
-`small_pitch`，在 `lidar_yaw_mount` 中为 `[0.17282073,-0.042,0.092]` m，零位旋转单位阵。
+电机 reverse、yaw_zero、syaw_zero、pit_zero、折叠零位和机械姿态照片。
+`vision_gimbal` 与小云台机械参考帧 `small_pitch` 重合。三轴均处于 URDF 零位时，
+该原点在 `lidar_yaw_mount` 中为 `[0.17282073,-0.042,0.092]` m，零位旋转单位阵。
 这不是相机 optical frame 标定。当前实机几何文件中的 IMU 位置和旋转来自 CAD，必须
 与实际安装复核。
 
@@ -17,7 +17,7 @@
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-source install-link/setup.bash
+source install/setup.bash
 python3 scripts/record_chassis_bench.py --case stationary_baseline \
   --operator NAME --duration 60 --geometry src/perception/Point-LIO/config/mid360.yaml \
   --output /tmp/chassis-baseline
@@ -30,7 +30,7 @@ python3 scripts/analyze_chassis_bench.py /tmp/chassis-baseline
 
 ```bash
 ros2 bag record /tf /tf_static /aft_mapped_to_init /chassis/odom \
-  /chassis/pose_difference /sentry/yaw_joint_state /cmd_vel_mpc \
+  /chassis/pose_difference /sentry/yaw_joint_state /sentry/gimbal/joint_states /cmd_vel_mpc \
   /sentry/behaivor_send /livox/lidar /livox/imu
 ```
 
@@ -54,6 +54,12 @@ ros2 bag record /tf /tf_static /aft_mapped_to_init /chassis/odom \
 7. 每工况确认关键 TF 每个 child 只有一个 publisher，重建的 `camera_init → body`
    与原始 LIO 一致，`camera_init → base_link_fake` 朝向单位阵；有 map 定位修正时
    不要求 fake 在 map 中零 yaw。重复隧道准备减速/逃逸/小陀螺既有策略验收。
+8. **小云台**：固定底盘，在安全范围内分轴运动，核对 `yaw_joint1/4/5` 分别绕
+   +Z、+Y、+Y。以实测展开姿态复核 `gimbal_deployed_pitch_rad`（初值 1.6 rad）。
+   比较三轴原始样本与共同时间戳下的 TF，确认折叠会改变末端位置。离线回放中
+   去掉任一轴，确认三段动态 TF 停更、底盘继续输出，恢复后无跨断流插值。
+9. **到点航向**：在位置满足容差、实体朝向未满足容差时，确认任务保持运行。
+   检查 TF 或里程计超时期间的零速输出和航点暂停，恢复后再判断到点。
 
 时间统计中的“接收减测量”包含传输延迟与时钟映射偏差；只有同步参考或独立注入真值
 才能测出绝对对齐误差。分别记录均值、抖动、极值与测量方法，不把接收时间当采样时间。
@@ -63,7 +69,7 @@ ros2 bag record /tf /tf_static /aft_mapped_to_init /chassis/odom \
 每工况附：manifest、geometry、samples.jsonl、summary.json、bag/抓包路径、独立真值、
 容差及其依据、实际最大误差、通过/失败、操作员与日期。自动分析始终标为
 `requires_operator_review`。发现偏差先按证据修正标定或创建具体问题。未完成真实测量
-前保持 #11 开放；#10 的视觉挂接仅验证锁定其他机构时的 CAD 几何。
+前保持 #11 开放，分别记录小云台几何与相机光心外参的验收状态。
 
 当前 Jazzy rclpy 每条消息不提供 publisher GID；记录器因此只自动检测冲突的 TF 父系，
 不能自动判定同一 parent/child 是否由两个节点发布。请对照 manifest 中端点列表，

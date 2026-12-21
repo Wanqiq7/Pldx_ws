@@ -90,6 +90,14 @@ Visualization Manager:
         Value: true
       minimap:
         Value: true
+      lidar_yaw_mount:
+        Value: true
+      yaw_link1:
+        Value: true
+      yaw_link4:
+        Value: true
+      small_pitch:
+        Value: true
       vision_gimbal:
         Value: true
       base_link_fake:
@@ -102,11 +110,15 @@ Visualization Manager:
     Tree:
       map:
         camera_init:
-          body:
-            livox_frame: {}
-            vision_gimbal: {}
-            base_link:
-              base_link_fake: {}
+          base_link:
+            base_link_fake: {}
+            lidar_yaw_mount:
+              body:
+                livox_frame: {}
+              yaw_link1:
+                yaw_link4:
+                  small_pitch:
+                    vision_gimbal: {}
         minimap: {}
     Update Interval: 0
     Value: true

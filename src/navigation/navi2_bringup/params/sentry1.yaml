@@ -10,7 +10,7 @@ nav_executor:
     # 坐标系与基础控制配置
     global_frame: "map"
     odom_frame: "camera_init"
-    robot_base_frame: "base_link_fake"
+    robot_base_frame: "base_link"
     controller_frequency: 100.0
     waypoint_pass_radius: 0.50
     transform_tolerance: 0.2

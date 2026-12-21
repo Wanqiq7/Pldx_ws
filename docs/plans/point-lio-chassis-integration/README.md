@@ -133,7 +133,8 @@ IMU 协方差并将其标记为底盘协方差。
 插入乱序关节样本，以最短跨圈角度增量插值，并插值同批关节角速度。连续
 关节测量的实际角增量须小于 π，保持现有适用前提。
 
-有精确关节样本时直接使用；否则须有前后样本。缺少后样本时等待，早于可用
+有精确关节样本时直接使用。插值需要前后样本间隔不超过 `chassis.max_joint_gap_ms`
+（默认 20 ms）。后样本到达后丢弃跨断流的底盘状态，清空差分历史。缺少后样本时等待，早于可用
 历史的状态丢弃，队列满时沿用淘汰最早待处理状态的规则。不外推，不用接收
 时间替换测量时间。
 
@@ -165,24 +166,28 @@ IMU 协方差并将其标记为底盘协方差。
 
 | Parent → child | 发布者 | 时间 |
 | --- | --- | --- |
-| `map → camera_init` | 现有重定位/定位入口 | 沿用原实现 |
+| `map → camera_init` | 实车重定位，仿真经 `pcd_map` 接入 GICP | 仿真等待收敛 |
 | `camera_init → base_link` | Point-LIO 的 `ChassisOutput` | 原始 odom stamp |
 | `base_link → lidar_yaw_mount` | 同上 | 同一原始 odom stamp |
 | `lidar_yaw_mount → body` | 同上，静态 | 安装几何 |
-| `lidar_yaw_mount → vision_gimbal` | 同上，可配置为空禁用 | 当前其他机构锁定的安装几何 |
+| `lidar_yaw_mount → yaw_link1 → yaw_link4 → small_pitch` | Point-LIO，按 URDF 串联 | 三轴最新共同测量时间 |
+| `small_pitch → vision_gimbal` | Point-LIO，静态 | 机械原点别名 |
 | `base_link → base_link_fake` | 同上 | 同一原始 odom stamp |
-| `body → livox_frame` | 现有单雷达 launch；仿真沿用仿真发布者 | 雷达—IMU 外参 |
+| `body → livox_frame` | 实车单雷达 launch | 雷达—IMU 外参 |
+| `body → mid360`、`body → mid360_imu` | 仿真 launch | 等效 IMU，单位变换 |
 
 `base_link_fake` 与底盘参考点重合，其在 W 中为单位旋转；有地图校正时在 map
-中仍随 `map → camera_init` 旋转，保留当前完整三维含义。
+中仍随 `map → camera_init` 旋转。导航执行器使用 `base_link` 完成到点航向判断。
 
 模块代码默认 `chassis.enabled=false`，便于仅运行原始 Point-LIO。设置
 `chassis.enabled=true` 后启动关节订阅及底盘输出；`chassis.publish_tf` 默认
 true，保留隔离比较时只输出 odom 的能力。
 
-所有现有转换参数移到 `chassis.*` 前缀，叶子名称保持一致，包括
+底盘转换参数使用 `chassis.*` 前缀，包括
 `pivot_xyz`、`axis_rpy`、`joint_zero`、`joint_direction`、`mount_to_imu_xyz`、
-`mount_to_imu_rpy`、各 frame、`joint_topic`、`odom_topic` 以及 vision 安装参数。
+`mount_to_imu_rpy`、各 frame、`joint_topic`、`odom_topic` 以及 `vision_joint_topic`。
+小云台按 `yaw_joint1/4/5` 独立缓存，支持分轴或整组反馈。任一轴无法对齐时，
+不更新小云台链，也不阻塞底盘。将 `vision_frame` 设为空字符串可关闭小云台链。
 几何数值、单位和关节零位含义逐项保留。实际生产仍使用 CAD 初值，标定状态
 不因迁移升级。
 

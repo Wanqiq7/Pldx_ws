@@ -129,7 +129,7 @@ NavExecutorNode::CallbackReturn NavExecutorNode::on_configure(const rclcpp_lifec
 {
   global_frame_ = declareOrGet(this, "global_frame", std::string{"map"});
   odom_frame_ = declareOrGet(this, "odom_frame", std::string{"camera_init"});
-  robot_base_frame_ = declareOrGet(this, "robot_base_frame", std::string{"base_link_fake"});
+  robot_base_frame_ = declareOrGet(this, "robot_base_frame", std::string{"base_link"});
   controller_frequency_ = declareOrGet(this, "controller_frequency", 100.0);
   waypoint_pass_radius_ = declareOrGet(this, "waypoint_pass_radius", 0.50);
   transform_tolerance_ = declareOrGet(this, "transform_tolerance", 0.2);
@@ -732,6 +732,13 @@ bool NavExecutorNode::lookupRobotPose(geometry_msgs::msg::PoseStamped & pose_out
   }
   try {
     const auto tf = tf_buffer_->lookupTransform(global_frame_, robot_base_frame_, tf2::TimePointZero);
+    const auto now = get_clock()->now();
+    const double age = (now - rclcpp::Time(tf.header.stamp, now.get_clock_type())).seconds();
+    if (std::abs(age) > transform_tolerance_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000, "[NavExecutor] Rejecting chassis TF with age %.3f s", age);
+      return false;
+    }
     pose_out.header.stamp = tf.header.stamp;
     pose_out.header.frame_id = global_frame_;
     pose_out.pose.position.x = tf.transform.translation.x;
@@ -995,21 +1002,15 @@ void NavExecutorNode::controlLoopTick()
   }
   geometry_msgs::msg::PoseStamped robot_pose;
   nav_msgs::msg::Odometry odom;
-  const bool haveOdom = controller_->getLatestOdom(odom);
-  if (!lookupRobotPose(robot_pose) || (planner_->guarding() && !haveOdom)) {
-    if (planner_->guarding()) {
-      controller_->stopForMissingState();
-      if (publish_cmd_vel_nav_ && cmd_vel_nav_pub_) {
-        cmd_vel_nav_pub_->publish(geometry_msgs::msg::Twist{});
-      }
+  if (!lookupRobotPose(robot_pose) || !controller_->getLatestOdom(odom)) {
+    controller_->stopForMissingState();
+    if (publish_cmd_vel_nav_ && cmd_vel_nav_pub_) {
+      cmd_vel_nav_pub_->publish(geometry_msgs::msg::Twist{});
     }
     return;
   }
 
-  geometry_msgs::msg::Twist chassis_twist;
-  if (haveOdom) {
-    chassis_twist = odom.twist.twist;
-  }
+  const auto & chassis_twist = odom.twist.twist;
   const bool advance = planner_->mayAdvanceWaypoint();
 
   // Advance intermediate waypoints for ordered waypoint navigation (NavigateThroughPoses).
@@ -1063,8 +1064,9 @@ void NavExecutorNode::controlLoopTick()
   }
 
   try {
-    const auto cmd = controller_->computeVelocityCommands(
-      robot_pose, chassis_twist, advance && on_last ? &goal_checker_ : nullptr);
+    // This action owns arrival. A second check against newer MPC odometry
+    // could clear the reference before the action sees the same pose.
+    const auto cmd = controller_->computeVelocityCommands(robot_pose, chassis_twist, nullptr);
     if (publish_cmd_vel_nav_ && cmd_vel_nav_pub_) {
       cmd_vel_nav_pub_->publish(cmd.twist);
     }

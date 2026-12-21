@@ -220,10 +220,12 @@ class CallbackGoalChecker : public GoalChecker
 public:
   explicit CallbackGoalChecker(std::function<void()> callback) : callback_(std::move(callback)) {}
   void reset() override {}
-  bool isGoalReached(const geometry_msgs::msg::Pose &,
+  geometry_msgs::msg::Pose checked;
+  bool isGoalReached(const geometry_msgs::msg::Pose & pose,
     const geometry_msgs::msg::Pose &,
     const geometry_msgs::msg::Twist &) override
   {
+    checked = pose;
     callback_();
     return false;
   }
@@ -255,6 +257,19 @@ protected:
   MincoMpcController controller;
   geometry_msgs::msg::PoseStamped pose;
 };
+
+TEST_F(ControllerFreshnessTest, ArrivalUsesChassisPoseInControllerFrame)
+{
+  pose.header.frame_id = "camera_init";
+  pose.pose.orientation.z = 1.;
+  pose.pose.orientation.w = 0.;
+  MincoMpcControllerTestPeer::pushOdom(controller, node->now().nanoseconds(), "map", "base_link", 2.);
+  CallbackGoalChecker checker([] {
+  });
+  controller.computeVelocityCommands(pose, geometry_msgs::msg::Twist{}, &checker);
+  EXPECT_DOUBLE_EQ(checker.checked.position.x, 2.);
+  EXPECT_DOUBLE_EQ(checker.checked.orientation.w, 1.);
+}
 
 TEST_F(ControllerFreshnessTest, FreshInputProducesMotion)
 {
@@ -435,13 +450,17 @@ TEST_F(GuardOdomTest, DiscardsFallbackIfFrameChangesDuringSolve)
   EXPECT_TRUE(Peer::hasReference(controller));
 }
 
-TEST_F(GuardOdomTest, WithoutGuardKeepsLatestAndRejectsFutureForControl)
+TEST_F(GuardOdomTest, WithoutGuardRejectsFutureAndStaleOdomForArrival)
 {
   start(false);
   Peer::pushOdom(controller, now + tick);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
+  EXPECT_FALSE(Peer::hasReference(controller));
+  setTime(now + tick);
   ASSERT_TRUE(controller.getLatestOdom(selected));
   EXPECT_EQ(rclcpp::Time(selected.header.stamp).nanoseconds(), now + tick);
-  EXPECT_FALSE(Peer::hasReference(controller));
+  setTime(now + 200 * tick);
+  EXPECT_FALSE(controller.getLatestOdom(selected));
 }
 
 TEST_F(ControllerFreshnessTest, PausedSimulationDoesNotExpireInputsByWallReceiptAge)

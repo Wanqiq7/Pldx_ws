@@ -97,6 +97,8 @@
 
         # Physical chassis output; enabled explicitly by this robot's launch files.
         chassis:
+            max_joint_gap_ms: 20
+            vision_joint_topic: /sentry/gimbal/joint_states
             pivot_xyz:
             - 0.0
             - 0.0
