@@ -458,6 +458,12 @@ bool PointToPlaneRegistration::prepareLevel(const Cloud & input_cloud,
     PreparedPlane & plane = level->planes[i];
     plane.point = centroid;
     plane.normal = normal;
+    // In tracking, reduce the influence of mixed surfaces without dropping support.
+    const double ratio = vals.x() / vals.z();
+    const double threshold = config_.tracking_plane_full_weight_ratio;
+    if (threshold > 0.0 && ratio > threshold) {
+      plane.tracking_weight = threshold / ratio;
+    }
     plane.valid = true;
     ++valid_planes;
   }
@@ -554,7 +560,7 @@ std::vector<PointToPlaneRegistration::PlaneCorrespondence> PointToPlaneRegistrat
     if (!std::isfinite(residual)) {
       continue;
     }
-    correspondences.push_back({ps, pt, plane.normal, residual});
+    correspondences.push_back({ps, pt, plane.normal, residual, plane.tracking_weight});
   }
   return correspondences;
 }
@@ -565,6 +571,7 @@ Eigen::Matrix4d PointToPlaneRegistration::solveOnce(
   const double huber_delta,
   const double max_correspondence_distance,
   const bool is_coarse,
+  const Mode mode,
   PoseHessianAnalysis * analysis,
   bool * solved,
   PoseLinearSolveReport * report) const
@@ -581,7 +588,8 @@ Eigen::Matrix4d PointToPlaneRegistration::solveOnce(
     Eigen::Matrix<double, 1, 6> J;
     J.block<1, 3>(0, 0) = n_b.transpose();
     J.block<1, 3>(0, 3) = c.source.cross(n_b).transpose();
-    const double w = huberWeight(c.residual, huber_delta);
+    const double weight = mode == Mode::Tracking ? c.tracking_weight : 1.0;
+    const double w = weight * huberWeight(c.residual, huber_delta);
     information.noalias() += w * J.transpose() * J;
     gradient.noalias() += -w * J.transpose() * c.residual;
   }
@@ -623,6 +631,7 @@ PointToPlaneRegistration::LevelRun PointToPlaneRegistration::runLevel(const Prep
   const Eigen::Matrix4d & initial_guess,
   const int max_iterations,
   const bool is_coarse,
+  const Mode mode,
   std::vector<PlaneCorrespondence> correspondences) const
 {
   LevelRun run;
@@ -641,6 +650,7 @@ PointToPlaneRegistration::LevelRun PointToPlaneRegistration::runLevel(const Prep
       level.huber_delta,
       level.max_correspondence_distance,
       is_coarse,
+      mode,
       nullptr,
       &solved,
       nullptr);
@@ -664,6 +674,7 @@ PointToPlaneRegistration::LevelRun PointToPlaneRegistration::runLevel(const Prep
     level.huber_delta,
     level.max_correspondence_distance,
     is_coarse,
+    mode,
     &run.hessian_analysis,
     &final_solved,
     &run.linear_solve);
@@ -841,7 +852,8 @@ PoseMeasurementInformation PointToPlaneRegistration::buildMeasurementInformation
 RegistrationResult PointToPlaneRegistration::align(const Cloud & source_local,
   const Eigen::Matrix4d & initial_T_map_source,
   const double information_scale,
-  const bool force_coarse) const
+  const bool force_coarse,
+  const Mode mode) const
 {
   const auto start = std::chrono::steady_clock::now();
   RegistrationResult result;
@@ -885,6 +897,7 @@ RegistrationResult PointToPlaneRegistration::align(const Cloud & source_local,
         initial_T_map_source,
         config_.coarse_max_iterations,
         /*is_coarse=*/true,
+        Mode::Anchor,
         {});
       total_iterations += coarse.iterations;
       if (coarse.iterations > 0 && coarse.estimate.allFinite()) {
@@ -910,6 +923,7 @@ RegistrationResult PointToPlaneRegistration::align(const Cloud & source_local,
     fine_seed,
     config_.max_iterations,
     /*is_coarse=*/false,
+    mode,
     std::move(fine_initial));
   total_iterations += fine.iterations;
 

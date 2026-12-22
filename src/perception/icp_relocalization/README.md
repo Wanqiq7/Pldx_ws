@@ -12,6 +12,8 @@
 
 ## 1. 功能包简介
 
+冷启动和全局重定位使用 `registration.max_plane_eigenvalue_ratio`（0.18）筛选地图平面。连续跟踪的精配准额外使用 `registration.tracking_plane_full_weight_ratio`（0.02）。令 r 为邻域协方差最小与最大特征值之比。超过 0.02 的有效平面按 0.02/r 降权，同时作用于梯度与信息矩阵。设为 0 可关闭降权。粗配准、原始残差和重定位验收标准保持不变。
+
 1) **地图侧预处理（离线）**
 - 输入：`target_pcd_file` 指定的地图 PCD。
 - 处理：去 NaN →（可选）高度裁剪 → VoxelGrid/协方差/KD-tree 预处理。

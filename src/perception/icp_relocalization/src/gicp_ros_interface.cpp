@@ -265,6 +265,8 @@ void GicpRosInterface::declareAndLoadParameters()
   reg_cfg_.max_plane_neighbor_distance =
     this->declare_parameter<double>("registration.max_plane_neighbor_distance", 0.60);
   reg_cfg_.plane_knn = this->declare_parameter<int>("registration.plane_knn", 10);
+  reg_cfg_.tracking_plane_full_weight_ratio =
+    this->declare_parameter<double>("registration.tracking_plane_full_weight_ratio", 0.02);
   reg_cfg_.max_plane_eigenvalue_ratio =
     this->declare_parameter<double>("registration.max_plane_eigenvalue_ratio", 0.18);
   reg_cfg_.min_plane_middle_eigenvalue_ratio =
@@ -1348,8 +1350,11 @@ void GicpRosInterface::runTrackingCycle()
 
   // Run fine-first adaptive coarse-to-fine registration OUTSIDE state_mtx_.
   const double info_scale = 1.0 / static_cast<double>(std::max(1, accumulated_frames));
-  const v2::RegistrationResult reg =
-    registration_.align(*source_cloud, prediction.T_map_body, info_scale, /*force_coarse=*/false);
+  const v2::RegistrationResult reg = registration_.align(*source_cloud,
+    prediction.T_map_body,
+    info_scale,
+    /*force_coarse=*/false,
+    v2::PointToPlaneRegistration::Mode::Tracking);
 
   bool publish_state = false;
   bool publish_tf = false;

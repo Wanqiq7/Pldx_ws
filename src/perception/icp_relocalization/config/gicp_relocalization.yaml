@@ -77,6 +77,8 @@ gicp_relocalization_node:
       max_plane_neighbor_distance: 0.55
       plane_knn: 10
       max_plane_eigenvalue_ratio: 0.18
+      # Fine tracking only. Above this ratio, weight by threshold / ratio. Zero disables.
+      tracking_plane_full_weight_ratio: 0.02
       min_plane_middle_eigenvalue_ratio: 0.08
       min_correspondences: 60
       min_correspondence_ratio: 0.35

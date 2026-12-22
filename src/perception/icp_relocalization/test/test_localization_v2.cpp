@@ -114,6 +114,27 @@ TEST(PointToPlaneRegistration, NoisyTrackingCannotClearDegradation)
   EXPECT_FALSE(observation.canRestoreTracking());
 }
 
+TEST(PointToPlaneRegistration, PlaneWeightOnlyChangesFineTracking)
+{
+  const auto arena = buildAsymmetricArena();
+  RegistrationConfig config;
+  PointToPlaneRegistration reg;
+  ASSERT_TRUE(reg.setTargetMap(*arena, config));
+  const auto pose = yawGuess(0.65, {2.8, 3.8, 0.4});
+  const auto scan = ScanContextIndex::simulateScan(*arena, pose, MapIndexConfig{});
+  const auto anchor = reg.align(*scan, pose, 1.0, true);
+  const auto tracking = reg.align(*scan, pose, 1.0, false, PointToPlaneRegistration::Mode::Tracking);
+  ASSERT_TRUE(anchor.converged);
+  ASSERT_TRUE(tracking.converged);
+  config.tracking_plane_full_weight_ratio = 0.0;
+  ASSERT_TRUE(reg.setTargetMap(*arena, config));
+  const auto reference = reg.align(*scan, pose, 1.0, true);
+  const auto plain = reg.align(*scan, pose, 1.0, false, PointToPlaneRegistration::Mode::Tracking);
+  EXPECT_TRUE(anchor.T_map_source.isApprox(reference.T_map_source));
+  EXPECT_TRUE(anchor.hessian_analysis.hessian.isApprox(reference.hessian_analysis.hessian));
+  EXPECT_LT(tracking.hessian_analysis.hessian.trace(), plain.hessian_analysis.hessian.trace());
+}
+
 TEST(PointToPlaneRegistration, ConvergesFromCoarseOffsetAndDetectsCorridorDegeneracy)
 {
   const Cloud::Ptr arena = buildAsymmetricArena(0.08);

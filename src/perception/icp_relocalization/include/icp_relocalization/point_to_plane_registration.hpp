@@ -24,6 +24,7 @@ struct RegistrationConfig
   double max_plane_neighbor_distance{0.60};
   int plane_knn{10};
   double max_plane_eigenvalue_ratio{0.18};
+  double tracking_plane_full_weight_ratio{0.02};
   double min_plane_middle_eigenvalue_ratio{0.08};
   int min_correspondences{60};
   double min_correspondence_ratio{0.35};
@@ -153,6 +154,12 @@ bool betterRegistrationResult(const RegistrationResult & lhs, const Registration
 class PointToPlaneRegistration
 {
 public:
+  enum class Mode
+  {
+    Anchor,
+    Tracking
+  };
+
   PointToPlaneRegistration();
   ~PointToPlaneRegistration();
 
@@ -169,7 +176,8 @@ public:
   RegistrationResult align(const Cloud & source_local,
     const Eigen::Matrix4d & initial_T_map_source,
     double information_scale = 1.0,
-    bool force_coarse = false) const;
+    bool force_coarse = false,
+    Mode mode = Mode::Anchor) const;
 
   // Thread-safe overlap ratio against the fine target KD-tree.
   double computeOverlap(
@@ -180,6 +188,7 @@ private:
   {
     Eigen::Vector3d point{Eigen::Vector3d::Zero()};
     Eigen::Vector3d normal{Eigen::Vector3d::Zero()};
+    double tracking_weight{1.0};
     bool valid{false};
   };
 
@@ -189,6 +198,7 @@ private:
     Eigen::Vector3d target{Eigen::Vector3d::Zero()};
     Eigen::Vector3d normal{Eigen::Vector3d::Zero()};
     double residual{0.0};
+    double tracking_weight{1.0};
   };
 
   struct PreparedLevel;
@@ -219,6 +229,7 @@ private:
     double huber_delta,
     double max_correspondence_distance,
     bool is_coarse,
+    Mode mode,
     PoseHessianAnalysis * analysis,
     bool * solved,
     PoseLinearSolveReport * report) const;
@@ -228,6 +239,7 @@ private:
     const Eigen::Matrix4d & initial_guess,
     int max_iterations,
     bool is_coarse,
+    Mode mode,
     std::vector<PlaneCorrespondence> initial_correspondences) const;
 
   ObservabilityQuality evaluateQuality(const std::vector<PlaneCorrespondence> & correspondences,
