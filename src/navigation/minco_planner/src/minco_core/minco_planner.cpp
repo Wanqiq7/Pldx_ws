@@ -1457,6 +1457,9 @@ bool MincoPlanner::PlanGlobalPath(const geometry_msgs::msg::PoseStamped & start,
   if (!global_path_searcher_) {
     return false;
   }
+  // Keep the timestamp of the search across visualization refreshes.
+  const auto node = node_.lock();
+  const auto search_stamp = node ? node->now() : rclcpp::Time(0);
   std::vector<geometry_msgs::msg::PoseStamped> planned_path;
   if (!global_path_searcher_->plan(start, goal, context, planned_path)) {
     record_search_time();
@@ -1549,6 +1552,9 @@ bool MincoPlanner::PlanGlobalPath(const geometry_msgs::msg::PoseStamped & start,
   // the requested orientation onto a path that actually ends at that goal.
   if (endsAtGoal(planned_path)) {
     planned_path.back().pose.orientation = goal.pose.orientation;
+  }
+  for (auto & pose : planned_path) {
+    pose.header.stamp = search_stamp;
   }
   latest_global_path_ = std::move(planned_path);
   return latest_global_path_.size() >= 2U;
@@ -2273,7 +2279,9 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(
     nav_msgs::msg::Path astar_path_msg;
     {
       std::lock_guard<std::mutex> path_lock(path_mutex_);
-      astar_path_msg.header.stamp = rclcpp::Clock().now();
+      if (!latest_global_path_.empty()) {
+        astar_path_msg.header.stamp = latest_global_path_.front().header.stamp;
+      }
       astar_path_msg.header.frame_id = output_frame_;
       astar_path_msg.poses = latest_global_path_;
     }

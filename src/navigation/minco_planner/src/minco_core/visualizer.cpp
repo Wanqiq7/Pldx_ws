@@ -33,6 +33,7 @@ void Visualizer::configure(
   candidate_path_vis_pub_ = node->create_publisher<nav_msgs::msg::Path>(
     "/minco_candidate_path_vis", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local());
 
+  RCLCPP_INFO(node->get_logger(), "[MINCO] A* search stamps enabled");
   // A* guide path
   astar_path_vis_pub_ = node->create_publisher<nav_msgs::msg::Path>(
     "/astar_path_vis", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local());
@@ -259,10 +260,7 @@ void Visualizer::visualTimerCallback()
 
   // 1. A* Path
   if (astar_path_vis_pub_ && !vis_astar_path_.poses.empty()) {
-    vis_astar_path_.header = header;
-    for (auto & p : vis_astar_path_.poses) {
-      p.header = header;
-    }
+    // Preserve the global search time across visualization refreshes.
     astar_path_vis_pub_->publish(vis_astar_path_);
   }
 

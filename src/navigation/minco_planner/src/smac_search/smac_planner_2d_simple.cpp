@@ -108,7 +108,7 @@ void SmacPlanner2DSimple::configure(
   }
   configureInflationCosts(route_model != "legacy");
   trace_rejections_ = declare_or_get("smac_2d.trace_rejections", false);
-  RCLCPP_INFO(node_->get_logger(), "[SMAC 2D] route_model=%s", route_model.c_str());
+  RCLCPP_INFO(node_->get_logger(), "[SMAC 2D] route_model=%s, cell-centred ESDF", route_model.c_str());
 
   use_esdf_cost_ = declare_or_get("smac_2d.use_esdf_cost", false);
   esdf_weight_ = static_cast<float>(declare_or_get("smac_2d.esdf_weight", 1.0));
