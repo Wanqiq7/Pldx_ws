@@ -48,7 +48,7 @@ public:
   static void setTimesAndPoints(MincoOptimizer & optimizer, const VecDf & times, const Mat3Df & points)
   {
     optimizer.opt_vars_.times = times;
-    optimizer.opt_vars_.points = points;
+    optimizer.opt_vars_.points = points.topRows<2>();
   }
 
   static OptVars & vars(MincoOptimizer & optimizer) { return optimizer.opt_vars_; }
@@ -265,7 +265,7 @@ TEST(MincoOptimizer, ReturnsObjectiveValue)
   EXPECT_DOUBLE_EQ(cost, optimizer.lastObjectiveTotal());
 }
 
-TEST(DynamicRisk, AllTauAnd3DIntermediatePointsMatchCentralDifference)
+TEST(DynamicRisk, AllTauAnd2DIntermediatePointsMatchCentralDifference)
 {
   MincoOptimizer::Config cfg = riskConfig();
   MincoOptimizer optimizer(cfg);
@@ -309,16 +309,45 @@ TEST(DynamicRisk, AllTauAnd3DIntermediatePointsMatchCentralDifference)
   }
   EXPECT_GT(risk_cost, 1e-3);
   const VecDf x = MincoOptimizerTestPeer::pack(optimizer);
-  ASSERT_EQ(x.size(), 9);
+  ASSERT_EQ(x.size(), 7);
   const FiniteDifference diff = centralDifference(optimizer, x);
   RecordProperty("total_variables", static_cast<int>(x.size()));
   RecordProperty("max_abs_error", diff.max_abs_error);
   RecordProperty("max_scaled_error", diff.max_scaled_error);
   EXPECT_LT(diff.max_abs_error, 1e-5);
   EXPECT_LT(diff.max_scaled_error, 1e-5);
-  // Both tau entries and every xyz waypoint coordinate must exercise gradients.
+  // Both tau entries and every xy waypoint coordinate must exercise gradients.
   for (int i = 0; i < x.size(); ++i) {
     EXPECT_GT(std::abs(diff.analytic(i)), 1e-6);
+  }
+}
+
+TEST(DynamicRisk, OptimizerOutputStaysPlanarWithTiltedRiskFrame)
+{
+  auto cfg = riskConfig();
+  MincoOptimizer optimizer(cfg);
+  const std::vector<Eigen::Vector3d> waypoints{
+    {0.0, 0.0, 0.4}, {0.7, 0.25, -0.2}, {1.5, -0.18, 0.3}};
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero();
+  head.col(0) = waypoints.front();
+  head.col(1) = Eigen::Vector3d(0.25, 0.05, 0.1);
+  Eigen::Matrix3d tail = Eigen::Matrix3d::Zero();
+  tail.col(0) = waypoints.back();
+  tail.col(1) = Eigen::Vector3d(0.10, -0.02, -0.1);
+  const VecDf local = VecDf::Constant(2, cfg.max_vel);
+
+  DynamicRisk risk;
+  risk.toField = rotatedTranslation();
+  risk.horizon = 2.5;
+  risk.weight = 0.6;
+  risk.targets.push_back({{0.7, 0.1}, {0.1, -0.05}, 0.5});
+
+  traj_opt::Trajectory trajectory;
+  const double cost = optimizer.optimize(waypoints, head, tail, local, trajectory, &risk);
+  ASSERT_TRUE(std::isfinite(cost));
+  ASSERT_GT(trajectory.size(), 0U);
+  for (const auto & piece : trajectory) {
+    EXPECT_NEAR(piece.getCoeffMat().row(2).norm(), 0.0, 1e-12);
   }
 }
 
@@ -412,7 +441,7 @@ TEST(DynamicRisk, CrossSegmentTimeTermsMatchCentralDifference)
   EXPECT_LT(early.cost, late_risk);
 
   const VecDf x = MincoOptimizerTestPeer::pack(optimizer);
-  ASSERT_EQ(x.size(), 5);
+  ASSERT_EQ(x.size(), 4);
   const FiniteDifference diff = centralDifference(optimizer, x);
   RecordProperty("max_abs_error", diff.max_abs_error);
   RecordProperty("max_scaled_error", diff.max_scaled_error);
@@ -423,7 +452,7 @@ TEST(DynamicRisk, CrossSegmentTimeTermsMatchCentralDifference)
   EXPECT_LT(diff.max_scaled_error, 1e-5);
   EXPECT_GT(std::abs(diff.analytic(0)), 1e-3);
   EXPECT_GT(std::abs(diff.analytic(1)), 1e-3);
-  EXPECT_GT(diff.analytic.tail<3>().cwiseAbs().maxCoeff(), 1e-4);
+  EXPECT_GT(diff.analytic.tail<2>().cwiseAbs().maxCoeff(), 1e-4);
 }
 
 TEST(DynamicRisk, PredictionWindowTaperIsSmoothAndMatchesFiniteDifference)
@@ -517,7 +546,7 @@ TEST(DynamicRisk, CostFunctionalTaperGradientMatchesCentralDifference)
   EXPECT_LT(diff.max_scaled_error, 1e-5);
   EXPECT_GT(std::abs(diff.analytic(0)), 1e-3);
   EXPECT_GT(std::abs(diff.analytic(1)), 1e-3);
-  EXPECT_GT(diff.analytic.tail<3>().cwiseAbs().maxCoeff(), 1e-4);
+  EXPECT_GT(diff.analytic.tail<2>().cwiseAbs().maxCoeff(), 1e-4);
 }
 
 TEST(DynamicRisk, LowSpeedFootprintIsIsotropic)

@@ -104,19 +104,27 @@ namespace traj_opt {
     };
 
 // MINCO for s=3 and non-uniform time
-    class MINCO_S3NU {
-    public:
-        MINCO_S3NU() = default;
+    template <int Dim>
+    class MINCO_S3NU_T {
+        static_assert(Dim == 2 || Dim == 3, "MINCO_S3NU_T supports only 2D and 3D states");
 
-        ~MINCO_S3NU() { A.destroy(); }
+    public:
+        using StateMat = Eigen::Matrix<double, Dim, 3>;
+        using PointVec = Eigen::Matrix<double, Dim, 1>;
+        using PointMat = Eigen::Matrix<double, Dim, Eigen::Dynamic>;
+        using CoeffMat = Eigen::Matrix<double, Eigen::Dynamic, Dim>;
+
+        MINCO_S3NU_T() = default;
+
+        ~MINCO_S3NU_T() { A.destroy(); }
 
     private:
         int N{0};
-        Eigen::Matrix3d headPVA;
-        Eigen::Matrix3d tailPVA;
+        StateMat headPVA;
+        StateMat tailPVA;
         BandedSystem A;
-        Eigen::MatrixX3d b;
-        Eigen::MatrixX3d adjGrad;
+        CoeffMat b;
+        CoeffMat adjGrad;
         Eigen::VectorXd T1;
         Eigen::VectorXd T2;
         Eigen::VectorXd T3;
@@ -124,41 +132,44 @@ namespace traj_opt {
         Eigen::VectorXd T5;
 
     public:
-        void setConditions(const Eigen::Matrix3d &headState,
-                           const Eigen::Matrix3d &tailState,
-                           const int &pieceNum);
+        void setConditions(const StateMat & headState,
+                           const StateMat & tailState,
+                           const int & pieceNum);
 
-        void setConditions(const Eigen::Matrix3d &headState,
-                           const Eigen::Matrix3d &tailState);
+        void setConditions(const StateMat & headState,
+                           const StateMat & tailState);
 
-        void setEndPosition(const Eigen::Vector3d &end_p);
+        void setEndPosition(const PointVec & end_p);
 
-        void setParameters(const Eigen::Ref<const Eigen::Matrix3Xd> & inPs, const Eigen::VectorXd & ts);
+        void setParameters(const Eigen::Ref<const PointMat> & inPs, const Eigen::VectorXd & ts);
 
         void getTrajectory(Trajectory &traj) const;
 
         void getEnergy(double &energy) const;
 
-        const Eigen::MatrixX3d &getCoeffs() const;
+        const CoeffMat &getCoeffs() const;
 
-        void getEnergyPartialGradByCoeffs(Eigen::MatrixX3d &gdC) const;
+        void getEnergyPartialGradByCoeffs(CoeffMat &gdC) const;
 
         void getEnergyPartialGradByTimes(Eigen::VectorXd &gdT) const;
 
-        void propogateGrad(const Eigen::MatrixX3d &partialGradByCoeffs,
+        void propogateGrad(const CoeffMat &partialGradByCoeffs,
                            const Eigen::VectorXd &partialGradByTimes,
-                           Eigen::Matrix3Xd &gradByPoints,
+                           PointMat &gradByPoints,
                            Eigen::VectorXd &gradByTimes,
                            bool free_end = false);
 
-        void propagateGradOfWayptsAndState(const Eigen::MatrixX3d &partialGradByCoeffs,
+        void propagateGradOfWayptsAndState(const CoeffMat &partialGradByCoeffs,
                                            const Eigen::VectorXd &partialGradByTimes,
                                            Eigen::VectorXd &gradByTimes,
-                                           StatePVA &gradByHeadState,
-                                           Mat3Df &gradByPoints,
-                                           StatePVA &gradByTailState);
+                                           StateMat &gradByHeadState,
+                                           PointMat &gradByPoints,
+                                           StateMat &gradByTailState);
 
     };
+
+    using MINCO_S3NU = MINCO_S3NU_T<3>;
+    using MINCO_S3NU2D = MINCO_S3NU_T<2>;
 
 // MINCO for s=4 and non-uniform time
     class MINCO_S4NU {

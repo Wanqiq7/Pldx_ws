@@ -106,7 +106,11 @@ template <typename EIGENMAT> void BandedSystem::solveAdj(EIGENMAT & b) const
 
 template void BandedSystem::solve<Eigen::MatrixX3d>(Eigen::MatrixX3d & b) const;
 
+template void BandedSystem::solve<Eigen::MatrixX2d>(Eigen::MatrixX2d & b) const;
+
 template void BandedSystem::solve<Eigen::MatrixXd>(Eigen::MatrixXd & b) const;
+
+template void BandedSystem::solveAdj<Eigen::MatrixX2d>(Eigen::MatrixX2d & b) const;
 
 template void BandedSystem::solveAdj<Eigen::MatrixXd>(Eigen::MatrixXd & b) const;
 

@@ -157,16 +157,17 @@ void MINCO_S2NU::propogateGrad(const Eigen::MatrixX3d & partialGradByCoeffs,
   gradByTimes += partialGradByTimes;
 }
 
-void MINCO_S3NU::setConditions(const Eigen::Matrix<double, 3, 3> & headState,
-  const Eigen::Matrix<double, 3, 3> & tailState,
+template <int Dim>
+void MINCO_S3NU_T<Dim>::setConditions(const StateMat & headState,
+  const StateMat & tailState,
   const int & pieceNum)
 {
   N = pieceNum;
   headPVA = headState;
   tailPVA = tailState;
   A.create(6 * N, 6, 6);
-  b.resize(6 * N, 3);
-  adjGrad.resize(6 * N, 3);
+  b.resize(6 * N, Dim);
+  adjGrad.resize(6 * N, Dim);
   T1.resize(N);
   T2.resize(N);
   T3.resize(N);
@@ -175,19 +176,22 @@ void MINCO_S3NU::setConditions(const Eigen::Matrix<double, 3, 3> & headState,
   return;
 }
 
-void MINCO_S3NU::setConditions(
-  const Eigen::Matrix<double, 3, 3> & headState, const Eigen::Matrix<double, 3, 3> & tailState)
+template <int Dim>
+void MINCO_S3NU_T<Dim>::setConditions(const StateMat & headState, const StateMat & tailState)
 {
   headPVA = headState;
   tailPVA = tailState;
 }
 
-void MINCO_S3NU::setEndPosition(const Eigen::Vector3d & end_p)
+template <int Dim>
+void MINCO_S3NU_T<Dim>::setEndPosition(const PointVec & end_p)
 {
   tailPVA.col(0) = end_p;
 }
 
-void MINCO_S3NU::setParameters(const Eigen::Ref<const Eigen::Matrix3Xd> & inPs, const Eigen::VectorXd & ts)
+template <int Dim>
+void MINCO_S3NU_T<Dim>::setParameters(
+  const Eigen::Ref<const typename MINCO_S3NU_T<Dim>::PointMat> & inPs, const Eigen::VectorXd & ts)
 {
   T1 = ts;
   T2 = T1.cwiseProduct(T1);
@@ -267,17 +271,25 @@ void MINCO_S3NU::setParameters(const Eigen::Ref<const Eigen::Matrix3Xd> & inPs, 
   return;
 }
 
-void MINCO_S3NU::getTrajectory(Trajectory & traj) const
+template <int Dim>
+void MINCO_S3NU_T<Dim>::getTrajectory(Trajectory & traj) const
 {
   traj.clear();
   traj.reserve(N);
   for (int i = 0; i < N; i++) {
-    traj.emplace_back(T1(i), b.block<6, 3>(6 * i, 0).transpose().rowwise().reverse());
+    if constexpr (Dim == 3) {
+      traj.emplace_back(T1(i), b.template block<6, 3>(6 * i, 0).transpose().rowwise().reverse());
+    } else {
+      Eigen::Matrix<double, 3, 6> coeffs = Eigen::Matrix<double, 3, 6>::Zero();
+      coeffs.topRows<2>() = b.template block<6, 2>(6 * i, 0).transpose().rowwise().reverse();
+      traj.emplace_back(T1(i), coeffs);
+    }
   }
   return;
 }
 
-void MINCO_S3NU::getEnergy(double & energy) const
+template <int Dim>
+void MINCO_S3NU_T<Dim>::getEnergy(double & energy) const
 {
   energy = 0.0;
   for (int i = 0; i < N; i++) {
@@ -291,14 +303,16 @@ void MINCO_S3NU::getEnergy(double & energy) const
   return;
 }
 
-const Eigen::MatrixX3d & MINCO_S3NU::getCoeffs() const
+template <int Dim>
+const typename MINCO_S3NU_T<Dim>::CoeffMat & MINCO_S3NU_T<Dim>::getCoeffs() const
 {
   return b;
 }
 
-void MINCO_S3NU::getEnergyPartialGradByCoeffs(Eigen::MatrixX3d & gdC) const
+template <int Dim>
+void MINCO_S3NU_T<Dim>::getEnergyPartialGradByCoeffs(CoeffMat & gdC) const
 {
-  gdC.resize(6 * N, 3);
+  gdC.resize(6 * N, Dim);
   for (int i = 0; i < N; i++) {
     gdC.row(6 * i + 5) = 240.0 * b.row(6 * i + 3) * T3(i) + 720.0 * b.row(6 * i + 4) * T4(i) +
                          1440.0 * b.row(6 * i + 5) * T5(i);
@@ -306,12 +320,13 @@ void MINCO_S3NU::getEnergyPartialGradByCoeffs(Eigen::MatrixX3d & gdC) const
                          720.0 * b.row(6 * i + 5) * T4(i);
     gdC.row(6 * i + 3) =
       72.0 * b.row(6 * i + 3) * T1(i) + 144.0 * b.row(6 * i + 4) * T2(i) + 240.0 * b.row(6 * i + 5) * T3(i);
-    gdC.block<3, 3>(6 * i, 0).setZero();
+    gdC.template block<3, Dim>(6 * i, 0).setZero();
   }
   return;
 }
 
-void MINCO_S3NU::getEnergyPartialGradByTimes(Eigen::VectorXd & gdT) const
+template <int Dim>
+void MINCO_S3NU_T<Dim>::getEnergyPartialGradByTimes(Eigen::VectorXd & gdT) const
 {
   gdT.resize(N);
   for (int i = 0; i < N; i++) {
@@ -325,20 +340,20 @@ void MINCO_S3NU::getEnergyPartialGradByTimes(Eigen::VectorXd & gdT) const
   return;
 }
 
-void MINCO_S3NU::propogateGrad(const Eigen::MatrixX3d & partialGradByCoeffs,
+template <int Dim>
+void MINCO_S3NU_T<Dim>::propogateGrad(const CoeffMat & partialGradByCoeffs,
   const Eigen::VectorXd & partialGradByTimes,
-  Eigen::Matrix3Xd & gradByPoints,
+  PointMat & gradByPoints,
   Eigen::VectorXd & gradByTimes,
   bool free_end)
 {
-  // 更新增加终点
   gradByTimes.resize(N);
   adjGrad = partialGradByCoeffs;
   A.solveAdj(adjGrad);
   if (free_end) {
-    gradByPoints.resize(3, N);
+    gradByPoints.resize(Dim, N);
   } else {
-    gradByPoints.resize(3, N - 1);
+    gradByPoints.resize(Dim, N - 1);
   }
 
   for (int i = 0; i < N - 1; i++) {
@@ -348,8 +363,8 @@ void MINCO_S3NU::propogateGrad(const Eigen::MatrixX3d & partialGradByCoeffs,
     gradByPoints.col(N - 1) = adjGrad.row(6 * N - 3).transpose();
   }
 
-  Eigen::Matrix<double, 6, 3> B1;
-  Eigen::Matrix3d B2;
+  Eigen::Matrix<double, 6, Dim> B1;
+  Eigen::Matrix<double, 3, Dim> B2;
   for (int i = 0; i < N - 1; i++) {
     // negative velocity
     B1.row(2) = -(b.row(i * 6 + 1) + 2.0 * T1(i) * b.row(i * 6 + 2) + 3.0 * T2(i) * b.row(i * 6 + 3) +
@@ -370,7 +385,7 @@ void MINCO_S3NU::propogateGrad(const Eigen::MatrixX3d & partialGradByCoeffs,
     // negative crackle
     B1.row(1) = -120.0 * b.row(i * 6 + 5);
 
-    gradByTimes(i) = B1.cwiseProduct(adjGrad.block<6, 3>(6 * i + 3, 0)).sum();
+    gradByTimes(i) = B1.cwiseProduct(adjGrad.template block<6, Dim>(6 * i + 3, 0)).sum();
   }
 
   // negative velocity
@@ -385,32 +400,33 @@ void MINCO_S3NU::propogateGrad(const Eigen::MatrixX3d & partialGradByCoeffs,
   B2.row(2) =
     -(6.0 * b.row(6 * N - 3) + 24.0 * T1(N - 1) * b.row(6 * N - 2) + 60.0 * T2(N - 1) * b.row(6 * N - 1));
 
-  gradByTimes(N - 1) = B2.cwiseProduct(adjGrad.block<3, 3>(6 * N - 3, 0)).sum();
+  gradByTimes(N - 1) = B2.cwiseProduct(adjGrad.template block<3, Dim>(6 * N - 3, 0)).sum();
   gradByTimes += partialGradByTimes;
 }
 
-void MINCO_S3NU::propagateGradOfWayptsAndState(const Eigen::MatrixX3d & partialGradByCoeffs,
+template <int Dim>
+void MINCO_S3NU_T<Dim>::propagateGradOfWayptsAndState(const CoeffMat & partialGradByCoeffs,
   const Eigen::VectorXd & partialGradByTimes,
   Eigen::VectorXd & gradByTimes,
-  StatePVA & gradByHeadState,
-  Mat3Df & gradByPoints,
-  StatePVA & gradByTailState)
+  StateMat & gradByHeadState,
+  PointMat & gradByPoints,
+  StateMat & gradByTailState)
 {
-  Eigen::MatrixX3d adjGrad = partialGradByCoeffs;  // [3] x [8 * N]
+  CoeffMat adjGrad = partialGradByCoeffs;
   A.solveAdj(adjGrad);
 
-  gradByHeadState = adjGrad.block<3, 3>(0, 0).transpose();
-  gradByTailState = adjGrad.block<3, 3>(6 * N - 3, 0).transpose();
+  gradByHeadState = adjGrad.template block<3, Dim>(0, 0).transpose();
+  gradByTailState = adjGrad.template block<3, Dim>(6 * N - 3, 0).transpose();
 
-  gradByPoints.resize(3, N - 1);
+  gradByPoints.resize(Dim, N - 1);
   gradByTimes.resize(N);
 
   for (int i = 0; i < N - 1; i++) {
     gradByPoints.col(i) = adjGrad.row(6 * i + 5).transpose();
   }
 
-  Eigen::Matrix<double, 6, 3> B1;
-  Eigen::Matrix3d B2;
+  Eigen::Matrix<double, 6, Dim> B1;
+  Eigen::Matrix<double, 3, Dim> B2;
   for (int i = 0; i < N - 1; i++) {
     // negative velocity
     B1.row(2) = -(b.row(i * 6 + 1) + 2.0 * T1(i) * b.row(i * 6 + 2) + 3.0 * T2(i) * b.row(i * 6 + 3) +
@@ -431,7 +447,7 @@ void MINCO_S3NU::propagateGradOfWayptsAndState(const Eigen::MatrixX3d & partialG
     // negative crackle
     B1.row(1) = -120.0 * b.row(i * 6 + 5);
 
-    gradByTimes(i) = B1.cwiseProduct(adjGrad.block<6, 3>(6 * i + 3, 0)).sum();
+    gradByTimes(i) = B1.cwiseProduct(adjGrad.template block<6, Dim>(6 * i + 3, 0)).sum();
   }
 
   // negative velocity
@@ -446,9 +462,12 @@ void MINCO_S3NU::propagateGradOfWayptsAndState(const Eigen::MatrixX3d & partialG
   B2.row(2) =
     -(6.0 * b.row(6 * N - 3) + 24.0 * T1(N - 1) * b.row(6 * N - 2) + 60.0 * T2(N - 1) * b.row(6 * N - 1));
 
-  gradByTimes(N - 1) = B2.cwiseProduct(adjGrad.block<3, 3>(6 * N - 3, 0)).sum();
+  gradByTimes(N - 1) = B2.cwiseProduct(adjGrad.template block<3, Dim>(6 * N - 3, 0)).sum();
   gradByTimes += partialGradByTimes;
 }
+
+template class traj_opt::MINCO_S3NU_T<2>;
+template class traj_opt::MINCO_S3NU_T<3>;
 
 void MINCO_S4NU::setConditions(const Eigen::Matrix<double, 3, 4> & headState,
   const Eigen::Matrix<double, 3, 4> & tailState,

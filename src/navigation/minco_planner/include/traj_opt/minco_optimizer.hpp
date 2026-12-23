@@ -57,7 +57,7 @@ public:
   // === Constructor & Lifecycle ===
   MincoOptimizer(const Config & cfg) : cfg_(cfg)
   {
-    opt_vars_.minco_solver_ = std::make_shared<traj_opt::MINCO_S3NU>();
+    opt_vars_.minco_solver_ = std::make_shared<traj_opt::MINCO_S3NU2D>();
     opt_vars_.magnitudeBounds.resize(cfg_.magnitudeBounds.size());
     opt_vars_.penaltyWeights.resize(cfg_.penaltyWeights.size());
     opt_vars_.magnitudeBounds = cfg_.magnitudeBounds;
@@ -122,9 +122,9 @@ private:
     VecDf penaltyWeights;
     VecDf local_magnitudes;
 
-    Eigen::Matrix3d headPVA;
-    Eigen::Matrix3d tailPVA;
-    Mat3Df waypoint_attractor;
+    Eigen::Matrix<double, 2, 3> headPVA;
+    Eigen::Matrix<double, 2, 3> tailPVA;
+    Eigen::Matrix2Xd waypoint_attractor;
 
     // Optimization cache for warm-start initialization from previous solution.
     VecDf init_ts;
@@ -132,13 +132,13 @@ private:
 
     // Optimization variables.
     VecDf times;
-    Mat3Df points;
+    Eigen::Matrix2Xd points;
     VecDf x;
 
     // Gradient cache.
-    Mat3Df gradByPoints;
+    Eigen::Matrix2Xd gradByPoints;
     VecDf gradByTimes;
-    MatD3f partialGradByCoeffs;
+    Eigen::MatrixX2d partialGradByCoeffs;
     VecDf partialGradByTimes;
     VecDf startGrad;
 
@@ -147,7 +147,7 @@ private:
     uint64_t query_failure_count{0};
 
     // MINCO solver instance.
-    std::shared_ptr<traj_opt::MINCO_S3NU> minco_solver_;
+    std::shared_ptr<traj_opt::MINCO_S3NU2D> minco_solver_;
   };
 
   // === Utility & Helper Functions ===
@@ -163,10 +163,10 @@ private:
   static double stepBound(void * ptr, const VecDf & xp, const VecDf & d);
 
   // --- Constraint and Barrier Functions ---
-  static void constraintsFunctional(OptVars & opt_vars, const MatD3f & coeffs, double & cost);
+  static void constraintsFunctional(OptVars & opt_vars, const Eigen::MatrixX2d & coeffs, double & cost);
 
   static void computeTimeBarrier(
-    OptVars & opt_vars, const Eigen::Map<const Mat3Df> & points, double & cost);
+    OptVars & opt_vars, const Eigen::Map<const Eigen::Matrix2Xd> & points, double & cost);
 
   // --- Time Reparameterization ---
   static void forwardT(const VecDf & tau, VecDf & T) { T = tau.array().exp(); }

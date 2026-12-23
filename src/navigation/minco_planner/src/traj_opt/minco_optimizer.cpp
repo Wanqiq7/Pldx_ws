@@ -8,7 +8,7 @@
 #define VEL_IDX 1
 #define ACC_IDX 2
 namespace minco_planner {
-using Mat63f = Eigen::Matrix<double, 6, 3>;
+using Mat62d = Eigen::Matrix<double, 6, 2>;
 
 double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
   const Eigen::Matrix3d & start_state,
@@ -101,7 +101,7 @@ double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
       cout << "\tOptimized Time: " << opt_vars_.times.sum() << endl;
     }
 
-    opt_vars_.points = Eigen::Map<const Mat3Df>(xi.data(), 3, opt_vars_.piece_num - 1);
+    opt_vars_.points = Eigen::Map<const Eigen::Matrix2Xd>(xi.data(), 2, opt_vars_.piece_num - 1);
     opt_vars_.minco_solver_->setParameters(opt_vars_.points, opt_vars_.times);
     opt_vars_.minco_solver_->getTrajectory(out_traj);
 
@@ -110,7 +110,7 @@ double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
     opt_vars_.init_ps.reserve(static_cast<size_t>(opt_vars_.points.cols()));
     for (int i = 0; i < opt_vars_.points.cols(); ++i) {
       minco_planner::PlanningDeadline::check();
-      opt_vars_.init_ps.emplace_back(opt_vars_.points.col(i));
+      opt_vars_.init_ps.emplace_back(opt_vars_.points(0, i), opt_vars_.points(1, i), 0.0);
     }
     opt_vars_.default_init = false;
   } else {
@@ -147,7 +147,7 @@ double MincoOptimizer::costFunctional(void * ptr, const VecDf & x, VecDf & g)
   penalty_log(5) = 0.0;
 
   const Eigen::Map<const VecDf> tau(x.data(), dim_t);
-  const Eigen::Map<const Mat3Df> points(x.data() + dim_t, 3, opt_vars.piece_num - 1);
+  const Eigen::Map<const Eigen::Matrix2Xd> points(x.data() + dim_t, 2, opt_vars.piece_num - 1);
   Eigen::Map<VecDf> grad_tau(g.data(), dim_t);
   Eigen::Map<VecDf> grad_points(g.data() + dim_t, dim_p);
 
@@ -167,7 +167,7 @@ double MincoOptimizer::costFunctional(void * ptr, const VecDf & x, VecDf & g)
   const double weightAtt = opt_vars.penaltyWeights[3];
   if (weightAtt > 0.0) {
     for (int i = 0; i < points.cols(); ++i) {
-      const Vec3f p_a = points.col(i) - opt_vars.waypoint_attractor.col(i + 1);
+      const Eigen::Vector2d p_a = points.col(i) - opt_vars.waypoint_attractor.col(i + 1);
       const double violaAtt = p_a.squaredNorm() - 0.01;
       double violaAttPena, violaAttPenaD;
       if (gcopter::smoothedL1(violaAtt, opt_vars.smooth_eps, violaAttPena, violaAttPenaD)) {
@@ -190,7 +190,7 @@ double MincoOptimizer::costFunctional(void * ptr, const VecDf & x, VecDf & g)
 }
 
 void MincoOptimizer::computeTimeBarrier(
-  OptVars & opt_vars, const Eigen::Map<const Mat3Df> & points, double & cost)
+  OptVars & opt_vars, const Eigen::Map<const Eigen::Matrix2Xd> & points, double & cost)
 {
   const int N = opt_vars.piece_num;
   const double w_barrier = opt_vars.penaltyWeights(4);
@@ -202,8 +202,8 @@ void MincoOptimizer::computeTimeBarrier(
     PlanningDeadline::check();
     const double t_i = opt_vars.times(i);
     const double vmax_safe = std::max(1e-3, opt_vars.local_magnitudes(i));
-    Eigen::Vector3d p_start = opt_vars.headPVA.col(0);
-    Eigen::Vector3d p_end = opt_vars.tailPVA.col(0);
+    Eigen::Vector2d p_start = opt_vars.headPVA.col(0);
+    Eigen::Vector2d p_end = opt_vars.tailPVA.col(0);
     if (i > 0) {
       p_start = points.col(i - 1);
     }
@@ -211,7 +211,7 @@ void MincoOptimizer::computeTimeBarrier(
       p_end = points.col(i);
     }
 
-    const Eigen::Vector3d d_vec = p_end - p_start;
+    const Eigen::Vector2d d_vec = p_end - p_start;
     const double dist = d_vec.norm();
     double t_min = dist / vmax_safe;
     double dt_d_dist = 1.0 / vmax_safe;
@@ -237,7 +237,7 @@ void MincoOptimizer::computeTimeBarrier(
       cost += w_barrier * violation2 * violation;
       opt_vars.gradByTimes(i) -= grad;
       if (dt_d_dist > 0.0 && dist > 1e-6) {
-        const Eigen::Vector3d g_seg = (grad * dt_d_dist / dist) * d_vec;
+        const Eigen::Vector2d g_seg = (grad * dt_d_dist / dist) * d_vec;
         if (i < N - 1) {
           opt_vars.gradByPoints.col(i) += g_seg;
         }
@@ -250,7 +250,7 @@ void MincoOptimizer::computeTimeBarrier(
   }
 }
 
-void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const MatD3f & coeffs, double & cost)
+void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const Eigen::MatrixX2d & coeffs, double & cost)
 {
   const auto & T = opt_vars.times;
   const auto & map = opt_vars.map;
@@ -278,7 +278,7 @@ void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const MatD3f & co
   double startTime = 0.;
   for (int i = 0; i < piece_num; i++) {
     PlanningDeadline::check();
-    const Mat63f & c = coeffs.block<6, 3>(i * 6, 0);
+    const Mat62d & c = coeffs.block<6, 2>(i * 6, 0);
     const double step = T(i) * integralFrac;
     const double local_vmax = opt_vars.local_magnitudes(i);
     const double local_vmaxSqr = local_vmax * local_vmax;
@@ -298,18 +298,20 @@ void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const MatD3f & co
       beta2 << 0.0, 0.0, 2.0, 6.0 * s1, 12.0 * s2, 20.0 * s3;
       beta3 << 0.0, 0.0, 0.0, 6.0, 24.0 * s1, 60.0 * s2;
 
-      const Vec3f pos = c.transpose() * beta0;
-      const Vec3f vel = c.transpose() * beta1;
-      const Vec3f acc = c.transpose() * beta2;
-      const Vec3f jer = c.transpose() * beta3;
+      const Eigen::Vector2d pos = c.transpose() * beta0;
+      const Eigen::Vector2d vel = c.transpose() * beta1;
+      const Eigen::Vector2d acc = c.transpose() * beta2;
+      const Eigen::Vector2d jer = c.transpose() * beta3;
 
       double tmp_cost{0.0};
-      Vec3f gradPos{0.0, 0.0, 0.0}, gradVel{0.0, 0.0, 0.0}, gradAcc{0.0, 0.0, 0.0};
+      Eigen::Vector2d gradPos = Eigen::Vector2d::Zero();
+      Eigen::Vector2d gradVel = Eigen::Vector2d::Zero();
+      Eigen::Vector2d gradAcc = Eigen::Vector2d::Zero();
 
       // For position cost
       if (weightPos > 0.0 && map) {
         if (!reuse_sample) {
-          query = map->query(pos);
+          query = map->query(Eigen::Vector3d(pos.x(), pos.y(), 0.0));
           if (!query.ok) {
             ++opt_vars.query_failure_count;
           }
@@ -320,7 +322,7 @@ void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const MatD3f & co
         double violaPosPena, violaPosPenaD;
         if (gcopter::smoothedL1(violaPos, smooth_eps, violaPosPena, violaPosPenaD)) {
           if (query.ok) {
-            gradPos -= (weightPos * violaPosPenaD) * query.gradient;
+            gradPos -= (weightPos * violaPosPenaD) * query.gradient.head<2>();
           }
           tmp_cost += weightPos * violaPosPena;
           if (violaPos > max_pena(POS_IDX))
@@ -352,15 +354,15 @@ void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const MatD3f & co
       const double alpha = at_end ? 1.0 : j * integralFrac;
       if (risk) {
         if (!reuse_sample) {
-          sample = risk->evaluate(pos, startTime + s1);
+          sample = risk->evaluate(Eigen::Vector3d(pos.x(), pos.y(), 0.0), startTime + s1);
         }
         tmp_cost += sample.cost;
-        gradPos += sample.gradient;
+        gradPos += sample.gradient.head<2>();
         const double shift = node * step * sample.timeDerivative;
         startGrad(i) += shift;
         partialGradByTimes(i) += alpha * shift;
       }
-      partialGradByCoeffs.block<6, 3>(i * 6, 0) +=
+      partialGradByCoeffs.block<6, 2>(i * 6, 0) +=
         (beta0 * gradPos.transpose() + beta1 * gradVel.transpose() + beta2 * gradAcc.transpose()) * node *
         step;
       partialGradByTimes(i) +=
@@ -395,26 +397,26 @@ bool MincoOptimizer::setupProblemAndCheck(const std::vector<Eigen::Vector3d> & w
 
   // 2. Allocate optimization context
   opt_vars_.piece_num = N;
-  opt_vars_.headPVA = start_state;
-  opt_vars_.tailPVA = end_state;
+  opt_vars_.headPVA = start_state.topRows<2>();
+  opt_vars_.tailPVA = end_state.topRows<2>();
   opt_vars_.times.resize(N);
-  opt_vars_.points.resize(3, N - 1);
-  opt_vars_.waypoint_attractor.resize(3, N + 1);
+  opt_vars_.points.resize(2, N - 1);
+  opt_vars_.waypoint_attractor.resize(2, N + 1);
   for (int i = 0; i < N - 1; ++i) {
     minco_planner::PlanningDeadline::check();
-    opt_vars_.waypoint_attractor.col(i + 1) = waypoints[i + 1];
+    opt_vars_.waypoint_attractor.col(i + 1) = waypoints[i + 1].head<2>();
   }
   opt_vars_.waypoint_attractor.col(0) = opt_vars_.headPVA.col(0);
   opt_vars_.waypoint_attractor.rightCols(1) = opt_vars_.tailPVA.col(0);
 
   // 3. Set variable dimensions
   opt_vars_.dim_t = N;
-  opt_vars_.dim_p = 3 * (N - 1);
+  opt_vars_.dim_p = 2 * (N - 1);
 
   // 4. Allocate gradient buffers
-  opt_vars_.gradByPoints.resize(3, N - 1);
+  opt_vars_.gradByPoints.resize(2, N - 1);
   opt_vars_.gradByTimes.resize(N);
-  opt_vars_.partialGradByCoeffs.resize(6 * N, 3);
+  opt_vars_.partialGradByCoeffs.resize(6 * N, 2);
   opt_vars_.partialGradByTimes.resize(N);
   opt_vars_.startGrad.resize(N);
 
@@ -429,7 +431,7 @@ bool MincoOptimizer::setupProblemAndCheck(const std::vector<Eigen::Vector3d> & w
       opt_vars_.times = opt_vars_.init_ts;
       for (int i = 0; i < opt_vars_.points.cols(); ++i) {
         minco_planner::PlanningDeadline::check();
-        opt_vars_.points.col(i) = opt_vars_.init_ps[static_cast<size_t>(i)];
+        opt_vars_.points.col(i) = opt_vars_.init_ps[static_cast<size_t>(i)].head<2>();
       }
     } else {
       // Size mismatch: fallback to cold init.
@@ -486,7 +488,7 @@ void MincoOptimizer::DefaultInit()
   opt_vars_.times = opt_vars_.times.cwiseMax(0.1);
 
   // 3. Initialize intermediate points from guide waypoints (unchanged).
-  opt_vars_.points = opt_vars_.waypoint_attractor.block(0, 1, 3, opt_vars_.piece_num - 1);
+  opt_vars_.points = opt_vars_.waypoint_attractor.block(0, 1, 2, opt_vars_.piece_num - 1);
 }
 
 void MincoOptimizer::setInitPsAndTs(const vec_Vec3f & init_ps, const VecDf & init_ts)
