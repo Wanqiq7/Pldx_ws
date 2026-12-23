@@ -166,6 +166,7 @@ void MINCO_S3NU::setConditions(const Eigen::Matrix<double, 3, 3> & headState,
   tailPVA = tailState;
   A.create(6 * N, 6, 6);
   b.resize(6 * N, 3);
+  adjGrad.resize(6 * N, 3);
   T1.resize(N);
   T2.resize(N);
   T3.resize(N);
@@ -186,7 +187,7 @@ void MINCO_S3NU::setEndPosition(const Eigen::Vector3d & end_p)
   tailPVA.col(0) = end_p;
 }
 
-void MINCO_S3NU::setParameters(const Eigen::Matrix3Xd & inPs, const Eigen::VectorXd & ts)
+void MINCO_S3NU::setParameters(const Eigen::Ref<const Eigen::Matrix3Xd> & inPs, const Eigen::VectorXd & ts)
 {
   T1 = ts;
   T2 = T1.cwiseProduct(T1);
@@ -332,7 +333,7 @@ void MINCO_S3NU::propogateGrad(const Eigen::MatrixX3d & partialGradByCoeffs,
 {
   // 更新增加终点
   gradByTimes.resize(N);
-  Eigen::MatrixX3d adjGrad = partialGradByCoeffs;  // [3] x [6 * N]
+  adjGrad = partialGradByCoeffs;
   A.solveAdj(adjGrad);
   if (free_end) {
     gradByPoints.resize(3, N);

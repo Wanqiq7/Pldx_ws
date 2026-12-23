@@ -55,15 +55,12 @@ namespace optimization_utils {
                                double &f,
                                double &df);
 
-
-        static void forwardMapTauToT(const Eigen::VectorXd &tau,
-                                     Eigen::VectorXd &T);
+        static void forwardMapTauToT(const Eigen::Ref<const Eigen::VectorXd> & tau, Eigen::VectorXd & T);
 
         static void backwardMapTToTau(const Eigen::VectorXd &T, EIGENVEC &tau);
 
-        static void propagateGradientTToTau(const Eigen::VectorXd &tau,
-                                            const Eigen::VectorXd &gradT,
-                                            EIGENVEC &gradTau);
+        static void propagateGradientTToTau(
+          const Eigen::Ref<const Eigen::VectorXd> & tau, const Eigen::VectorXd & gradT, EIGENVEC & gradTau);
 
         static void mapIntervalToInf(const double &lower_bound,
                                      const double &upper_bound,

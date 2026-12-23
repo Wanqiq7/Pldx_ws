@@ -116,6 +116,7 @@ namespace traj_opt {
         Eigen::Matrix3d tailPVA;
         BandedSystem A;
         Eigen::MatrixX3d b;
+        Eigen::MatrixX3d adjGrad;
         Eigen::VectorXd T1;
         Eigen::VectorXd T2;
         Eigen::VectorXd T3;
@@ -132,8 +133,7 @@ namespace traj_opt {
 
         void setEndPosition(const Eigen::Vector3d &end_p);
 
-        void setParameters(const Eigen::Matrix3Xd &inPs,
-                           const Eigen::VectorXd &ts);
+        void setParameters(const Eigen::Ref<const Eigen::Matrix3Xd> & inPs, const Eigen::VectorXd & ts);
 
         void getTrajectory(Trajectory &traj) const;
 

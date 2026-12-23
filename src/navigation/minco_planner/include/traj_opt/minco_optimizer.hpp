@@ -111,7 +111,7 @@ private:
     int iter_num{0};
     double rho;
     double smooth_eps;
-    double integral_res;
+    int integral_res;
     bool default_init{true};
 
     const DynamicRisk * risk{nullptr};  // Borrowed only during this solve.
@@ -140,6 +140,7 @@ private:
     VecDf gradByTimes;
     MatD3f partialGradByCoeffs;
     VecDf partialGradByTimes;
+    VecDf startGrad;
 
     // Result cache.
     VecDf penalty_log;
@@ -159,30 +160,13 @@ private:
   void DefaultInit();
 
   static double costFunctional(void * ptr, const VecDf & x, VecDf & g);
+  static double stepBound(void * ptr, const VecDf & xp, const VecDf & d);
 
   // --- Constraint and Barrier Functions ---
-  static void constraintsFunctional(const VecDf & T,
-    const MatD3f & coeffs,
-    const Mat3Df & waypoint_attractor,
-    const std::shared_ptr<rog_map::MapQueryInterface> & map,
-    const double & smooth_eps,
-    const int & integral_res,
-    const VecDf & magnitudeBounds,
-    const VecDf & local_magnitudes,
-    const VecDf & penaltyWeights,
-    double & cost,
-    VecDf & partialGradByTimes,
-    MatD3f & partialGradByCoeffs,
-    VecDf & penalty_log,
-    uint64_t & query_failure_count,
-    const DynamicRisk * risk);
+  static void constraintsFunctional(OptVars & opt_vars, const MatD3f & coeffs, double & cost);
 
-  static void computeTimeBarrier(const OptVars & opt_vars,
-    const VecDf & times,
-    const VecDf & magnitudeBounds,
-    double & cost,
-    VecDf & gradByTimes,
-    VecDf & penalty_log);
+  static void computeTimeBarrier(
+    OptVars & opt_vars, const Eigen::Map<const Mat3Df> & points, double & cost);
 
   // --- Time Reparameterization ---
   static void forwardT(const VecDf & tau, VecDf & T) { T = tau.array().exp(); }

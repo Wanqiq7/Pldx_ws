@@ -2000,14 +2000,14 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(
 
   // 5. Prepare start state.
   Eigen::Matrix3d start_state;
+  double hot_start_t = 0.0;
   if (state == PlanningState::HOT_START) {
-    // Match the template planner: regenerate the whole trajectory from the
-    // current pose while inheriting the old trajectory's dynamic state.
-    const double t_dur = nowSeconds() - last_traj_start_WT + 0.005;
+    // Keep the measured position and inherit velocity and acceleration at the shift time.
+    hot_start_t = nowSeconds() - last_traj_start_WT + 0.005;
     start_state.setZero();
     start_state.col(0) = Eigen::Vector3d(current_pose.pose.position.x, current_pose.pose.position.y, 0.0);
-    start_state.col(1) = last_traj_snapshot.getVel(t_dur);
-    start_state.col(2) = last_traj_snapshot.getAcc(t_dur);
+    start_state.col(1) = last_traj_snapshot.getVel(hot_start_t);
+    start_state.col(2) = last_traj_snapshot.getAcc(hot_start_t);
   } else {
     prepareColdStart(current_pose.pose, start_state, sparse_path);
     if (braking) {
@@ -2086,6 +2086,7 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(
   // 7.5 Initial guess Ps/Ts for optimizer (all cases).
   const int N = static_cast<int>(sparse_path.size()) - 1;
   VecDf local_vmaxs(N);
+  bool used_shifted_seed = false;
   if (N > 0) {
     vec_Vec3f init_ps;
     VecDf init_ts(N);
@@ -2099,6 +2100,10 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(
       PTAllocation(sparse_path, start_state, end_speed, init_ps, init_ts, local_vmaxs);
     }
 
+    if (state == PlanningState::HOT_START) {
+      used_shifted_seed =
+        utils::applyShiftedWarmStart(last_traj_snapshot, hot_start_t, sparse_path, init_ps, init_ts);
+    }
     minco_optimizer_->setInitPsAndTs(init_ps, init_ts);
   }
 
@@ -2147,6 +2152,14 @@ MincoPlanner::PlanOutcome MincoPlanner::ReplanLocal(
   const DynamicRisk * risk_ptr = risk.targets.empty() ? nullptr : &risk;
   double final_cost =
     minco_optimizer_->optimize(sparse_path, start_state, end_state, local_vmaxs, opt_traj, risk_ptr);
+  if (used_shifted_seed && !std::isfinite(final_cost)) {
+    vec_Vec3f init_ps;
+    VecDf init_ts;
+    PTAllocation(sparse_path, start_state, end_speed, init_ps, init_ts, local_vmaxs);
+    minco_optimizer_->setInitPsAndTs(init_ps, init_ts);
+    final_cost =
+      minco_optimizer_->optimize(sparse_path, start_state, end_state, local_vmaxs, opt_traj, risk_ptr);
+  }
   double retry_scale = 1.0;
   bool validation_ok = std::isfinite(final_cost) &&
                        validateTrajectory(opt_traj, end_state.col(0), &retry_scale);

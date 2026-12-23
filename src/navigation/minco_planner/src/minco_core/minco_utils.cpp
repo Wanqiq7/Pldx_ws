@@ -557,6 +557,82 @@ void VelPropogation(const std::vector<double> & seg_len, double amax, std::vecto
   }
 }
 
+bool applyShiftedWarmStart(const traj_opt::Trajectory & prev_traj,
+  double start_time,
+  const std::vector<Eigen::Vector3d> & sparse_path,
+  vec_Vec3f & init_ps,
+  VecDf & init_ts,
+  double max_point_deviation,
+  double min_seg_time)
+{
+  const int N = static_cast<int>(sparse_path.size()) - 1;
+  if (N <= 0 || prev_traj.empty() || start_time < 0.0 || init_ps.size() != static_cast<size_t>(N - 1) ||
+      init_ts.size() != N) {
+    return false;
+  }
+  const double total_dur = prev_traj.getTotalDuration();
+  const double rem_dur = total_dur - start_time;
+  if (!std::isfinite(rem_dur) || rem_dur <= min_seg_time) {
+    return false;
+  }
+
+  const int sample_count = static_cast<int>(std::clamp(std::ceil(rem_dur / 0.05), 16.0, 128.0));
+  std::vector<double> sample_ts(sample_count + 1);
+  vec_Vec3f sample_ps(sample_count + 1);
+  for (int i = 0; i <= sample_count; ++i) {
+    sample_ts[i] = i == sample_count ? total_dur : start_time + rem_dur * i / sample_count;
+    sample_ps[i] = prev_traj.getPos(sample_ts[i]);
+  }
+
+  vec_Vec3f cand_ps = init_ps;
+  VecDf cand_ts = init_ts;
+  const double max_dist2 = max_point_deviation * max_point_deviation;
+  double prev_t = start_time;
+  int cursor = 0;
+  int matched_segments = 0;
+  for (int k = 1; k <= N; ++k) {
+    int best_idx = cursor;
+    double best_dist2 = (sample_ps[cursor] - sparse_path[k]).head<2>().squaredNorm();
+    for (int i = cursor + 1; i <= sample_count; ++i) {
+      const double dist2 = (sample_ps[i] - sparse_path[k]).head<2>().squaredNorm();
+      if (dist2 < best_dist2) {
+        best_dist2 = dist2;
+        best_idx = i;
+      }
+    }
+
+    const double match_t = sample_ts[best_idx];
+    if (match_t <= prev_t + 1e-3) {
+      return false;
+    }
+    const bool at_end = best_idx == sample_count;
+    if (best_dist2 > max_dist2) {
+      if (!at_end || k == 1) {
+        return false;
+      }
+      break;
+    }
+
+    if (k < N) {
+      cand_ps[k - 1] = sample_ps[best_idx];
+    }
+    cand_ts(k - 1) = std::max(min_seg_time, match_t - prev_t);
+    ++matched_segments;
+    if (at_end) {
+      break;
+    }
+    prev_t = match_t;
+    cursor = best_idx;
+  }
+
+  if (matched_segments == 0) {
+    return false;
+  }
+  init_ps = std::move(cand_ps);
+  init_ts = std::move(cand_ts);
+  return true;
+}
+
 void compensateLeverArm(double v_lidar_x,
   double v_lidar_y,
   double omega_z,

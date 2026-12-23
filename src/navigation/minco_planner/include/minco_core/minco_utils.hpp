@@ -59,6 +59,14 @@ double ComputeSegmentTime(
 
 void VelPropogation(const std::vector<double> & seg_len, double amax, std::vector<double> & local_vmaxs);
 
+bool applyShiftedWarmStart(const traj_opt::Trajectory & prev_traj,
+  double start_time,
+  const std::vector<Eigen::Vector3d> & sparse_path,
+  vec_Vec3f & init_ps,
+  VecDf & init_ts,
+  double max_point_deviation = 0.8,
+  double min_seg_time = 0.1);
+
 // === Trajectory Command Publishing ===
 // --- Optimized Trajectory Publishing ---
 

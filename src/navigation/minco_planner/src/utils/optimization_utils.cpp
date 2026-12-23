@@ -46,7 +46,7 @@ bool Gcopter<EIGENVEC>::smoothedL1(const double & x, const double & mu, double &
 }
 
 template <typename EIGENVEC>
-void Gcopter<EIGENVEC>::forwardMapTauToT(const Eigen::VectorXd & tau, Eigen::VectorXd & T)
+void Gcopter<EIGENVEC>::forwardMapTauToT(const Eigen::Ref<const Eigen::VectorXd> & tau, Eigen::VectorXd & T)
 {
   const long sizeTau = tau.size();
   T.resize(sizeTau);
@@ -68,7 +68,7 @@ void Gcopter<EIGENVEC>::backwardMapTToTau(const Eigen::VectorXd & T, EIGENVEC & 
 
 template <typename EIGENVEC>
 void Gcopter<EIGENVEC>::propagateGradientTToTau(
-  const Eigen::VectorXd & tau, const Eigen::VectorXd & gradT, EIGENVEC & gradTau)
+  const Eigen::Ref<const Eigen::VectorXd> & tau, const Eigen::VectorXd & gradT, EIGENVEC & gradTau)
 {
   const long sizeTau = tau.size();
   gradTau.resize(sizeTau);
