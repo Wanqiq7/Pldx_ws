@@ -9,22 +9,34 @@
 #include <vector>
 // clang-format off
 namespace Sentry_BT {
+struct TunnelCorner
+{
+  int first_tunnel;
+  int second_tunnel;
+  Area_Square zone;
+};
+
 #ifdef RMUC_AREA
 // for rmuc
 inline std::array<AreaPolygon<6, Point2D>, 4> transform_zone{
   AreaPolygon<6, Point2D>{
-    Point2D{8.5, 5.0}, Point2D{10.0, 5.0}, Point2D{11.0, 5.0},
-    Point2D{11.0, 0.1}, Point2D{10.0, 0.1}, Point2D{8.5, 0.1}}, // Home Right Tunnel 
+    Point2D{8.5, 5.0}, Point2D{10.0, 5.0}, Point2D{12.2, 5.0},
+    Point2D{12.2, 0.1}, Point2D{10.0, 0.1}, Point2D{8.5, 0.1}}, // Home Right Tunnel
   AreaPolygon<6, Point2D>{
-    Point2D{18.0, 15.0}, Point2D{18.75, 15.0}, Point2D{20.5, 15.0},
-    Point2D{20.5, 10.0}, Point2D{18.75, 10.0}, Point2D{18.0, 10.0}}, // Enemy Right Tunnel 
+    Point2D{16.8, 15.0}, Point2D{18.75, 15.0}, Point2D{20.5, 15.0},
+    Point2D{20.5, 10.0}, Point2D{18.75, 10.0}, Point2D{16.8, 10.0}}, // Enemy Right Tunnel
   AreaPolygon<6, Point2D>{
-    Point2D{9.5, 12.0}, Point2D{11.0, 14.2}, Point2D{17.0, 14.2},
-    Point2D{17.0, 12.5}, Point2D{12.7, 12.5}, Point2D{12.3, 12.0}}, // Home Left Tunnel 
+    Point2D{9.5, 12.0}, Point2D{11.0, 14.2}, Point2D{18.2, 14.2},
+    Point2D{18.2, 12.5}, Point2D{12.7, 12.5}, Point2D{12.3, 12.0}}, // Home Left Tunnel
   AreaPolygon<6, Point2D>{
-    Point2D{19.5, 3.0}, Point2D{18.0, 0.8}, Point2D{12.0, 0.8},
-    Point2D{12.0, 2.5}, Point2D{16.3, 2.5}, Point2D{16.7, 3.0}}, // Enemy Left Tunnel 
+    Point2D{19.5, 3.0}, Point2D{18.0, 0.8}, Point2D{10.8, 0.8},
+    Point2D{10.8, 2.5}, Point2D{16.3, 2.5}, Point2D{16.7, 3.0}}, // Enemy Left Tunnel
 };
+// The aprons reach the tunnel exits, where the two transform zones may not yet overlap.
+inline const std::array<TunnelCorner, 2> tunnel_corners{{
+  {0, 3, {Point2D{9.4, 0.8}, Point2D{13.6, 2.5}}},
+  {2, 1, {Point2D{15.4, 12.5}, Point2D{19.7, 14.2}}},
+}};
 inline std::array<Area_Square, 2> bonus_zone = {
   Area_Square{Point2D{12.8, 5.5}, Point2D{13.8, 6.5}},
   Area_Square{Point2D{14.7, 11.0}, Point2D{15.7, 12.0}},
@@ -208,6 +220,7 @@ inline std::vector<PatrolList> attack_patrol_branches = {
 #endif
 #ifdef TEST_AREA
 // for test
+inline const std::array<TunnelCorner, 0> tunnel_corners{};
 inline std::array<AreaPolygon<6, Point2D>, 4> transform_zone{
   AreaPolygon<6, Point2D>{
     Point2D{10.6, 7.3}, Point2D{11.1, 7.3}, Point2D{12.6, 7.3},

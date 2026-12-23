@@ -161,6 +161,7 @@ BT::PortsList TunnelGyroAlignAction::providedPorts()
 void TunnelGyroAlignAction::resetAlignmentState()
 {
   target_yaw_selected_ = false;
+  selected_tunnel_idx_ = -1;
   selected_target_yaw_ = 0.0;
 }
 
@@ -198,13 +199,18 @@ BT::NodeStatus TunnelGyroAlignAction::tick()
     const auto & tunnel_config = tunnel_recovery_configs[static_cast<std::size_t>(active_tunnel_idx)];
     const double configured_target_yaw = static_cast<double>(tunnel_config.tunnel_pass_yaw_target_rad);
     const Point2D current_point{current_pose.position.x, current_pose.position.y, 0.0};
-    if (!target_yaw_selected_) {
+    if (!target_yaw_selected_ || selected_tunnel_idx_ != active_tunnel_idx) {
+      if (target_yaw_selected_) {
+        blackboard->set("tunnel_yaw_aligned", false);
+        blackboard->set("tunnel_ready", false);
+      }
       selected_target_yaw_ =
         tunnel_config.fixed_alignment
           ? configured_target_yaw
           : ((enemy_defense_zone.contains(current_point) || own_defense_zone.contains(current_point))
                 ? configured_target_yaw
                 : wrapAngle(configured_target_yaw + M_PI));
+      selected_tunnel_idx_ = active_tunnel_idx;
       target_yaw_selected_ = true;
     }
     target_yaw_deg = static_cast<float>(selected_target_yaw_ * 180.0 / M_PI);

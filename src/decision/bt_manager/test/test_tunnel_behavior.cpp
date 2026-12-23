@@ -131,6 +131,81 @@ TEST(TunnelBehavior, FeedbackAndTunnelActionsReachPublishedBehavior)
   }
   rclcpp::shutdown();
 }
+
+TEST(TunnelBehavior, SwitchesToNextTunnelWhileLifterStaysDown)
+{
+  rclcpp::init(0, nullptr);
+  {
+    auto board = std::make_shared<Sentry_BT::Blackboard>();
+    auto interface = std::make_shared<Sentry_BT::ros_interface>(board);
+    interface->set_parameter(rclcpp::Parameter("publish_area_markers", false));
+    auto input = std::make_shared<rclcpp::Node>("test_double_tunnel_input");
+    auto route = input->create_publisher<ros_interfaces::msg::MpcPositionCommand>("/opt_path", 1);
+    ros_interfaces::msg::MpcPositionCommand path;
+    path.cmds.resize(10);
+    for (std::size_t i = 0; i < path.cmds.size(); ++i) {
+      path.cmds[i].position.x = i < 5 ? 9.8 : 14.5;
+      path.cmds[i].position.y = i < 5 ? 2.5 : 1.5;
+    }
+
+    BT::BehaviorTreeFactory factory;
+    factory.registerNodeType<Sentry_BT::CheckTunnelDeformation>("CheckTunnelDeformation");
+    factory.registerNodeType<Sentry_BT::TunnelGyroAlignAction>("TunnelGyroAlignAction");
+    auto tree = factory.createTreeFromText(
+      "<root BTCPP_format=\"4\"><BehaviorTree ID=\"DoubleTunnel\"><ReactiveSequence>"
+      "<CheckTunnelDeformation/><TunnelGyroAlignAction/>"
+      "</ReactiveSequence></BehaviorTree></root>",
+      board->getBTBlackboard());
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(interface);
+    auto waitForTunnel = [&](int index) {
+      const bool already_latched = board->get<bool>("through_tunnel");
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      do {
+        route->publish(path);
+        executor.spin_some();
+        const bool through = board->get<bool>("through_tunnel");
+        if (already_latched && !through) {
+          return false;
+        }
+        if (through) {
+          tree.tickExactlyOnce();
+          if (board->get<Sentry_BT::LifterPos>("desired_lifter_pos") != Sentry_BT::LifterPos::BOTTOM) {
+            return false;
+          }
+          if (board->get<int>("nearest_tunnel_idx") == index) {
+            return true;
+          }
+        }
+        std::this_thread::sleep_for(2ms);
+      } while (std::chrono::steady_clock::now() < deadline);
+      return false;
+    };
+
+    geometry_msgs::msg::Pose pose;
+    pose.orientation.w = 1.0;
+    pose.position.x = 9.8;
+    pose.position.y = 2.5;
+    board->set("current_pose", pose);
+    ASSERT_TRUE(waitForTunnel(0));
+    EXPECT_NEAR(board->get<float>("tunnel_align_angle_deg"), 90.0F, 0.2F);
+    board->set("lifter_current_pos", Sentry_BT::LifterPos::BOTTOM);
+    board->set("tunnel_yaw_aligned", true);
+    pose.position.y = 1.5;
+    board->set("current_pose", pose);
+    ASSERT_TRUE(waitForTunnel(3));
+    EXPECT_NEAR(board->get<float>("tunnel_align_angle_deg"), 0.0F, 0.2F);
+    EXPECT_FALSE(board->get<bool>("tunnel_yaw_aligned"));
+    EXPECT_FALSE(board->get<bool>("tunnel_ready"));
+
+    pose.position.x = 11.5;
+    board->set("current_pose", pose);
+    std::this_thread::sleep_for(100ms);  // Allow the tunnel timer to become ready at the corner.
+    EXPECT_TRUE(waitForTunnel(3));
+  }
+  rclcpp::shutdown();
+}
+
 TEST(Referee2027, UnknownEnergyDoesNotImplyEmptyOrFull)
 {
   rclcpp::init(0, nullptr);
