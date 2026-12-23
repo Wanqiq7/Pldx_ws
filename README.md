@@ -281,6 +281,8 @@ ros2 launch navi2 navigation2.launch.py map:=/absolute/path/to/map.yaml
 
 `--phase navigation` 跳过隧道接管。`--phase full` 的隧道节点用 Point-LIO 发布的底盘速度与 GICP 对齐后的 `map → base_link` 位姿判断接管和通行。两种启动阶段与规划器的 `dynamic_avoidance.mode` 独立。在 MuJoCo 工程运行 `ROS_DOMAIN_ID=84 tests/navigation/rmuc_traffic.bash moving /tmp` 可复测慢横穿，改为 `park` 测持续占道，`empty` 测空路。GICP 冷启动若需限定半场，使用实车可获得的赛前配置，禁止根据仿真出生位姿自动选区。特殊场地须配套点云地图和重定位，禁止用固定 `map → camera_init` 代替定位。
 
+在 `src/navigation/navi2_bringup/params/sentry1.yaml` 中，`planner.dynamic_avoidance.visualize` 默认开启。仅当动态避障模式为 `full` 且有订阅者时，MINCO 才在规划期间采样速度场。RViz 的 `Dynamic tracks and velocity field` 图层订阅 `/sentry/convoy/plan`。红框和橙框分别表示已确认和待确认目标，黄箭头表示按当前估计速度外推一秒的位移。蓝到红表示速度场导致的净空扣减量增大，红端在 0.65 m 饱和。将 `visualize` 设为 `false` 后重启导航可关闭发布，避障模式保持不变。
+
 ## 📡 话题与服务
 
 ### 感知与定位

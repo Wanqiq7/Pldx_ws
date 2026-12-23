@@ -24,6 +24,7 @@ find_package(backward_ros REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -100,6 +101,7 @@ ament_target_dependencies(${library_name}
   builtin_interfaces
   geometry_msgs
   std_msgs
+  visualization_msgs
   nav_msgs
   rcl_interfaces
   rclcpp
@@ -132,6 +134,7 @@ ament_export_libraries(${library_name})
 ament_export_dependencies(
   geometry_msgs
   std_msgs
+  visualization_msgs
   nav_msgs
   rclcpp
   rclcpp_lifecycle

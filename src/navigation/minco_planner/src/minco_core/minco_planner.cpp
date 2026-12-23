@@ -9,6 +9,7 @@
 #include "rog_map/map_registry.hpp"
 #include "rog_map_ros/rog_map_ros2.hpp"
 #include "traj_opt/dynamic_risk.hpp"
+#include "velocity_field_visualizer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -531,6 +532,8 @@ void MincoPlanner::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & pa
   minco_config.penaltyWeights(4) = penalty_weight_time_barrier;
 
   configureGuard(node, prefix, collision_dist);
+  declareParameterIfNotDeclared(
+    node, prefix + "dynamic_avoidance.visualize", rclcpp::ParameterValue(true));
   if (guarding()) {
     const auto cfg = rog_map_ros_->getMapConfig();
   }
@@ -923,6 +926,8 @@ void MincoPlanner::stopPlanningWorker()
 
 void MincoPlanner::planningWorkerLoop()
 {
+  VelocityFieldVisualizer velocity_view(
+    full_ ? node_.lock() : nullptr, name_ + ".dynamic_avoidance.visualize");
   while (true) {
     PlanningRequest request;
     {
@@ -995,6 +1000,8 @@ void MincoPlanner::planningWorkerLoop()
                 }
               }
               context.bindVelocityField(targets);
+              velocity_view.submit(
+                observation, context.dynamicQuery(), context.pinnedQuery()->field, now);
             }
             const bool allow_retain = !request.braking && !last_candidate_unsafe_.load();
             if (!request.global_search ||

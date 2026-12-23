@@ -853,6 +853,16 @@ Visualization Manager:
     Name: Cloud Filter
   - Class: rviz_default_plugins/MarkerArray
     Enabled: true
+    Name: Dynamic tracks and velocity field
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /sentry/convoy/plan
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
     Name: ClusteredObs
     Namespaces: {}
     Topic:

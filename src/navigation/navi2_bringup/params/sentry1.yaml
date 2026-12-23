@@ -89,6 +89,8 @@ nav_executor:
 
     # MINCO 轨迹规划器参数（20 Hz FSM + 异步规划线程 + ROGMap 3D/2D ESDF）
     planner:
+      dynamic_avoidance:
+        visualize: true  # full 模式下发布跟踪框、速度箭头和速度场
       scheduling:
         control_budget_sec: 0.005
         planning_budget_sec: 0.5
