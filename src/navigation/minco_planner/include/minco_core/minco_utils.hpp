@@ -47,17 +47,19 @@ double LimitLocalVel(const std::vector<Eigen::Vector3d> & sparse_path,
   double min_turn_vel,
   double decay_power);
 
-double ComputeNextSpeed(double v_curr,
-  double seg_len,
-  double remain_after,
-  double amax,
-  double local_vmax,
-  double terminal_speed);
+VecDf propagateNodeSpeeds(
+  const VecDf & lengths, const VecDf & limits, double amax, double start_speed, double terminal_speed);
 
 double ComputeSegmentTime(
   double seg_len, double v_curr, double v_next, double local_vmax, double amax, double min_seg_time);
 
-void VelPropogation(const std::vector<double> & seg_len, double amax, std::vector<double> & local_vmaxs);
+bool applyShiftedWarmStart(const traj_opt::Trajectory & prev_traj,
+  double start_time,
+  const std::vector<Eigen::Vector3d> & sparse_path,
+  vec_Vec3f & init_ps,
+  VecDf & init_ts,
+  double max_point_deviation = 0.8,
+  double min_seg_time = 0.1);
 
 // === Trajectory Command Publishing ===
 // --- Optimized Trajectory Publishing ---

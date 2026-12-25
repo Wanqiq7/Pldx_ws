@@ -27,6 +27,7 @@ using namespace math_utils;
 using namespace color_text;
 
 struct DynamicRisk;
+struct CliffRisk;
 
 class MincoOptimizer
 {
@@ -57,7 +58,7 @@ public:
   // === Constructor & Lifecycle ===
   MincoOptimizer(const Config & cfg) : cfg_(cfg)
   {
-    opt_vars_.minco_solver_ = std::make_shared<traj_opt::MINCO_S3NU>();
+    opt_vars_.minco_solver_ = std::make_shared<traj_opt::MINCO_S3NU2D>();
     opt_vars_.magnitudeBounds.resize(cfg_.magnitudeBounds.size());
     opt_vars_.penaltyWeights.resize(cfg_.penaltyWeights.size());
     opt_vars_.magnitudeBounds = cfg_.magnitudeBounds;
@@ -97,7 +98,9 @@ public:
     const VecDf & local_magnitudes,
     geometry_utils::Trajectory & out_traj,
     const DynamicRisk * risk = nullptr,
-    bool dynamics_retry = false);
+    bool dynamics_retry = false,
+    const CliffRisk * cliff_risk = nullptr,
+    const VecDf * node_limits = nullptr);
 
 private:
   friend class MincoOptimizerTestPeer;
@@ -111,10 +114,13 @@ private:
     int iter_num{0};
     double rho;
     double smooth_eps;
-    double integral_res;
+    int integral_res;
     bool default_init{true};
 
-    const DynamicRisk * risk{nullptr};  // Borrowed only during this solve.
+    // Borrowed only during this solve.
+    const DynamicRisk * risk{nullptr};
+    const CliffRisk * cliff_risk{nullptr};
+    const VecDf * node_limits{nullptr};
     // Environment map pointer.
     std::shared_ptr<rog_map::MapQueryInterface> map;
 
@@ -122,9 +128,9 @@ private:
     VecDf penaltyWeights;
     VecDf local_magnitudes;
 
-    Eigen::Matrix3d headPVA;
-    Eigen::Matrix3d tailPVA;
-    Mat3Df waypoint_attractor;
+    Eigen::Matrix<double, 2, 3> headPVA;
+    Eigen::Matrix<double, 2, 3> tailPVA;
+    Eigen::Matrix2Xd waypoint_attractor;
 
     // Optimization cache for warm-start initialization from previous solution.
     VecDf init_ts;
@@ -132,21 +138,22 @@ private:
 
     // Optimization variables.
     VecDf times;
-    Mat3Df points;
+    Eigen::Matrix2Xd points;
     VecDf x;
 
     // Gradient cache.
-    Mat3Df gradByPoints;
+    Eigen::Matrix2Xd gradByPoints;
     VecDf gradByTimes;
-    MatD3f partialGradByCoeffs;
+    Eigen::MatrixX2d partialGradByCoeffs;
     VecDf partialGradByTimes;
+    VecDf startGrad;
 
     // Result cache.
     VecDf penalty_log;
     uint64_t query_failure_count{0};
 
     // MINCO solver instance.
-    std::shared_ptr<traj_opt::MINCO_S3NU> minco_solver_;
+    std::shared_ptr<traj_opt::MINCO_S3NU2D> minco_solver_;
   };
 
   // === Utility & Helper Functions ===
@@ -159,30 +166,13 @@ private:
   void DefaultInit();
 
   static double costFunctional(void * ptr, const VecDf & x, VecDf & g);
+  static double stepBound(void * ptr, const VecDf & xp, const VecDf & d);
 
   // --- Constraint and Barrier Functions ---
-  static void constraintsFunctional(const VecDf & T,
-    const MatD3f & coeffs,
-    const Mat3Df & waypoint_attractor,
-    const std::shared_ptr<rog_map::MapQueryInterface> & map,
-    const double & smooth_eps,
-    const int & integral_res,
-    const VecDf & magnitudeBounds,
-    const VecDf & local_magnitudes,
-    const VecDf & penaltyWeights,
-    double & cost,
-    VecDf & partialGradByTimes,
-    MatD3f & partialGradByCoeffs,
-    VecDf & penalty_log,
-    uint64_t & query_failure_count,
-    const DynamicRisk * risk);
+  static void constraintsFunctional(OptVars & opt_vars, const Eigen::MatrixX2d & coeffs, double & cost);
 
-  static void computeTimeBarrier(const OptVars & opt_vars,
-    const VecDf & times,
-    const VecDf & magnitudeBounds,
-    double & cost,
-    VecDf & gradByTimes,
-    VecDf & penalty_log);
+  static void computeTimeBarrier(
+    OptVars & opt_vars, const Eigen::Map<const Eigen::Matrix2Xd> & points, double & cost);
 
   // --- Time Reparameterization ---
   static void forwardT(const VecDf & tau, VecDf & T) { T = tau.array().exp(); }

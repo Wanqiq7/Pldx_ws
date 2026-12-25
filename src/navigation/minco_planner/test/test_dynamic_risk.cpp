@@ -1,6 +1,10 @@
 #include "minco_core/components/dynamic_guard.hpp"
 #include "minco_core/components/trajectory_safety_checker.hpp"
 #include "minco_core/header.hpp"
+#include "minco_core/minco_planner.hpp"
+#include "minco_core/minco_utils.hpp"
+#include "rog_map/query_adapter.hpp"
+#include "rog_map/terrain_types.hpp"
 #include "traj_opt/dynamic_risk.hpp"
 #include "traj_opt/minco_optimizer.hpp"
 
@@ -46,7 +50,7 @@ public:
   static void setTimesAndPoints(MincoOptimizer & optimizer, const VecDf & times, const Mat3Df & points)
   {
     optimizer.opt_vars_.times = times;
-    optimizer.opt_vars_.points = points;
+    optimizer.opt_vars_.points = points.topRows<2>();
   }
 
   static OptVars & vars(MincoOptimizer & optimizer) { return optimizer.opt_vars_; }
@@ -76,6 +80,23 @@ public:
     traj_opt::Trajectory traj;
     vars.minco_solver_->getTrajectory(traj);
     return traj;
+  }
+};
+
+class MincoPlannerTestPeer
+{
+public:
+  static VecDf allocateStoppingSeed(const MincoOptimizer::Config & cfg,
+    const std::vector<Eigen::Vector3d> & path,
+    const Eigen::Matrix3d & head,
+    vec_Vec3f & points,
+    VecDf & times,
+    VecDf & local_limits,
+    const VecDf & terrain = {})
+  {
+    MincoPlanner planner;
+    planner.minco_config = cfg;
+    return planner.PTAllocation(path, head, 0.0, points, times, local_limits, terrain);
   }
 };
 
@@ -177,9 +198,231 @@ RiskDerivative checkRiskDerivative(
   return result;
 }
 
+class ObstacleEsdf : public StaticPriorCostmap
+{
+public:
+  rog_map::QueryResult query(const Eigen::Vector3d & pos) const override
+  {
+    const Eigen::Vector3d delta = pos - Eigen::Vector3d(2.0, 0.0, 0.0);
+    rog_map::QueryResult result;
+    result.ok = true;
+    result.status = rog_map::QueryStatus::OK;
+    result.distance = delta.norm() - 0.55;
+    result.gradient = delta.normalized();
+    return result;
+  }
+};
+
+traj_opt::Trajectory linearTrajectory()
+{
+  Eigen::MatrixXd coefficients = Eigen::MatrixXd::Zero(3, 6);
+  coefficients(0, 4) = 1.0;
+  coefficients(2, 4) = 0.5;
+  traj_opt::Trajectory trajectory;
+  trajectory.emplace_back(2.0, coefficients);
+  return trajectory;
+}
+
 }  // namespace
 
-TEST(DynamicRisk, AllTauAnd3DIntermediatePointsMatchCentralDifference)
+TEST(MincoOptimizer, ActiveTimeBarrierAndAttractorMatchCentralDifference)
+{
+  auto cfg = riskConfig();
+  cfg.penaltyWeights(3) = 25.0;
+  MincoOptimizer optimizer(cfg);
+  const std::vector<Eigen::Vector3d> waypoints{{0.0, 0.0, 0.0}, {0.65, -0.14, 0.09}, {1.4, 0.0, 0.0}};
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero(), tail = head;
+  head.col(1) = Eigen::Vector3d(1.1, 0.0, 0.0);
+  tail.col(0) = waypoints.back();
+  const VecDf local = VecDf::Constant(2, cfg.max_vel);
+  ASSERT_TRUE(MincoOptimizerTestPeer::setup(optimizer, waypoints, head, tail, local, nullptr));
+
+  const Eigen::Vector2d times(0.55, 0.60);
+  Mat3Df points(3, 1);
+  points.col(0) = Eigen::Vector3d(0.9, 0.0, 0.0);
+  MincoOptimizerTestPeer::setTimesAndPoints(optimizer, times, points);
+  const VecDf x = MincoOptimizerTestPeer::pack(optimizer);
+  VecDf gradient(x.size());
+  MincoOptimizerTestPeer::cost(optimizer, x, gradient);
+  const auto & penalty_log = MincoOptimizerTestPeer::vars(optimizer).penalty_log;
+  EXPECT_GT(penalty_log(4), 0.0);
+  EXPECT_NEAR(penalty_log(5), std::sqrt(0.5) - times(1), 1e-12);
+
+  const auto diff = centralDifference(optimizer, x);
+  EXPECT_LT(diff.max_scaled_error, 1e-5);
+}
+
+TEST(MincoOptimizer, ReturnsObjectiveValue)
+{
+  auto cfg = riskConfig();
+  cfg.rho = 10.0;
+  MincoOptimizer optimizer(cfg);
+  const std::vector<Eigen::Vector3d> waypoints{{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}};
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero(), tail = head;
+  tail.col(0) = waypoints.back();
+  traj_opt::Trajectory trajectory;
+  const double cost =
+    optimizer.optimize(waypoints, head, tail, VecDf::Constant(1, cfg.max_vel), trajectory);
+  ASSERT_TRUE(std::isfinite(cost));
+  ASSERT_NE(optimizer.lastReturnCode(), lbfgs::LBFGS_CONVERGENCE);
+  EXPECT_DOUBLE_EQ(cost, optimizer.lastObjectiveTotal());
+}
+
+TEST(TerrainProfile, SlopeSpeedUsesConfiguredLinearRange)
+{
+  rog_map::MapSnapshot field;
+  field.width = 10;
+  field.height = 1;
+  field.resolution = .05;
+  field.terrain_types.assign(10, static_cast<uint8_t>(rog_map::TerrainType::SLOPE));
+  const std::vector<Eigen::Vector3d> path{{.025, .025, 0.}, {.475, .025, 0.}};
+  TerrainPolicy policy;
+  const auto speed = [&](float angle) {
+    field.slope_deg.assign(10, angle);
+    return analyzeTerrain(path, field, Eigen::Isometry3d::Identity(), policy, 3.).limits[0];
+  };
+  EXPECT_DOUBLE_EQ(speed(7.f), 3.);
+  EXPECT_DOUBLE_EQ(speed(8.f), 3.);
+  EXPECT_DOUBLE_EQ(speed(12.f), 3. - 2. * 4. / 7.);
+  EXPECT_DOUBLE_EQ(speed(15.f), 1.);
+  EXPECT_DOUBLE_EQ(speed(22.f), 1.);
+  policy.flat_slope_max_deg = 10.;
+  policy.slope_full_deg = 18.;
+  EXPECT_DOUBLE_EQ(speed(12.f), 2.5);
+  policy.slope_full_deg = 10.;
+  EXPECT_DOUBLE_EQ(speed(10.5f), 2.);
+}
+
+TEST(TerrainProfile, SlopedTunnelAndLastSegmentLimitOptimizedEntry)
+{
+  rog_map::MapSnapshot field;
+  field.width = 120;
+  field.height = 12;
+  field.resolution = .05;
+  field.origin_y = -.3;
+  field.terrain_types.resize(1440);
+  field.slope_deg.resize(1440);
+  for (int i = 0; i < 1440; ++i) {
+    const int x = i % field.width;
+    if (x > 42 && x < 78) {
+      field.terrain_types[i] = static_cast<uint8_t>(rog_map::TerrainType::TUNNEL);
+    } else if (x > 82) {
+      field.terrain_types[i] = static_cast<uint8_t>(rog_map::TerrainType::SLOPE);
+      field.slope_deg[i] = 15.f;
+    }
+  }
+  const std::vector<Eigen::Vector3d> path{{0., 0., 0.}, {2., 0., 0.}, {4., 0., 0.}, {5.9, 0., 0.}};
+  const auto analyze = [&] {
+    return analyzeTerrain(path, field, Eigen::Isometry3d::Identity(), {}, 3.);
+  };
+  EXPECT_TRUE(analyze().limits.isApprox(Eigen::Vector3d(3., 1.2, 1.)));
+  for (int i = 0; i < 1440; ++i) {
+    if (field.terrain_types[i] == static_cast<uint8_t>(rog_map::TerrainType::TUNNEL)) {
+      field.slope_deg[i] = 22.f;
+    }
+  }
+  const auto profile = analyze();
+  ASSERT_TRUE(profile.limits.isApprox(Eigen::Vector3d(3., 1., 1.)));
+  auto cfg = riskConfig();
+  cfg.max_vel = cfg.magnitudeBounds[1] = 3.;
+  cfg.penaltyWeights << 50000., 1500., 1500., 100., 50.;
+  cfg.rho = 100.;
+  MincoOptimizer optimizer(cfg);
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero(), tail = head;
+  tail.col(0) = path.back();
+  vec_Vec3f points;
+  VecDf times, limits;
+  const auto nodes =
+    MincoPlannerTestPeer::allocateStoppingSeed(cfg, path, head, points, times, limits, profile.limits);
+  EXPECT_TRUE(nodes.isApprox(Eigen::Vector4d(0., 1., 1., 0.)));
+  optimizer.setInitPsAndTs(points, times);
+  traj_opt::Trajectory traj;
+  ASSERT_TRUE(
+    std::isfinite(optimizer.optimize(path, head, tail, limits, traj, nullptr, false, nullptr, &nodes)));
+  EXPECT_LE(traj.getJuncVel(1).norm(), 1.005);
+  EXPECT_LE(traj.getJuncVel(2).norm(), 1.005);
+}
+
+TEST(TerrainProfile, OnlyUpperSideOfStepAndRaisedLipReceivesCliffRisk)
+{
+  rog_map::MapSnapshot field;
+  field.width = field.height = 40;
+  field.resolution = .05;
+  field.has_cliff_edge = true;
+  field.terrain_types.resize(1600, static_cast<uint8_t>(rog_map::TerrainType::FLAT_GROUND));
+  field.ground_z.resize(1600);
+  field.dynamic_foreground.resize(1600);
+  Eigen::Isometry3d tf = Eigen::Isometry3d::Identity();
+  tf.translation().x() = 1.;
+  TerrainPolicy policy;
+  const auto analyze = [&](double y) {
+    return analyzeTerrain({{-.5, y, 0.}, {.5, y, 0.}}, field, tf, policy, 3.);
+  };
+  for (bool raised : {false, true}) {
+    for (int i = 0; i < 1600; ++i) {
+      const int y = i / 40;
+      field.ground_z[i] = y < 18 ? -.32f : raised ? (y <= 20 ? .027f : -.02f) : -.27f;
+      if (y == 20) {
+        field.terrain_types[i] = static_cast<uint8_t>(rog_map::TerrainType::CLIFF_EDGE);
+      }
+    }
+    const auto high = analyze(1.425);
+    EXPECT_DOUBLE_EQ(high.limits[0], policy.cliff_max_vel);
+    ASSERT_FALSE(high.cliff.points.empty());
+    EXPECT_NEAR(high.cliff.points.front().y(), 1.025, 1.e-9);
+    EXPECT_LT(high.cliff.points.front().x(), 0.);
+    const auto low = analyze(.625);
+    EXPECT_DOUBLE_EQ(low.limits[0], 3.);
+    EXPECT_TRUE(low.cliff.points.empty());
+  }
+  policy.cliff_slowdown_dist = .3;
+  EXPECT_FALSE(analyze(1.425).cliff.points.empty());
+  std::fill_n(field.dynamic_foreground.begin() + 800, 40, 1U);
+  EXPECT_TRUE(analyze(1.425).cliff.points.empty());
+}
+
+TEST(TerrainProfile, CliffRepelsAwayFromEdgeEvenWithCloserOppositeWall)
+{
+  class Wall : public StaticPriorCostmap
+  {
+  public:
+    rog_map::QueryResult query(const Eigen::Vector3d & p) const override
+    {
+      rog_map::QueryResult result;
+      result.ok = true;
+      result.distance = .38 - p.y();
+      result.gradient = -Eigen::Vector3d::UnitY();
+      return result;
+    }
+  };
+  auto cfg = riskConfig();
+  cfg.magnitudeBounds[0] = .35;
+  cfg.penaltyWeights << 50000., 1500., 1500., 100., 50.;
+  cfg.rho = 100.;
+  MincoOptimizer optimizer(cfg);
+  optimizer.setMap(std::make_shared<Wall>());
+  const std::vector<Eigen::Vector3d> path{{0., 0., 0.}, {1., 0., 0.}, {2., 0., 0.}};
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero(), tail = head;
+  tail.col(0) = path.back();
+  const VecDf limits = Eigen::Vector2d(1.5, 1.5), nodes = Eigen::Vector3d(0., 1., 0.);
+  CliffRisk cliff{{{1., -.4}}, .47, 15000.};
+  using Peer = MincoOptimizerTestPeer;
+  ASSERT_TRUE(Peer::setup(optimizer, path, head, tail, limits, nullptr));
+  auto & vars = Peer::vars(optimizer);
+  vars.cliff_risk = &cliff;
+  vars.node_limits = &nodes;
+  vars.times << 1.1, 1.2;
+  vars.points << 1., 0.;
+  const auto diff = centralDifference(optimizer, Peer::pack(optimizer));
+  EXPECT_LT(diff.max_scaled_error, 1.e-5);
+  EXPECT_LT(diff.analytic[3], 0.);
+  traj_opt::Trajectory traj;
+  ASSERT_TRUE(
+    std::isfinite(optimizer.optimize(path, head, tail, limits, traj, nullptr, false, &cliff, &nodes)));
+  EXPECT_GT(traj.getJuncPos(1).y(), .01);
+}
+
+TEST(DynamicRisk, AllTauAnd2DIntermediatePointsMatchCentralDifference)
 {
   MincoOptimizer::Config cfg = riskConfig();
   MincoOptimizer optimizer(cfg);
@@ -223,16 +466,44 @@ TEST(DynamicRisk, AllTauAnd3DIntermediatePointsMatchCentralDifference)
   }
   EXPECT_GT(risk_cost, 1e-3);
   const VecDf x = MincoOptimizerTestPeer::pack(optimizer);
-  ASSERT_EQ(x.size(), 9);
+  ASSERT_EQ(x.size(), 7);
   const FiniteDifference diff = centralDifference(optimizer, x);
   RecordProperty("total_variables", static_cast<int>(x.size()));
   RecordProperty("max_abs_error", diff.max_abs_error);
   RecordProperty("max_scaled_error", diff.max_scaled_error);
   EXPECT_LT(diff.max_abs_error, 1e-5);
   EXPECT_LT(diff.max_scaled_error, 1e-5);
-  // Both tau entries and every xyz waypoint coordinate must exercise gradients.
+  // Both tau entries and every xy waypoint coordinate must exercise gradients.
   for (int i = 0; i < x.size(); ++i) {
     EXPECT_GT(std::abs(diff.analytic(i)), 1e-6);
+  }
+}
+
+TEST(DynamicRisk, OptimizerOutputStaysPlanarWithTiltedRiskFrame)
+{
+  auto cfg = riskConfig();
+  MincoOptimizer optimizer(cfg);
+  const std::vector<Eigen::Vector3d> waypoints{{0.0, 0.0, 0.4}, {0.7, 0.25, -0.2}, {1.5, -0.18, 0.3}};
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero();
+  head.col(0) = waypoints.front();
+  head.col(1) = Eigen::Vector3d(0.25, 0.05, 0.1);
+  Eigen::Matrix3d tail = Eigen::Matrix3d::Zero();
+  tail.col(0) = waypoints.back();
+  tail.col(1) = Eigen::Vector3d(0.10, -0.02, -0.1);
+  const VecDf local = VecDf::Constant(2, cfg.max_vel);
+
+  DynamicRisk risk;
+  risk.toField = rotatedTranslation();
+  risk.horizon = 2.5;
+  risk.weight = 0.6;
+  risk.targets.push_back({{0.7, 0.1}, {0.1, -0.05}, 0.5});
+
+  traj_opt::Trajectory trajectory;
+  const double cost = optimizer.optimize(waypoints, head, tail, local, trajectory, &risk);
+  ASSERT_TRUE(std::isfinite(cost));
+  ASSERT_GT(trajectory.size(), 0U);
+  for (const auto & piece : trajectory) {
+    EXPECT_NEAR(piece.getCoeffMat().row(2).norm(), 0.0, 1e-12);
   }
 }
 
@@ -326,7 +597,7 @@ TEST(DynamicRisk, CrossSegmentTimeTermsMatchCentralDifference)
   EXPECT_LT(early.cost, late_risk);
 
   const VecDf x = MincoOptimizerTestPeer::pack(optimizer);
-  ASSERT_EQ(x.size(), 5);
+  ASSERT_EQ(x.size(), 4);
   const FiniteDifference diff = centralDifference(optimizer, x);
   RecordProperty("max_abs_error", diff.max_abs_error);
   RecordProperty("max_scaled_error", diff.max_scaled_error);
@@ -337,7 +608,7 @@ TEST(DynamicRisk, CrossSegmentTimeTermsMatchCentralDifference)
   EXPECT_LT(diff.max_scaled_error, 1e-5);
   EXPECT_GT(std::abs(diff.analytic(0)), 1e-3);
   EXPECT_GT(std::abs(diff.analytic(1)), 1e-3);
-  EXPECT_GT(diff.analytic.tail<3>().cwiseAbs().maxCoeff(), 1e-4);
+  EXPECT_GT(diff.analytic.tail<2>().cwiseAbs().maxCoeff(), 1e-4);
 }
 
 TEST(DynamicRisk, PredictionWindowTaperIsSmoothAndMatchesFiniteDifference)
@@ -431,7 +702,7 @@ TEST(DynamicRisk, CostFunctionalTaperGradientMatchesCentralDifference)
   EXPECT_LT(diff.max_scaled_error, 1e-5);
   EXPECT_GT(std::abs(diff.analytic(0)), 1e-3);
   EXPECT_GT(std::abs(diff.analytic(1)), 1e-3);
-  EXPECT_GT(diff.analytic.tail<3>().cwiseAbs().maxCoeff(), 1e-4);
+  EXPECT_GT(diff.analytic.tail<2>().cwiseAbs().maxCoeff(), 1e-4);
 }
 
 TEST(DynamicRisk, LowSpeedFootprintIsIsotropic)
@@ -620,4 +891,77 @@ TEST(DynamicRisk, HardChecksRemainIndependent)
   view.snapshot.tracks.clear();
   EXPECT_TRUE(checker.checkMoving(traj, query, view, 0.0, 1.2));
   EXPECT_GT(soft.evaluate({0.4, 0.0, 0.0}, 1.0).cost, 0.0);
+}
+
+TEST(ShiftedWarmStart, ReusesObstacleDetourAndReducesIterations)
+{
+  auto cfg = riskConfig();
+  cfg.max_vel = 2.0;
+  cfg.magnitudeBounds[1] = cfg.max_vel;
+  cfg.rho = 30.0;
+  cfg.penaltyWeights << 4000.0, 200.0, 200.0, 60.0, 10.0;
+  const auto esdf = std::make_shared<ObstacleEsdf>();
+  std::vector<Eigen::Vector3d> path{
+    {0.0, 0.0, 0.0}, {1.0, 0.6, 0.0}, {2.0, 0.65, 0.0}, {3.0, 0.6, 0.0}, {4.0, 0.0, 0.0}};
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero(), tail = head;
+  tail.col(0) = path.back();
+  vec_Vec3f cold_points;
+  VecDf cold_times, local_limits;
+  MincoPlannerTestPeer::allocateStoppingSeed(cfg, path, head, cold_points, cold_times, local_limits);
+
+  MincoOptimizer cold(cfg), warm(cfg);
+  cold.setMap(esdf);
+  warm.setMap(esdf);
+  cold.setInitPsAndTs(cold_points, cold_times);
+  traj_opt::Trajectory previous, replanned;
+  ASSERT_TRUE(std::isfinite(cold.optimize(path, head, tail, local_limits, previous)));
+
+  constexpr double shift = 0.15;
+  head = previous.getState(shift);
+  path.front() = head.col(0);
+  MincoPlannerTestPeer::allocateStoppingSeed(cfg, path, head, cold_points, cold_times, local_limits);
+  auto warm_points = cold_points;
+  VecDf warm_times = cold_times;
+  ASSERT_TRUE(utils::applyShiftedWarmStart(previous, shift, path, warm_points, warm_times));
+  EXPECT_GT(warm_points[1].y(), cold_points[1].y() + 0.1);
+  EXPECT_NEAR(warm_times.sum(), previous.getTotalDuration() - shift, 0.05);
+
+  cold.setInitPsAndTs(cold_points, cold_times);
+  warm.setInitPsAndTs(warm_points, warm_times);
+  const double cold_cost = cold.optimize(path, head, tail, local_limits, replanned);
+  const double warm_cost = warm.optimize(path, head, tail, local_limits, replanned);
+  ASSERT_TRUE(std::isfinite(cold_cost));
+  ASSERT_TRUE(std::isfinite(warm_cost));
+  std::cout << "SHIFTED_WARM_START cold_iterations=" << cold.lastIterationCount()
+            << " warm_iterations=" << warm.lastIterationCount() << std::endl;
+  EXPECT_LT(warm.lastIterationCount(), cold.lastIterationCount());
+  EXPECT_LE(warm_cost, 1.01 * cold_cost);
+}
+
+TEST(ShiftedWarmStart, PreservesLookaheadExtension)
+{
+  const auto previous = linearTrajectory();
+  const std::vector<Eigen::Vector3d> path{
+    {0.5, 0.0, 0.0}, {1.0, 0.1, 0.0}, {2.0, 0.1, 0.0}, {3.0, 0.0, 0.0}, {4.0, 0.0, 0.0}};
+  vec_Vec3f points(path.begin() + 1, path.end() - 1);
+  VecDf times = Eigen::Vector4d(0.8, 0.9, 1.0, 1.1);
+  ASSERT_TRUE(utils::applyShiftedWarmStart(previous, 0.5, path, points, times));
+  EXPECT_TRUE(points[0].isApprox(previous.getPos(1.0)));
+  EXPECT_TRUE(points[1].isApprox(previous.getPos(2.0)));
+  EXPECT_EQ(points[2], path[3]);
+  EXPECT_TRUE(times.isApprox(Eigen::Vector4d(0.5, 1.0, 1.0, 1.1)));
+}
+
+TEST(ShiftedWarmStart, KeepsColdSeedWhenDetourChangesSide)
+{
+  const auto previous = linearTrajectory();
+  const std::vector<Eigen::Vector3d> path{
+    {0.5, 0.0, 0.0}, {1.0, 0.1, 0.0}, {1.5, -1.0, 0.0}, {2.0, 0.0, 0.0}};
+  const vec_Vec3f cold_points(path.begin() + 1, path.end() - 1);
+  const VecDf cold_times = Eigen::Vector3d(0.8, 0.9, 1.1);
+  auto points = cold_points;
+  VecDf times = cold_times;
+  EXPECT_FALSE(utils::applyShiftedWarmStart(previous, 0.5, path, points, times));
+  EXPECT_EQ(points, cold_points);
+  EXPECT_EQ(times, cold_times);
 }

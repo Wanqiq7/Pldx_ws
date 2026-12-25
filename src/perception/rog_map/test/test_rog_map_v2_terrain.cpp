@@ -23,6 +23,15 @@ public:
 
   const ProjectionLayer & projectionLayer() const { return *layer_; }
   const RuntimeStats & lastStats() const { return runtime_stats_; }
+  auto snapshot() const { return query_->snapshot(); }
+  auto project(const ProjectionLayer & layer)
+  {
+    *layer_ = layer;
+    fused_projection_mask_ = layer.mask();
+    fused_projection_values_ = layer.values();
+    refreshQuery();
+    return snapshot();
+  }
 
   void setPriorWall()
   {
@@ -455,6 +464,13 @@ TEST(RogMapV2TerrainTest, FlatTunnelSlopedTunnelAndLowBeam)
   ASSERT_TRUE(map.queryCellAtWorld(1.15, 1.6, sloped_tun));
   EXPECT_EQ(sloped_tun.terrain, TerrainType::TUNNEL);
   EXPECT_EQ(sloped_tun.mask, 1U);
+  unsigned int x, y;
+  ASSERT_TRUE(map.getQueryInterface()->worldToMap(1.15, 1.6, x, y));
+  const auto snapshot = map.snapshot();
+  const auto idx = y * snapshot->width + x;
+  EXPECT_EQ(static_cast<TerrainType>(snapshot->terrain_types[idx]), TerrainType::TUNNEL);
+  EXPECT_FLOAT_EQ(snapshot->ground_z[idx], sloped_tun.ground_z);
+  EXPECT_NEAR(snapshot->slope_deg[idx], 14., 2.);
 
   ASSERT_TRUE(map.queryCellAtWorld(-1.4, 0.0, low_beam));
   EXPECT_EQ(low_beam.terrain, TerrainType::OBSTACLE);
@@ -618,6 +634,13 @@ TEST(RogMapV2TerrainTest, GroundReturnsCannotKeepForegroundTrailInFusedEsdf)
   EXPECT_EQ(cell.raw_type, CellType::OCCUPIED);
   EXPECT_NEAR(cell.last_hit_time, 1.26, 1e-5);
   EXPECT_DOUBLE_EQ(cell.foreground_last_hit_time, 1.00);
+  unsigned int x, y;
+  ASSERT_TRUE(query->worldToMap(trail.x(), trail.y(), x, y));
+  const auto snapshot = map.snapshot();
+  const auto idx = y * snapshot->width + x;
+  EXPECT_EQ(static_cast<CellType>(snapshot->types[idx]), CellType::FREE);
+  EXPECT_EQ(static_cast<TerrainType>(snapshot->terrain_types[idx]), TerrainType::UNKNOWN);
+  EXPECT_TRUE(snapshot->has_cliff_edge);
 
   scan(1.30, moving);
   expect_fused(trail, false);
@@ -758,12 +781,21 @@ TEST(RogMapV2TerrainTest, FloatingRoofUsesMeasuredClearanceWhenFloorLeaves)
   const Eigen::Vector2d origin = Eigen::Vector2d::Zero();
   incremental.updateFullTerrain3D(7, 7, 0.05, origin, 1., config, scan);
   ASSERT_EQ(incremental.cells()[24].terrain, TerrainType::TUNNEL);
+  TestableROGMap map(makeBaseConfig());
+  ASSERT_TRUE(incremental.cells()[24].col_flags & col_flags::kHasFloatingRoof);
+  EXPECT_TRUE(std::isnan(map.project(incremental)->ground_z[24]));
   floor_visible = false;
   incremental.updateDirtyTerrain3D(7, 7, 0.05, origin, 2., config, scan, {23}, false);
   reference.updateFullTerrain3D(7, 7, 0.05, origin, 2., config, scan);
   EXPECT_EQ(incremental.mask(), reference.mask());
   EXPECT_EQ(incremental.cells()[24].terrain, TerrainType::OBSTACLE);
   EXPECT_NEAR(incremental.cells()[24].tunnel_clearance, 0.15, 1.e-6);
+  config.mask_filter_en = true;
+  config.denoise_occ_max = 0;
+  reference.updateFullTerrain3D(7, 7, 0.05, origin, 3., config, scan);
+  ASSERT_EQ(reference.cells()[24].terrain, TerrainType::OBSTACLE);
+  ASSERT_NE(reference.mask()[24], 0U);
+  EXPECT_EQ(static_cast<TerrainType>(map.project(reference)->terrain_types[24]), TerrainType::UNKNOWN);
 }
 
 TEST(RogMapV2TerrainTest, SplitRoofNeedsMeasuredAirAndSurroundingRamp)

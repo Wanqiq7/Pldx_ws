@@ -129,7 +129,7 @@ install(TARGETS
 )
 
 install(
-  DIRECTORY config launch rviz_cfg docs
+  DIRECTORY config launch rviz_cfg
   DESTINATION share/${PROJECT_NAME}
 )
 

@@ -1191,13 +1191,33 @@ void ROGMap::refreshQuery()
   const size_t n = cells.size();
   snapshot->types.resize(n);
   snapshot->terrain_types.resize(n);
+  snapshot->ground_z.resize(n);
+  snapshot->slope_deg.resize(n);
   snapshot->obstacle_sources.resize(n);
   snapshot->height_deltas.resize(n);
   snapshot->confidence.resize(n);
   for (size_t i = 0; i < n; ++i) {
     const auto & c = cells[i];
-    snapshot->types[i] = static_cast<uint8_t>(c.type);
-    snapshot->terrain_types[i] = static_cast<uint8_t>(c.terrain);
+    const bool free = fused_projection_mask_[i] != 0U;
+    const bool cleared = free && c.mask == 0U;
+    auto terrain = c.terrain;
+    if (cleared || (free && (terrain == TerrainType::CLIFF_EDGE || terrain == TerrainType::OBSTACLE))) {
+      terrain = TerrainType::UNKNOWN;
+    } else if (!free && c.hole_filled) {
+      terrain = TerrainType::OBSTACLE;
+    }
+    snapshot->types[i] = static_cast<uint8_t>(cleared ? CellType::FREE : c.type);
+    snapshot->terrain_types[i] = static_cast<uint8_t>(terrain);
+    const bool cliff = terrain == TerrainType::CLIFF_EDGE;
+    const bool measured = (c.col_flags & col_flags::kHasGround) != 0U;
+    // Floating roofs also use CellData::ground_z, but have no measured floor.
+    snapshot->ground_z[i] = measured && (free || cliff) && std::isfinite(c.ground_z)
+                              ? c.ground_z
+                              : std::numeric_limits<float>::quiet_NaN();
+    snapshot->slope_deg[i] = free && measured ? c.slope_deg : 0.0f;
+    if (cliff && (dynamic_foreground_mask_.empty() || !dynamic_foreground_mask_[i])) {
+      snapshot->has_cliff_edge = true;
+    }
     uint8_t source =
       prior_projection_mask_.size() == n && prior_projection_mask_[i] == 0U ? obstacle_source::kPrior : 0U;
     if (c.mask == 0U && fused_projection_mask_[i] == 0U) {

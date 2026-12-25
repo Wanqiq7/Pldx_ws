@@ -54,6 +54,7 @@ set(MINCO_CORE_SOURCES
   src/minco_core/components/map_query_adapters.cpp
   src/minco_core/components/planner_mode_context.cpp
   src/minco_core/components/recovery_behaivor.cpp
+  src/minco_core/components/terrain_profile.cpp
   src/minco_core/components/trajectory_safety_checker.cpp
   src/minco_core/components/velocity_field.cpp
   src/minco_core/minco_fsm.cpp

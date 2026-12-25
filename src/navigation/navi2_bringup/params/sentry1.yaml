@@ -318,6 +318,15 @@ nav_executor:
         penalty_weight_acc: 1500.0
         penalty_weight_att: 100.0
         penalty_weight_time_barrier: 50.0
+        terrain_policy:
+          enable: true
+          slope_full_deg: 15.0
+          slope_min_vel: 1.0
+          tunnel_max_vel: 1.2
+          cliff_max_vel: 1.2
+          cliff_slowdown_dist: 0.70
+          cliff_safe_dist: 0.52
+          cliff_weight: 15000.0
 
       recovery_server:
         fail_threshold: 5

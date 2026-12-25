@@ -519,33 +519,7 @@ bool ros_interface::isTroughTunnel(const ros_interfaces::msg::MpcPositionCommand
     active_tunnel_entered_ = false;
   };
 
-  constexpr int min_tunnel_hit_count = 5;
-  std::array<int, 4> tunnel_hit_counts{};
-  int matched_tunnel_idx = -1;
-  if (msg) {
-    for (const auto & cmd : msg->cmds) {
-      const Point2D point{cmd.position.x, cmd.position.y};
-      for (const int idx : current_transform_indices) {
-        if (idx >= 0 && idx < static_cast<int>(tunnel_areas.size()) &&
-            tunnel_areas[static_cast<std::size_t>(idx)].contains(point)) {
-          if (++tunnel_hit_counts[static_cast<std::size_t>(idx)] >= min_tunnel_hit_count) {
-            matched_tunnel_idx = idx;
-            break;
-          }
-        }
-      }
-      if (matched_tunnel_idx >= 0) {
-        break;
-      }
-    }
-  }
-
-  if (!tunnel_detect_latched_ && matched_tunnel_idx >= 0) {
-    tunnel_detect_latched_ = true;
-    active_tunnel_idx_ = matched_tunnel_idx;
-    active_tunnel_entered_ = current_tunnel_idx == active_tunnel_idx_;
-  }
-
+  int exited_tunnel_idx = -1;
   if (tunnel_detect_latched_) {
     if (active_tunnel_idx_ < 0 || active_tunnel_idx_ >= static_cast<int>(tunnel_areas.size())) {
       reset_tunnel_latch();
@@ -555,6 +529,7 @@ bool ros_interface::isTroughTunnel(const ros_interfaces::msg::MpcPositionCommand
       if (current_in_active_tunnel) {
         active_tunnel_entered_ = true;
       } else if (active_tunnel_entered_) {
+        exited_tunnel_idx = active_tunnel_idx_;
         reset_tunnel_latch();
       } else if (!in_transform_zone) {
         reset_tunnel_latch();
@@ -562,9 +537,45 @@ bool ros_interface::isTroughTunnel(const ros_interfaces::msg::MpcPositionCommand
     }
   }
 
-  int nearest_tunnel_idx = tunnel_detect_latched_
-                             ? active_tunnel_idx_
-                             : (matched_tunnel_idx >= 0 ? matched_tunnel_idx : current_transform_idx);
+  if (!tunnel_detect_latched_ && msg) {
+    if (exited_tunnel_idx >= 0 && in_transform_zone) {
+      for (const auto & corner : tunnel_corners) {
+        int next_idx = -1;
+        if (exited_tunnel_idx == corner.first_tunnel) {
+          next_idx = corner.second_tunnel;
+        } else if (exited_tunnel_idx == corner.second_tunnel) {
+          next_idx = corner.first_tunnel;
+        }
+        if (next_idx >= 0 && corner.zone.contains(current_point) &&
+            !transform_zone[static_cast<std::size_t>(next_idx)].contains(current_point)) {
+          current_transform_indices.push_back(next_idx);
+        }
+      }
+    }
+
+    constexpr int min_tunnel_hit_count = 5;
+    std::array<int, 4> tunnel_hit_counts{};
+    for (const auto & cmd : msg->cmds) {
+      const Point2D point{cmd.position.x, cmd.position.y};
+      for (const int idx : current_transform_indices) {
+        if (idx == exited_tunnel_idx) {
+          continue;
+        }
+        const auto i = static_cast<std::size_t>(idx);
+        if (tunnel_areas[i].contains(point) && ++tunnel_hit_counts[i] >= min_tunnel_hit_count) {
+          tunnel_detect_latched_ = true;
+          active_tunnel_idx_ = idx;
+          active_tunnel_entered_ = current_tunnel_idx == idx;
+          break;
+        }
+      }
+      if (tunnel_detect_latched_) {
+        break;
+      }
+    }
+  }
+
+  int nearest_tunnel_idx = tunnel_detect_latched_ ? active_tunnel_idx_ : current_transform_idx;
   if (nearest_tunnel_idx < 0) {
     double nearest_dist2 = std::numeric_limits<double>::infinity();
     for (std::size_t i = 0; i < tunnel_zone.size(); ++i) {
