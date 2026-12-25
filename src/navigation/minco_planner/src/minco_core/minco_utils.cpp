@@ -466,95 +466,40 @@ double LimitLocalVel(const std::vector<Eigen::Vector3d> & sparse_path,
   return calCurvatureDecay(angle, global_vmax, deadzone, saturation, min_turn_vel, decay_power);
 }
 
-double ComputeNextSpeed(
-  double v_curr, double seg_len, double remain_after, double amax, double local_vmax, double terminal_speed)
+VecDf propagateNodeSpeeds(
+  const VecDf & lengths, const VecDf & limits, double amax, double start_speed, double terminal_speed)
 {
-  if (!(std::isfinite(v_curr) && v_curr >= 0.0)) {
-    v_curr = 0.0;
+  const int n = lengths.size();
+  VecDf nodes(n + 1);
+  nodes[0] = limits[0];
+  for (int k = 1; k < n; ++k) {
+    nodes[k] = std::min(limits[k - 1], limits[k]);
   }
-  if (!(std::isfinite(seg_len) && seg_len > 0.0)) {
-    return 0.0;
+  nodes[n] = std::min(terminal_speed, limits[n - 1]);
+  const auto reachable = [&](double v, double length) {
+    return std::sqrt(v * v + 2. * amax * length);
+  };
+  for (int k = n - 1; k >= 0; --k) {
+    nodes[k] = std::min(nodes[k], reachable(nodes[k + 1], lengths[k]));
   }
-
-  const double a_safe = std::max(1e-3, std::abs(amax));
-  double v_next = std::sqrt(std::max(0.0, v_curr * v_curr + 2.0 * a_safe * seg_len));
-  if (std::isfinite(local_vmax) && local_vmax > 0.0) {
-    v_next = std::min(v_next, local_vmax);
+  // Respect the measured start for forward reachability. The fixed head PVA stays intact.
+  nodes[0] = std::min(nodes[0], start_speed);
+  for (int k = 1; k <= n; ++k) {
+    nodes[k] = std::min(nodes[k], reachable(nodes[k - 1], lengths[k - 1]));
   }
-
-  const double v_terminal = (std::isfinite(terminal_speed) && terminal_speed > 0.0) ? terminal_speed : 0.0;
-  const double v_cap_terminal =
-    std::sqrt(std::max(0.0, v_terminal * v_terminal + 2.0 * a_safe * std::max(0.0, remain_after)));
-  v_next = std::min(v_next, v_cap_terminal);
-
-  if (!std::isfinite(v_next) || v_next < 0.0) {
-    return 0.0;
-  }
-  return v_next;
+  return nodes;
 }
 
 double ComputeSegmentTime(
   double seg_len, double v_curr, double v_next, double local_vmax, double amax, double min_seg_time)
 {
-  const double t_min = std::max(1e-3, min_seg_time);
-  double t = 0.0;
-  const double v_sum = v_curr + v_next;
-  if (v_sum > 1e-3) {
-    t = 2.0 * seg_len / v_sum;
-  } else {
-    t = seg_len / 0.1;
+  // Preserve the constant-acceleration seed between moving nodes. A rest-to-rest
+  // piece needs its own triangular or trapezoidal peak speed.
+  if (v_curr + v_next > 1.e-3) {
+    return std::max(min_seg_time, 2. * seg_len / (v_curr + v_next));
   }
-
-  const double a_safe = std::max(1e-3, std::abs(amax));
-  const double required_dist = std::abs(v_curr * v_curr - v_next * v_next) / (2.0 * a_safe);
-  if (seg_len >= required_dist) {
-    const double t_kinematic = std::abs(v_curr - v_next) / a_safe;
-    t = std::max(t, t_kinematic);
-  }
-  if (local_vmax > 1e-6 && std::abs(v_next - local_vmax) < 1e-6 && v_curr < local_vmax - 1e-6) {
-    const double d_acc = (local_vmax * local_vmax - v_curr * v_curr) / (2.0 * a_safe);
-    if (std::isfinite(d_acc) && d_acc > 0.0 && seg_len > d_acc) {
-      const double t_acc = (local_vmax - v_curr) / a_safe;
-      const double t_cruise = (seg_len - d_acc) / local_vmax;
-      const double t_alt = t_acc + t_cruise;
-      if (std::isfinite(t_alt) && t_alt > 0.0) {
-        t = std::max(t, t_alt);
-      }
-    }
-  }
-
-  if (!std::isfinite(t) || t < t_min) {
-    return t_min;
-  }
-  return t;
-}
-
-void VelPropogation(const std::vector<double> & seg_len, double amax, std::vector<double> & local_vmaxs)
-{
-  if (seg_len.empty() || local_vmaxs.empty() || seg_len.size() != local_vmaxs.size()) {
-    return;
-  }
-
-  const int n = static_cast<int>(seg_len.size());
-  const double a_safe = std::max(1e-3, std::abs(amax));
-
-  for (int i = n - 2; i >= 0; --i) {
-    minco_planner::PlanningDeadline::check();
-    const double L = std::max(0.0, seg_len[static_cast<size_t>(i)]);
-    const double v_next = std::max(0.0, local_vmaxs[static_cast<size_t>(i + 1)]);
-    const double v_cap = std::sqrt(std::max(0.0, v_next * v_next + 2.0 * a_safe * L));
-    local_vmaxs[static_cast<size_t>(i)] =
-      std::min(std::max(0.0, local_vmaxs[static_cast<size_t>(i)]), v_cap);
-  }
-
-  for (int i = 1; i < n; ++i) {
-    minco_planner::PlanningDeadline::check();
-    const double L = std::max(0.0, seg_len[static_cast<size_t>(i - 1)]);
-    const double v_prev = std::max(0.0, local_vmaxs[static_cast<size_t>(i - 1)]);
-    const double v_cap = std::sqrt(std::max(0.0, v_prev * v_prev + 2.0 * a_safe * L));
-    local_vmaxs[static_cast<size_t>(i)] =
-      std::min(std::max(0.0, local_vmaxs[static_cast<size_t>(i)]), v_cap);
-  }
+  const double peak = std::max(1.e-3, std::min(local_vmax, std::sqrt(amax * seg_len)));
+  return std::max(min_seg_time, peak / amax + seg_len / peak);
 }
 
 bool applyShiftedWarmStart(const traj_opt::Trajectory & prev_traj,

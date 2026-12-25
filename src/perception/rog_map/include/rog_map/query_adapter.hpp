@@ -33,6 +33,9 @@ struct MapSnapshot
   std::vector<uint8_t> values;
   std::vector<uint8_t> types;
   std::vector<uint8_t> terrain_types;
+  std::vector<float> ground_z;
+  std::vector<float> slope_deg;
+  bool has_cliff_edge{false};
   std::vector<uint8_t> obstacle_sources;
   std::vector<uint8_t> dynamic_foreground;
   std::vector<double> distances;

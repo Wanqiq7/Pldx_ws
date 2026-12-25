@@ -3,6 +3,8 @@
 #include "minco_core/header.hpp"
 #include "minco_core/minco_planner.hpp"
 #include "minco_core/minco_utils.hpp"
+#include "rog_map/query_adapter.hpp"
+#include "rog_map/terrain_types.hpp"
 #include "traj_opt/dynamic_risk.hpp"
 #include "traj_opt/minco_optimizer.hpp"
 
@@ -84,16 +86,17 @@ public:
 class MincoPlannerTestPeer
 {
 public:
-  static void allocateStoppingSeed(const MincoOptimizer::Config & cfg,
+  static VecDf allocateStoppingSeed(const MincoOptimizer::Config & cfg,
     const std::vector<Eigen::Vector3d> & path,
     const Eigen::Matrix3d & head,
     vec_Vec3f & points,
     VecDf & times,
-    VecDf & local_limits)
+    VecDf & local_limits,
+    const VecDf & terrain = {})
   {
     MincoPlanner planner;
     planner.minco_config = cfg;
-    planner.PTAllocation(path, head, 0.0, points, times, local_limits);
+    return planner.PTAllocation(path, head, 0.0, points, times, local_limits, terrain);
   }
 };
 
@@ -265,6 +268,160 @@ TEST(MincoOptimizer, ReturnsObjectiveValue)
   EXPECT_DOUBLE_EQ(cost, optimizer.lastObjectiveTotal());
 }
 
+TEST(TerrainProfile, SlopeSpeedUsesConfiguredLinearRange)
+{
+  rog_map::MapSnapshot field;
+  field.width = 10;
+  field.height = 1;
+  field.resolution = .05;
+  field.terrain_types.assign(10, static_cast<uint8_t>(rog_map::TerrainType::SLOPE));
+  const std::vector<Eigen::Vector3d> path{{.025, .025, 0.}, {.475, .025, 0.}};
+  TerrainPolicy policy;
+  const auto speed = [&](float angle) {
+    field.slope_deg.assign(10, angle);
+    return analyzeTerrain(path, field, Eigen::Isometry3d::Identity(), policy, 3.).limits[0];
+  };
+  EXPECT_DOUBLE_EQ(speed(7.f), 3.);
+  EXPECT_DOUBLE_EQ(speed(8.f), 3.);
+  EXPECT_DOUBLE_EQ(speed(12.f), 3. - 2. * 4. / 7.);
+  EXPECT_DOUBLE_EQ(speed(15.f), 1.);
+  EXPECT_DOUBLE_EQ(speed(22.f), 1.);
+  policy.flat_slope_max_deg = 10.;
+  policy.slope_full_deg = 18.;
+  EXPECT_DOUBLE_EQ(speed(12.f), 2.5);
+  policy.slope_full_deg = 10.;
+  EXPECT_DOUBLE_EQ(speed(10.5f), 2.);
+}
+
+TEST(TerrainProfile, SlopedTunnelAndLastSegmentLimitOptimizedEntry)
+{
+  rog_map::MapSnapshot field;
+  field.width = 120;
+  field.height = 12;
+  field.resolution = .05;
+  field.origin_y = -.3;
+  field.terrain_types.resize(1440);
+  field.slope_deg.resize(1440);
+  for (int i = 0; i < 1440; ++i) {
+    const int x = i % field.width;
+    if (x > 42 && x < 78) {
+      field.terrain_types[i] = static_cast<uint8_t>(rog_map::TerrainType::TUNNEL);
+    } else if (x > 82) {
+      field.terrain_types[i] = static_cast<uint8_t>(rog_map::TerrainType::SLOPE);
+      field.slope_deg[i] = 15.f;
+    }
+  }
+  const std::vector<Eigen::Vector3d> path{{0., 0., 0.}, {2., 0., 0.}, {4., 0., 0.}, {5.9, 0., 0.}};
+  const auto analyze = [&] {
+    return analyzeTerrain(path, field, Eigen::Isometry3d::Identity(), {}, 3.);
+  };
+  EXPECT_TRUE(analyze().limits.isApprox(Eigen::Vector3d(3., 1.2, 1.)));
+  for (int i = 0; i < 1440; ++i) {
+    if (field.terrain_types[i] == static_cast<uint8_t>(rog_map::TerrainType::TUNNEL)) {
+      field.slope_deg[i] = 22.f;
+    }
+  }
+  const auto profile = analyze();
+  ASSERT_TRUE(profile.limits.isApprox(Eigen::Vector3d(3., 1., 1.)));
+  auto cfg = riskConfig();
+  cfg.max_vel = cfg.magnitudeBounds[1] = 3.;
+  cfg.penaltyWeights << 50000., 1500., 1500., 100., 50.;
+  cfg.rho = 100.;
+  MincoOptimizer optimizer(cfg);
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero(), tail = head;
+  tail.col(0) = path.back();
+  vec_Vec3f points;
+  VecDf times, limits;
+  const auto nodes =
+    MincoPlannerTestPeer::allocateStoppingSeed(cfg, path, head, points, times, limits, profile.limits);
+  EXPECT_TRUE(nodes.isApprox(Eigen::Vector4d(0., 1., 1., 0.)));
+  optimizer.setInitPsAndTs(points, times);
+  traj_opt::Trajectory traj;
+  ASSERT_TRUE(
+    std::isfinite(optimizer.optimize(path, head, tail, limits, traj, nullptr, false, nullptr, &nodes)));
+  EXPECT_LE(traj.getJuncVel(1).norm(), 1.005);
+  EXPECT_LE(traj.getJuncVel(2).norm(), 1.005);
+}
+
+TEST(TerrainProfile, OnlyUpperSideOfStepAndRaisedLipReceivesCliffRisk)
+{
+  rog_map::MapSnapshot field;
+  field.width = field.height = 40;
+  field.resolution = .05;
+  field.has_cliff_edge = true;
+  field.terrain_types.resize(1600, static_cast<uint8_t>(rog_map::TerrainType::FLAT_GROUND));
+  field.ground_z.resize(1600);
+  field.dynamic_foreground.resize(1600);
+  Eigen::Isometry3d tf = Eigen::Isometry3d::Identity();
+  tf.translation().x() = 1.;
+  TerrainPolicy policy;
+  const auto analyze = [&](double y) {
+    return analyzeTerrain({{-.5, y, 0.}, {.5, y, 0.}}, field, tf, policy, 3.);
+  };
+  for (bool raised : {false, true}) {
+    for (int i = 0; i < 1600; ++i) {
+      const int y = i / 40;
+      field.ground_z[i] = y < 18 ? -.32f : raised ? (y <= 20 ? .027f : -.02f) : -.27f;
+      if (y == 20) {
+        field.terrain_types[i] = static_cast<uint8_t>(rog_map::TerrainType::CLIFF_EDGE);
+      }
+    }
+    const auto high = analyze(1.425);
+    EXPECT_DOUBLE_EQ(high.limits[0], policy.cliff_max_vel);
+    ASSERT_FALSE(high.cliff.points.empty());
+    EXPECT_NEAR(high.cliff.points.front().y(), 1.025, 1.e-9);
+    EXPECT_LT(high.cliff.points.front().x(), 0.);
+    const auto low = analyze(.625);
+    EXPECT_DOUBLE_EQ(low.limits[0], 3.);
+    EXPECT_TRUE(low.cliff.points.empty());
+  }
+  policy.cliff_slowdown_dist = .3;
+  EXPECT_FALSE(analyze(1.425).cliff.points.empty());
+  std::fill_n(field.dynamic_foreground.begin() + 800, 40, 1U);
+  EXPECT_TRUE(analyze(1.425).cliff.points.empty());
+}
+
+TEST(TerrainProfile, CliffRepelsAwayFromEdgeEvenWithCloserOppositeWall)
+{
+  class Wall : public StaticPriorCostmap
+  {
+  public:
+    rog_map::QueryResult query(const Eigen::Vector3d & p) const override
+    {
+      rog_map::QueryResult result;
+      result.ok = true;
+      result.distance = .38 - p.y();
+      result.gradient = -Eigen::Vector3d::UnitY();
+      return result;
+    }
+  };
+  auto cfg = riskConfig();
+  cfg.magnitudeBounds[0] = .35;
+  cfg.penaltyWeights << 50000., 1500., 1500., 100., 50.;
+  cfg.rho = 100.;
+  MincoOptimizer optimizer(cfg);
+  optimizer.setMap(std::make_shared<Wall>());
+  const std::vector<Eigen::Vector3d> path{{0., 0., 0.}, {1., 0., 0.}, {2., 0., 0.}};
+  Eigen::Matrix3d head = Eigen::Matrix3d::Zero(), tail = head;
+  tail.col(0) = path.back();
+  const VecDf limits = Eigen::Vector2d(1.5, 1.5), nodes = Eigen::Vector3d(0., 1., 0.);
+  CliffRisk cliff{{{1., -.4}}, .47, 15000.};
+  using Peer = MincoOptimizerTestPeer;
+  ASSERT_TRUE(Peer::setup(optimizer, path, head, tail, limits, nullptr));
+  auto & vars = Peer::vars(optimizer);
+  vars.cliff_risk = &cliff;
+  vars.node_limits = &nodes;
+  vars.times << 1.1, 1.2;
+  vars.points << 1., 0.;
+  const auto diff = centralDifference(optimizer, Peer::pack(optimizer));
+  EXPECT_LT(diff.max_scaled_error, 1.e-5);
+  EXPECT_LT(diff.analytic[3], 0.);
+  traj_opt::Trajectory traj;
+  ASSERT_TRUE(
+    std::isfinite(optimizer.optimize(path, head, tail, limits, traj, nullptr, false, &cliff, &nodes)));
+  EXPECT_GT(traj.getJuncPos(1).y(), .01);
+}
+
 TEST(DynamicRisk, AllTauAnd2DIntermediatePointsMatchCentralDifference)
 {
   MincoOptimizer::Config cfg = riskConfig();
@@ -326,8 +483,7 @@ TEST(DynamicRisk, OptimizerOutputStaysPlanarWithTiltedRiskFrame)
 {
   auto cfg = riskConfig();
   MincoOptimizer optimizer(cfg);
-  const std::vector<Eigen::Vector3d> waypoints{
-    {0.0, 0.0, 0.4}, {0.7, 0.25, -0.2}, {1.5, -0.18, 0.3}};
+  const std::vector<Eigen::Vector3d> waypoints{{0.0, 0.0, 0.4}, {0.7, 0.25, -0.2}, {1.5, -0.18, 0.3}};
   Eigen::Matrix3d head = Eigen::Matrix3d::Zero();
   head.col(0) = waypoints.front();
   head.col(1) = Eigen::Vector3d(0.25, 0.05, 0.1);

@@ -1,4 +1,5 @@
 #include "traj_opt/minco_optimizer.hpp"
+#include "minco_core/components/terrain_profile.hpp"
 #include "minco_core/planning_deadline.hpp"
 #include "traj_opt/dynamic_risk.hpp"
 
@@ -16,7 +17,9 @@ double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
   const VecDf & local_magnitudes,
   geometry_utils::Trajectory & out_traj,
   const DynamicRisk * risk,
-  bool dynamics_retry)
+  bool dynamics_retry,
+  const CliffRisk * cliff_risk,
+  const VecDf * node_limits)
 {
   // 1. Setup the optimization problem
   last_iteration_count_ = 0;
@@ -25,6 +28,8 @@ double MincoOptimizer::optimize(const std::vector<Eigen::Vector3d> & waypoints,
   last_query_failure_count_ = 0;
   opt_vars_.query_failure_count = 0;
   opt_vars_.risk = risk;
+  opt_vars_.cliff_risk = cliff_risk;
+  opt_vars_.node_limits = node_limits;
   opt_vars_.penaltyWeights = cfg_.penaltyWeights;
   if (dynamics_retry) {
     opt_vars_.penaltyWeights.segment<2>(1) *= 4.;
@@ -250,7 +255,8 @@ void MincoOptimizer::computeTimeBarrier(
   }
 }
 
-void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const Eigen::MatrixX2d & coeffs, double & cost)
+void MincoOptimizer::constraintsFunctional(
+  OptVars & opt_vars, const Eigen::MatrixX2d & coeffs, double & cost)
 {
   const auto & T = opt_vars.times;
   const auto & map = opt_vars.map;
@@ -272,6 +278,9 @@ void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const Eigen::Matr
   Vec3f max_pena = Vec3f::Zero();
   rog_map::QueryResult query;
   DynamicRisk::Sample sample;
+  const auto * cliff = opt_vars.cliff_risk;
+  double cliff_cost = 0.;
+  Eigen::Vector2d cliff_grad = Eigen::Vector2d::Zero();
   if (risk) {
     startGrad.setZero();
   }
@@ -327,6 +336,44 @@ void MincoOptimizer::constraintsFunctional(OptVars & opt_vars, const Eigen::Matr
           tmp_cost += weightPos * violaPosPena;
           if (violaPos > max_pena(POS_IDX))
             max_pena(POS_IDX) = violaPos;
+        }
+      }
+
+      if (cliff) {
+        if (!reuse_sample) {
+          cliff_cost = 0.;
+          cliff_grad.setZero();
+          double nearest = cliff->safe_dist * cliff->safe_dist;
+          Eigen::Vector2d radial = Eigen::Vector2d::Zero();
+          for (const auto & point : cliff->points) {
+            const Eigen::Vector2d delta = pos - point;
+            if (delta.squaredNorm() < nearest) {
+              nearest = delta.squaredNorm();
+              radial = delta;
+            }
+          }
+          const double d = std::sqrt(nearest);
+          double penalty, derivative;
+          if (gcopter::smoothedL1(cliff->safe_dist - d, smooth_eps, penalty, derivative)) {
+            cliff_cost = cliff->weight * penalty;
+            cliff_grad = -(cliff->weight * derivative / std::max(d, 1.e-9)) * radial;
+          }
+        }
+        tmp_cost += cliff_cost;
+        gradPos += cliff_grad;
+      }
+
+      // Penalize each shared velocity once, independently of quadrature step size.
+      if (at_end && i + 1 < piece_num && opt_vars.node_limits) {
+        const double cap = (*opt_vars.node_limits)[i + 1];
+        const double violation = vel.squaredNorm() - cap * cap;
+        double penalty, derivative;
+        if (gcopter::smoothedL1(violation, smooth_eps, penalty, derivative)) {
+          const Eigen::Vector2d grad = (2. * weightVel * derivative) * vel;
+          cost += weightVel * penalty;
+          partialGradByCoeffs.block<6, 2>(i * 6, 0) += beta1 * grad.transpose();
+          partialGradByTimes(i) += grad.dot(acc);
+          max_pena(VEL_IDX) = std::max(max_pena(VEL_IDX), violation);
         }
       }
 

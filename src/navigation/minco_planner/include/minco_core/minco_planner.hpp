@@ -1,6 +1,7 @@
 #ifndef MINCO_PLANNER__MINCO_PLANNER_HPP_
 #define MINCO_PLANNER__MINCO_PLANNER_HPP_
 
+#include "minco_core/components/terrain_profile.hpp"
 #include "minco_core/header.hpp"
 #include "minco_core/performance/planner_performance_monitor.hpp"
 #include "minco_core/planning_deadline.hpp"
@@ -166,20 +167,20 @@ private:
   };
 
   // === Utility & Helper Functions ===
-  PlanningState determinePlanningState(const geometry_msgs::msg::Pose & start_pose,
-    const traj_opt::Trajectory & previous,
-    bool has_previous);
+  PlanningState determinePlanningState(
+    const geometry_msgs::msg::Pose & start_pose, const traj_opt::Trajectory & previous, bool has_previous);
 
   void prepareColdStart(const geometry_msgs::msg::Pose & start_pose,
     Eigen::Matrix3d & start_state,
     const std::vector<Eigen::Vector3d> & sparse_path);
 
-  void PTAllocation(const std::vector<Eigen::Vector3d> & sparse_path,
+  VecDf PTAllocation(const std::vector<Eigen::Vector3d> & sparse_path,
     const Eigen::Matrix3d & start_state,
     double terminal_speed,
     vec_Vec3f & init_ps,
     VecDf & init_ts,
-    VecDf & local_vmaxs) const;
+    VecDf & local_vmaxs,
+    const VecDf & terrain_limits = {}) const;
 
   bool validateTrajectory(const traj_opt::Trajectory & traj,
     const Eigen::Vector3d & expected_end_pos,
@@ -300,6 +301,7 @@ private:
   double lookahead_dist_;
   double traj_goal_tolerance_{0.5};
   MincoOptimizer::Config minco_config;
+  TerrainPolicy terrain_policy_;
   RecoverServer::Config recovery_server_config_{};
   PlannerPerformanceMonitor planner_perf_monitor_;
 

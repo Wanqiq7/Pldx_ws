@@ -1722,8 +1722,13 @@ TEST_F(PlanningBudgetTest, TimeAllocationUsesTheRequestedTerminalSpeed)
   // L=2, v_start=1, a=2, v_end=3: uniform acceleration takes 1 s.
   EXPECT_NEAR(MincoPlannerTestPeer::allocateSingleSegment(p, 3.0), 1.0, 1e-9);
   EXPECT_GT(MincoPlannerTestPeer::allocateSingleSegment(p, 0.0), 1.0);
-  EXPECT_DOUBLE_EQ(utils::ComputeNextSpeed(1.0, 2.0, 0.0, 2.0, 3.0, 0.5), 0.5);
-  EXPECT_DOUBLE_EQ(utils::ComputeNextSpeed(1.0, 2.0, 0.0, 2.0, 3.0, 0.0), 0.0);
+  const auto speeds = utils::propagateNodeSpeeds(
+    Eigen::Vector4d(.25, .25, .25, .25), Eigen::Vector4d(3., 3., 1., 3.), 2., 3., 3.);
+  EXPECT_TRUE(speeds.isApprox(
+    (Eigen::Vector<double, 5>() << std::sqrt(3.), std::sqrt(2.), 1., 1., std::sqrt(2.)).finished()));
+  const auto stop =
+    utils::propagateNodeSpeeds(Eigen::Vector2d(.25, .25), Eigen::Vector2d(3., 3.), 2., 0., 0.);
+  EXPECT_TRUE(stop.isApprox(Eigen::Vector3d(0., 1., 0.)));
 }
 
 TEST_F(PlanningBudgetTest, FinalGoalUsesZeroTerminalVelocity)

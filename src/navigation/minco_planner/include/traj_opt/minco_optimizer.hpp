@@ -27,6 +27,7 @@ using namespace math_utils;
 using namespace color_text;
 
 struct DynamicRisk;
+struct CliffRisk;
 
 class MincoOptimizer
 {
@@ -97,7 +98,9 @@ public:
     const VecDf & local_magnitudes,
     geometry_utils::Trajectory & out_traj,
     const DynamicRisk * risk = nullptr,
-    bool dynamics_retry = false);
+    bool dynamics_retry = false,
+    const CliffRisk * cliff_risk = nullptr,
+    const VecDf * node_limits = nullptr);
 
 private:
   friend class MincoOptimizerTestPeer;
@@ -114,7 +117,10 @@ private:
     int integral_res;
     bool default_init{true};
 
-    const DynamicRisk * risk{nullptr};  // Borrowed only during this solve.
+    // Borrowed only during this solve.
+    const DynamicRisk * risk{nullptr};
+    const CliffRisk * cliff_risk{nullptr};
+    const VecDf * node_limits{nullptr};
     // Environment map pointer.
     std::shared_ptr<rog_map::MapQueryInterface> map;
 

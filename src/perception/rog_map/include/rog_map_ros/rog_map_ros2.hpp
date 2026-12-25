@@ -555,10 +555,11 @@ class ROGMapROS : public ROGMap
         fillLayerGrid(types, grid);
         vm_.layer_type_pub->publish(grid);
       }
-      if (vm_.layer_terrain_pub && vm_.layer_terrain_pub->get_subscription_count() >= 1) {
-        std::vector<uint8_t> terrain_grid(layer_->cells().size(), 0U);
-        for (size_t i = 0; i < layer_->cells().size(); ++i) {
-          switch (layer_->cells()[i].terrain) {
+      if (const auto snapshot = query_->snapshot();
+        snapshot && vm_.layer_terrain_pub && vm_.layer_terrain_pub->get_subscription_count() >= 1) {
+        std::vector<uint8_t> terrain_grid(snapshot->terrain_types.size(), 0U);
+        for (size_t i = 0; i < terrain_grid.size(); ++i) {
+          switch (static_cast<TerrainType>(snapshot->terrain_types[i])) {
           case TerrainType::UNKNOWN:
             terrain_grid[i] = 0U;
             break;
@@ -1010,8 +1011,7 @@ class ROGMapROS : public ROGMap
       rc_.session_cbk_group = createCallbackGroup(rclcpp::CallbackGroupType::MutuallyExclusive);
       rclcpp::SubscriptionOptions session_so;
       session_so.callback_group = rc_.session_cbk_group;
-      rc_.session_sub = createSubscription<ros_interfaces::msg::LioSession>(
-        "/point_lio/session",
+      rc_.session_sub = createSubscription<ros_interfaces::msg::LioSession>("/point_lio/session",
         rclcpp::QoS(1).reliable().transient_local(),
         std::bind(&ROGMapROS::sessionCallback, this, std::placeholders::_1),
         session_so);
