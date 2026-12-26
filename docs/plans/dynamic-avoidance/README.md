@@ -13,7 +13,7 @@
 | 00:10–00:18，03:41–03:56 | 片中双 MID-360，展示各模块频率和 P99 耗时 | [默认单雷达](../../../start.bash#L99)，[导航进程内组装规划和控制](../../../src/navigation/navi2_bringup/src/nav_executor_node.cpp#L193)。P0 先测单雷达可见距离和延迟，双雷达按盲区证据另评。 |
 | 00:25–01:50 | 平地、坡面、斜隧道、崖边和约 5 cm 高地边沿 | 已有[斜隧道和低梁测试](../../../src/perception/rog_map/test/test_rog_map_v2_terrain.cpp#L419)及[5 cm 落差与 4.7 cm 边沿测试](../../../src/perception/rog_map/test/test_rog_map_v2_terrain.cpp#L438)。P0 保住硬边界，P1 复核坡面误占、过洞和限速。 |
 | 01:53–02:25 | 注入 1.09 m、55.4° 漂移。画面报告 1.916 s 恢复跟踪、恢复后 XY ATE 15.3 mm。02:00 附近可见制动、实测停稳、等待、新轨迹提交 | 已有[同幅度的创新量拒绝测试](../../../src/perception/icp_relocalization/test/test_localization_v2.cpp#L208)和[暂停、续行逻辑](../../../src/navigation/navi2_bringup/src/nav_executor_node.cpp#L951)。P0 隔离旧会话，P1 分别测量定位恢复、重新运动和完成原任务的耗时。 |
-| 02:26–03:20 | 四个同尺寸运动目标，02:41 日志出现制动中提交新轨迹，02:49 迎面车速约 1.2 m/s | [聚类节点](../../../src/perception/dbscan_cluster/src/ros_interface.cpp#L103)能发框、ID 和速度。[默认启动](../../../src/navigation/navi2_bringup/launch/navigation_launch.py#L43)未接入这条数据流，[规划状态机](../../../src/navigation/minco_planner/include/minco_core/minco_fsm.hpp#L15)缺少制动和等待。P0 补齐。 |
+| 02:26–03:20 | 四个同尺寸运动目标，02:41 日志出现制动中提交新轨迹，02:49 迎面车速约 1.2 m/s | 旧聚类节点曾发布框、ID 和速度。[默认启动](../../../src/navigation/navi2_bringup/launch/navigation_launch.py#L43)未接入这条数据流，[规划状态机](../../../src/navigation/minco_planner/include/minco_core/minco_fsm.hpp#L15)缺少制动和等待。P0 补齐。 |
 | 03:21–03:39 | 保留 TrackerBox，对比关闭和开启速度场，开启时更早横向绕行 | 目前 [MINCO 位置代价](../../../src/navigation/minco_planner/src/traj_opt/minco_optimizer.cpp#L321)只查询位置。P0 做同一时刻的冲突检查，P1 用时变代价优化绕行与让行。 |
 
 ## 第一批工作如何拆分
@@ -38,15 +38,15 @@
 
 ## P0 · 数据要能追溯到一次真实观测
 
-沿用[规划器持有 ROGMapROS](../../../src/navigation/minco_planner/src/minco_core/minco_planner.cpp#L176)的结构。把[聚类和 Kalman 实现](../../../src/perception/dbscan_cluster/CMakeLists.txt#L32)拆成可链接库，`minco_planner` 负责调度，`rog_map` 只提供观测，保留独立节点供诊断。首版无需变更现有 ROS 消息、TF 发布者及 QoS。
+沿用[规划器持有 ROGMapROS](../../../src/navigation/minco_planner/src/minco_core/minco_planner.cpp#L176)的结构。[dbscan_tracking 库](../../../src/perception/dbscan_cluster/CMakeLists.txt#L16)提供聚类和 Kalman 跟踪，`minco_planner` 负责调度，`rog_map` 只提供观测。首版无需变更现有 ROS 消息、TF 发布者及 QoS。
 
 1. **取当帧命中。** [地图输入](../../../src/navigation/navi2_bringup/params/sentry1.yaml#L140)为 `/cloud_registered_full`。[当前前景](../../../src/perception/rog_map/src/rog_map/rog_map.cpp#L925)用近期障碍柱排除膨胀先验，[提取函数](../../../src/perception/rog_map/src/rog_map/rog_map.cpp#L948)遍历积累占据，[发布](../../../src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp#L530)受[可视化开关](../../../src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp#L876)与订阅数限制。拟在[同帧地图更新](../../../src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp#L365)时固定前景掩码、局部地高及窗口原点，只取该次点云与候选柱的交集。锁内保存最小数据，锁外聚类。队列只留最新待处理帧，记录覆盖次数。禁止把历史保留点重复计作测量。
-2. **修正筛选。** [独立节点配置](../../../src/perception/dbscan_cluster/config/dbscan_cluster.params.yaml#L4)使用 `/cloud_registered`，默认簇大小 20–50 点。[输入坐标](../../../src/perception/Point-LIO/src/laserMapping.cpp#L919)为 `camera_init`，[固定 Z 和距原点过滤](../../../src/perception/dbscan_cluster/src/dbscan_cluster.cpp#L31)会随场地位置改变结果。按点云戳配准雷达位姿和底盘参考点，用相对车距、局部离地高度、车体自滤和距离分段点数门槛。核对[目前只取最新里程计](../../../src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp#L289)造成的时间差。近墙漏检、地高未知、簇粘连都要保留原始障碍约束。
+2. **修正筛选。** 旧独立节点曾使用 `/cloud_registered`，默认簇大小 20–50 点。[输入坐标](../../../src/perception/Point-LIO/src/laserMapping.cpp#L919)为 `camera_init`，[固定 Z 和距原点过滤](../../../src/perception/dbscan_cluster/src/dbscan_cluster.cpp#L31)会随场地位置改变结果。按点云戳配准雷达位姿和底盘参考点，用相对车距、局部离地高度、车体自滤和距离分段点数门槛。核对[目前只取最新里程计](../../../src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp#L289)造成的时间差。近墙漏检、地高未知、簇粘连都要保留原始障碍约束。
 3. **区分测量和外推。** 先保留[距离与框重叠率的贪心关联](../../../src/perception/dbscan_cluster/src/kalman_tracker.cpp#L112)，若同尺寸交叉时频繁换 ID，再对照带门限的全局分配。修正[丢帧时固定 Z](../../../src/perception/dbscan_cluster/src/kalman_tracker.cpp#L254)。按真实戳差预测，重复和倒序帧丢弃，长间隔后重新确认。未确认或合并目标用保守占据，短时失配扩大误差范围。最近冲突目标失联，须有新观测证实通道清空或绕开其可能区域才可放行。
 4. **明确快照契约。** [现有障碍消息](../../../src/ros_interfaces/msg/DynamicObstacle.idl)缺少观测年龄与可信度。新增进程内只读 `TrackSnapshot`，含 [LIO 会话](../../../src/ros_interfaces/msg/LioSession.msg)、地图代次、观测时间、序号、坐标系、有效性和覆盖范围。每条轨迹含 ID、最后真实命中戳、该时刻的位置速度、3D 框、协方差、确认状态和漏检时长。只外推一次。区分有效且无目标、视野未覆盖、输入失效。[会话切换](../../../src/perception/rog_map/include/rog_map_ros/rog_map_ros2.hpp#L192)、换图或时间回跳撤销快照与旧任务结果，迟到线程按代次丢弃。预测用 ROS 时间，计算预算用单调时钟，仿真暂停不累计运动时间。[ROS 时间设计](https://design.ros2.org/articles/clock_and_time.html)
 5. **固定坐标关系。** 在同一会话的 `camera_init` 坐标系中跟踪，导航仍用 `map`。扩展 [PlanningQuery::capture](../../../src/navigation/minco_planner/src/minco_core/components/map_query_adapters.cpp#L33)，一次求解固定地图、`toField` 和同会话且时差合格的跟踪快照。位置变换到局部场计算，梯度乘旋转矩阵的转置传回。记录每份快照的观测戳与版次，避免把全局定位修正当成目标速度。
 
-**可复现的小样本。** 在已有独立节点上隔离话题，以 10 Hz 输入三个同形点簇，初始中心为 (2,1)、(2,−1)、(12,1) m，X 速度分别为 +1、−1、+1 m/s。每簇用 7×5 网格、6 cm 间隔、Z 交替为 0.08 和 0.38 m。前两簇在 0.7 s 时 ID 延续，估速约 ±0.85 m/s，第三簇被 10 m 原点范围排除。将此转成回归测试时把车和点簇共同平移 10 m，要求相对几何不变时输出等价。该样本未覆盖四车交叉。
+**历史测试样本。** 当时在独立节点上隔离话题，以 10 Hz 输入三个同形点簇，初始中心为 (2,1)、(2,−1)、(12,1) m，X 速度分别为 +1、−1、+1 m/s。每簇用 7×5 网格、6 cm 间隔、Z 交替为 0.08 和 0.38 m。前两簇在 0.7 s 时 ID 延续，估速约 ±0.85 m/s，第三簇被 10 m 原点范围排除。将此转成回归测试时把车和点簇共同平移 10 m，要求相对几何不变时输出等价。该样本未覆盖四车交叉。
 
 ## P0 · 决定什么时候必须停
 

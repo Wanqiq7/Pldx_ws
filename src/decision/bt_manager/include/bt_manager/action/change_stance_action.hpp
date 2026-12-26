@@ -43,7 +43,6 @@ public:
 private:
   void resetAlignmentState();
 
-  bool target_yaw_selected_ = false;
   int selected_tunnel_idx_ = -1;
   double selected_target_yaw_ = 0.0;
 };

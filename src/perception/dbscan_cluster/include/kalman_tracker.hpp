@@ -48,7 +48,6 @@ private:
     Eigen::Vector2f position = Eigen::Vector2f::Zero();
     Eigen::Matrix<float, 6, 1> state = Eigen::Matrix<float, 6, 1>::Zero();
     Eigen::Matrix<float, 6, 6> covariance = Eigen::Matrix<float, 6, 6>::Identity();
-    float z = 0.0f;
     int missed_frames = 0;
     Eigen::Vector3f size = Eigen::Vector3f::Zero();
     Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();

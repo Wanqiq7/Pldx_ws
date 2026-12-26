@@ -53,7 +53,6 @@ private:
   rclcpp::TimerBase::SharedPtr area_marker_timer_;
   mutable std::mutex mpc_msg_mutex_;
   ros_interfaces::msg::MpcPositionCommand::SharedPtr last_mpc_msg_;
-  bool has_last_mpc_msg_{false};
   rclcpp::TimerBase::SharedPtr tunnel_check_timer_;
   std::shared_ptr<Blackboard> blackboard_;
   std::shared_ptr<ParamManager> param_manager_;

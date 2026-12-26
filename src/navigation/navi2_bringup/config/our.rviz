@@ -863,17 +863,6 @@ Visualization Manager:
     Value: true
   - Class: rviz_default_plugins/MarkerArray
     Enabled: true
-    Name: ClusteredObs
-    Namespaces: {}
-    Topic:
-      Depth: 5
-      Durability Policy: Volatile
-      History Policy: Keep Last
-      Reliability Policy: Reliable
-      Value: /clustered_obstacles_vis
-    Value: true
-  - Class: rviz_default_plugins/MarkerArray
-    Enabled: true
     Name: WayPoints
     Namespaces: {}
     Topic:

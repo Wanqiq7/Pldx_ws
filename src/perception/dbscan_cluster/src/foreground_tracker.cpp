@@ -76,14 +76,12 @@ TrackSnapshot ForegroundTracker::update(uint64_t generation,
     objects.end());
   for (auto & obj : objects)
     obj.centroid += origin;
-  const auto measured = objects.size();
   if (prev.valid && dt > 0.30) {
     impl_->filter.clearTracks();
     prev.tracks.clear();
   }
   impl_->filter.update(objects, static_cast<float>(dt));
-  for (size_t i = 0; i < measured; ++i) {
-    const auto & obj = objects[i];
+  for (const auto & obj : objects) {
     result.tracks.push_back({obj.track_id,
       stamp,
       obj.centroid.cast<double>(),

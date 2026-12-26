@@ -78,7 +78,7 @@
 | `navi2`                            | Nav2 bringup、先验地图、参数与 RViz      | Navigation2、STVL                               |
 | `bt_manager`                       | 比赛决策中枢                             | BehaviorTree.CPP v4、共享 blackboard            |
 | `ros2_libxr`                       | MC02 USB CDC 通信桥                      | SharedTopic、150 ms 零速保活                    |
-| `dbscan_cluster`                   | 实验性点云聚类（默认未启用）             | DBSCAN、Kalman 跟踪                             |
+| `dbscan_cluster`                   | MINCO 前景聚类与跟踪库（默认关闭动态避障）             | DBSCAN、Kalman 跟踪                             |
 | `pcd2pgm` / `pcd2esdf` / `pcd2ele` | 地图工具                                 | PCD → PGM / ESDF / 高程                        |
 
 更深入的模块文档：
@@ -645,7 +645,7 @@ navi_minco_bit_jazzy/
 │   │   ├── livox_ros_driver2/          # Livox SDK2 驱动与双雷达融合
 │   │   ├── icp_relocalization/         # GICP 重定位
 │   │   ├── rog_map/                    # 三维概率地图、投影、Signed ESDF
-│   │   ├── dbscan_cluster/             # 实验性点云聚类（默认未启用）
+│   │   ├── dbscan_cluster/             # MINCO 前景聚类与跟踪库（默认关闭动态避障）
 │   │   └── dual_lidar_calibration/     # 双雷达外参标定
 │   ├── ros_interfaces/                 # 自定义消息
 │   └── utils/                          # PCD / PGM / ESDF / 高程等工具

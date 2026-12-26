@@ -95,7 +95,6 @@ ros_interface::ros_interface(std::shared_ptr<Blackboard> & blackboard_ptr)
     "/opt_path", 1, [this](const ros_interfaces::msg::MpcPositionCommand::SharedPtr msg) {
       std::lock_guard<std::mutex> lock(mpc_msg_mutex_);
       last_mpc_msg_ = msg;
-      has_last_mpc_msg_ = true;
     });
   // 订阅外部速度指令
   cmd_vel_sub = this->create_subscription<geometry_msgs::msg::Twist>(

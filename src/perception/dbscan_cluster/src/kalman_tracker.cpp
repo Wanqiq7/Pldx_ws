@@ -162,7 +162,6 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
     obj.centroid.x() = track.position.x();
     obj.centroid.y() = track.position.y();
     obj.track_id = track.id;
-    track.z = obj.centroid.z();
     obj.covariance = track.covariance.topLeftCorner<2, 2>();
     obj.vx = track.state(2);
     obj.vy = track.state(3);
@@ -233,7 +232,6 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
 
     TrackedObject new_track;
     new_track.id = next_track_id_++;
-    new_track.z = current_objects[obj_idx].centroid.z();
     new_track.state << current_objects[obj_idx].centroid.x(), current_objects[obj_idx].centroid.y(), 0.0f,
       0.0f, 0.0f, 0.0f;
     new_track.position = new_track.state.head<2>();
@@ -272,28 +270,6 @@ void KalmanTracker::update(std::vector<Detected_Obj> & current_objects, float dt
       tracked_objects_[trk_idx].state(4) *= 0.5f;
       tracked_objects_[trk_idx].state(5) *= 0.5f;
     }
-  }
-
-  for (size_t trk_idx = 0; trk_idx < prev_track_count; ++trk_idx) {
-    if (track_assigned[trk_idx]) {
-      continue;
-    }
-    const auto & track = tracked_objects_[trk_idx];
-    if (track.missed_frames > config_.max_missed_frames) {
-      continue;
-    }
-
-    Detected_Obj predicted_obj;
-    predicted_obj.track_id = track.id;
-    predicted_obj.centroid = Eigen::Vector3f(track.state(0), track.state(1), track.z);
-    predicted_obj.size = track.size;
-    predicted_obj.orientation = track.orientation;
-    predicted_obj.vx = track.state(2);
-    predicted_obj.vy = track.state(3);
-    predicted_obj.speed =
-      std::sqrt(predicted_obj.vx * predicted_obj.vx + predicted_obj.vy * predicted_obj.vy);
-    predicted_obj.dynamic_confirmed = track.dynamic_confirmed;
-    current_objects.push_back(predicted_obj);
   }
 
   tracked_objects_.erase(std::remove_if(tracked_objects_.begin(),
